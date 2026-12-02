@@ -87,6 +87,23 @@ CODE_CONTENT_MISSING = "CONTENT-MISSING"
 CODE_TASK_STALE = "TASK-STALE"
 CODE_ROLE_DENIED = "ROLE-DENIED"
 CODE_SESSION_UNVERIFIED = "G-SESSION-UNVERIFIED"
+
+#: `G-SESSION-UNVERIFIED` 的訊息——**一定要寫出下一步**。
+#:
+#: 這個錯最常見的原因是「session 註冊時拿到的專屬 UUID 不在目前的上下文裡」
+#: （多半被上下文收合清掉了；那組 UUID **只存在於對話裡**，正本只存雜湊
+#: → 引擎**給不回舊值**）。
+#:
+#: 實測 2026-12-01：角色只會回報「我拿不到 UUID」然後停擺 → 那張單卡死，
+#: 最後要人把 UUID 貼回去。**出路就在引擎手裡**：重新認領（`fbflow_register`）
+#: 會發一組新的 UUID → 訊息裡直接寫出來，不要讓角色去猜或回報上來。
+SESSION_UNVERIFIED_MESSAGE = (
+    "UUID 不符或沒帶。這個 session 在註冊時拿到一組專屬 UUID，"
+    "每次寫入都要帶上它（只有你知道）。"
+    "**如果你現在的上下文裡沒有那組 UUID**（多半是上下文收合把它清掉了；"
+    "正本只存雜湊、引擎給不回舊值）→ 呼叫 "
+    "`fbflow_register(role=<你的角色>, short_name=<你的簡稱>)` 重新認領席位，"
+    "它會回給你一組新的專屬 UUID，然後立刻用新的 UUID 重交這一次。")
 CODE_PROJECT_UNRESOLVED = "G-PROJECT-UNRESOLVED"
 CODE_PROJECT_NOT_INITIALIZED = "G-PROJECT-NOT-INITIALIZED"
 CODE_PROJECT_CORRUPTED = "G-PROJECT-CORRUPTED"
@@ -173,12 +190,14 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "fbflow_read",
         "title": "讀取正本",
-        "description": "讀工單／ISSUE／里程碑／需求的角色可見正本快照（含 version 與交接）。",
+        "description": "讀工單／ISSUE／里程碑／需求／工作指示的角色可見正本快照（含 version 與交接）。",
         "for_roles": None,
         "allowed": {"target_kind", "target_id"},
         "required": ["target_kind", "target_id"],
         "inputSchema": _schema({
-            "target_kind": {"type": "string", "enum": ["work", "issue", "milestone", "requirement"]},
+            "target_kind": {"type": "string",
+                            "enum": ["work", "issue", "milestone", "requirement",
+                                     "instruction"]},
             "target_id": _STR,
         }, ["target_kind", "target_id"]),
     },
@@ -272,23 +291,110 @@ TOOLS: List[Dict[str, Any]] = [
         }, ["task_id", "expected_version", "action", "session_uuid"]),
     },
     {
+        "name": "fbflow_report_post_close",
+        "title": "回報結案後的改善詢問結果",
+        "description": "**專案結案後**引擎主動問的三個問題，你問完 USER 後回報結果："
+                       "①MCP 改善意見 ②搭配 SKILL 的改善意見 "
+                       "③從這次工作分析出新的 SKILL。"
+                       "**USER 說不要的那一項就不要給**（省略那個 key）；"
+                       "全部不要就交 {}。",
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "expected_version", "answers", "session_uuid"},
+        "required": ["task_id", "expected_version", "answers", "session_uuid"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "expected_version": _INT,
+            "answers": {"type": "object",
+                        "description": "USER 的選擇與內容："
+                                       "{mcp_improvements: [{target, suggestion, reason}],"
+                                       " skill_improvements: [{skill, target, suggestion, reason}],"
+                                       " new_skill: {name, purpose, source}}。"
+                                       "USER 不要的就省略那個 key。"},
+            "session_uuid": _STR,
+        }, ["task_id", "expected_version", "answers", "session_uuid"]),
+    },
+    {
+        "name": "fbflow_requirement_draft",
+        "title": "儲存需求草稿",
+        "description": "儲存或更新待人確認的需求草稿。更新須提供正本版本。"
+                       "**validation_layers 必填**：這需求要驗到哪一層"
+                       "（邏輯／鏈路／產出）——層級屬於需求，GRILL 訪談時問清楚、"
+                       "隨需求凍結，PLANNER 不得自行決定。",
+        "for_roles": ["PLANNER"],
+        "allowed": {"text", "criterion", "validation_layers",
+                    "requirement_id", "expected_version"},
+        "required": ["text", "criterion"],
+        "inputSchema": _schema({
+            "text": _STR,
+            "criterion": _STR,
+            "validation_layers": {
+                "type": "array", "items": {"type": "string"},
+                "description": ("這需求要驗到哪一層：logic（邏輯，mock 可驗）／"
+                                "chain（鏈路，上下游真的動，必須真打）／"
+                                "output（產出，真產出＋人工看）。"
+                                "含「history 真的回 X」「API 真的收到」字樣的條款"
+                                "**必須**含 chain——引擎會擋。"),
+            },
+            "requirement_id": _STR,
+            "expected_version": {"type": "integer"}},
+            ["text", "criterion", "validation_layers"]),
+    },
+    {
+        "name": "fbflow_decompose_complete",
+        "title": "完成拆單",
+        "description": "提交拆單完成。引擎確認每項有效需求已有工單才放行。",
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id"},
+        "required": ["task_id"],
+        "inputSchema": _schema({"task_id": _STR}, ["task_id"]),
+    },
+    {
         "name": "fbflow_work_create",
         "title": "建立工單",
         "description": "建立一張工單（狀態 backlog）。需求必須已由人類確認。"
-                       "`skill`＝搭配的專案 SKILL（spec：PLANNER 填寫）。",
+                       "`skill`＝搭配的專案 SKILL（spec：PLANNER 填寫）。"
+                       "**validation_layers 必填**：這張單驗哪幾層，"
+                       "必須是需求的層級的子集；需求宣告但這張單不驗的層，"
+                       "要用 `layer_ownership` 指明歸屬哪張單（沒歸屬＝責任真空，引擎會擋）。",
         "for_roles": ["PLANNER"],
         "allowed": {"title", "requirement_id", "content", "expected_outputs",
-                    "milestone_id", "skill"},
+                    "milestone_id", "skill", "depends_on", "contract_on",
+                    "validation_layers", "layer_ownership"},
         "required": ["title", "requirement_id", "content"],
         "inputSchema": _schema({
             "title": _STR,
             "requirement_id": _STR,
             "content": _STR,
             "expected_outputs": _ARR,
+            "depends_on": {"type": "array", "items": {"type": "string"},
+                           "description": "必須先結案的既有工單 ID"},
+            "contract_on": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": ("契約先行（DUMMY）依賴：「前置工單 ID → 契約摘要」。"
+                                "用在相依但可並行的單——等的是前置的**契約**"
+                                "（介面／資料格式／假產出），不是等它結案；"
+                                "前置還在做的時候這張單就能開工。"
+                                "但**必須另外開一張一致性比對工單**"
+                                "（depends_on 列出全部相關工單）比對真實產出。"),
+            },
+            "validation_layers": {
+                "type": "array", "items": {"type": "string"},
+                "description": ("這張單驗哪幾層：logic（邏輯）／chain（鏈路）／"
+                                "output（產出）。必須是需求宣告的層的子集。"),
+            },
+            "layer_ownership": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": ("需求宣告、但這張單不驗的層，歸屬哪張單："
+                                "「層 → 工單 ID」（例 {\"chain\": \"W-011\"}）。"
+                                "每一層都要有歸屬方——沒有歸屬＝責任真空，"
+                                "「上游說成功、下游沒動作」就是這樣發生的。"),
+            },
             "milestone_id": _STR,
             "skill": {"type": "string",
                       "description": "搭配的專案 SKILL（這張單用哪一套方法做）"},
-        }, ["title", "requirement_id", "content"]),
+        }, ["title", "requirement_id", "content", "validation_layers"]),
     },
     {
         "name": "fbflow_work_supersede",
@@ -556,7 +662,42 @@ class MCPServer:
             if expected == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
                 return fail(CODE_INPUT_INVALID, "%s 必須是整數" % key)
             if expected == "object" and not isinstance(value, dict):
-                return fail(CODE_INPUT_INVALID, "%s 必須是物件" % key)
+                # **payload 送成字串**（2026-12-01 live 實測）。
+                #
+                # 模型有時會把長 payload **序列化成字串**送出來 →
+                # 這裡是**型別檢查**，所以訊息只會說「必須是物件」，
+                # 角色看不懂就會去猜「是不是某些符號壞掉」
+                # （實測：WORKER 為此反覆用不同字元試探、每次退件燒一版，
+                #  最後把退件上限用光 → 整張單停擺）。
+                #
+                # 現在：**先嘗試解析**——能解析成物件就**照收**
+                # （寬容只在這裡，不改任何契約；解析後的物件照樣被完整驗證）；
+                # 解析不了才回錯，而且**講清楚是什麼問題、怎麼修**。
+                if isinstance(value, str):
+                    try:
+                        parsed = json.loads(value)
+                    except ValueError as exc:
+                        return fail(
+                            CODE_INPUT_INVALID,
+                            "%s 必須是 JSON 物件（你送的是字串，%d 字元，且不是"
+                            "合法 JSON：%s）。請直接送物件，不要先 json.dumps 成字串。"
+                            % (key, len(value), exc),
+                            got="string", length=len(value))
+                    if not isinstance(parsed, dict):
+                        return fail(
+                            CODE_INPUT_INVALID,
+                            "%s 必須是 JSON 物件（你送的是字串，解析後是 %s）。"
+                            "請直接送物件，不要先 json.dumps 成字串。"
+                            % (key, type(parsed).__name__),
+                            got="string")
+                    args[key] = parsed
+                    continue
+                return fail(
+                    CODE_INPUT_INVALID,
+                    "%s 必須是物件（你送的是 %s）。請直接送物件，"
+                    "不要先 json.dumps 成字串。"
+                    % (key, type(value).__name__),
+                    got=type(value).__name__)
             if expected == "array" and not isinstance(value, list):
                 return fail(CODE_INPUT_INVALID, "%s 必須是陣列" % key)
             if "enum" in spec and value not in spec["enum"]:
@@ -611,6 +752,12 @@ class MCPServer:
 
             # 與 resident tick 共用同一把鎖，涵蓋查詢、取回結果及交易。
             with coordinator.conn._fbf_lock:
+                # **每次被呼叫都回報一次這個 server 的引擎版本**（2026-11-26）。
+                # 這是「這個 session 手上的工具清單是舊版還是新版」**唯一準確的
+                # 訊號**——它報的就是自己這一份程式碼。
+                # → 舊 server 報舊版號 → 引擎判它落後 → 提醒人重連；
+                # → 重連後新 server 報新版號 → 不再提醒（**自我修正**）。
+                coordinator.note_session_engine_version(session_id)
                 if name != "fbflow_register":
                     role = self._role_of(coordinator, session_id)
                     problem = self._role_gate(tool, role)
@@ -715,6 +862,12 @@ class MCPServer:
             handoff = conn.execute(
                 "SELECT * FROM handoffs WHERE work_id = ? ORDER BY id DESC LIMIT 1",
                 (target_id,)).fetchone()
+            is_thinker = self._role_of(coordinator, session_id) not in ("PLANNER", "WORKER")
+            if is_thinker:
+                build = json.loads(work.pop("build_result", None) or "{}")
+                work["build_result"] = {"outputs": build.get("outputs", [])}
+                if handoff and handoff["from_state"] in (workflow.BUILD, workflow.REWORK_BUILD):
+                    handoff = None
             return ok({
                 "kind": "work",
                 "work": work,
@@ -722,13 +875,17 @@ class MCPServer:
                 "state": work["state"],
                 # **這一棒要交的欄位**——取消工單檔案層後，這是角色的唯一來源。
                 "contract": workflow.stage_contract(work["state"]),
-                "last_rejection": workflow.last_rejection(conn, "work", target_id),
+                "last_rejection": {} if is_thinker else workflow.last_rejection(conn, "work", target_id),
                 "checks": checks,
                 "results": results,
                 "solutions": solutions,
                 "handoff": json.loads(handoff["payload"]) if handoff else {},
                 "handoff_from_state": handoff["from_state"] if handoff else "",
                 "handoff_to_state": handoff["to_state"] if handoff else "",
+                # **先前同類工作的經驗（WI）**——拆成多張工單時，
+                # 前面那張踩過的坑要帶到後面那幾張。
+                "instructions": [] if is_thinker else workflow.instructions_for(conn, work,
+                                                         limit=workflow.WI_MAX_IN_PROMPT),
             })
         if kind == "issue":
             issue = workflow.load_issue(conn, target_id)
@@ -746,6 +903,34 @@ class MCPServer:
             return ok({"kind": "requirement",
                        "requirement": dict(requirement),
                        "confirmed": bool(requirement["confirmed_at"])})
+        if kind == "instruction":
+            # **工作指示（WI）**：跨工單的經驗庫。
+            # THINKER 的解法設計要保持獨立，不能從其他讀取路徑取得 WI。
+            if self._role_of(coordinator, session_id) not in ("PLANNER", "WORKER"):
+                if target_id == "all":
+                    return ok({"kind": "instruction", "instructions": []})
+                work = workflow.load_work(conn, target_id)
+                if work is None:
+                    return fail(CODE_NOT_FOUND, "找不到工單 %s" % target_id)
+                return ok({"kind": "instruction", "work_id": target_id,
+                           "instructions": []})
+            # target_id 可以是工單 id（看這張單匹配到哪些），
+            # 也可以是 `all`（看全部）。
+            if target_id == "all":
+                rows = conn.execute(
+                    "SELECT id, work_id, tags, problem, solution, created_at"
+                    " FROM work_instructions ORDER BY id DESC").fetchall()
+                return ok({"kind": "instruction", "instructions": [
+                    {"id": r["id"], "work_id": r["work_id"],
+                     "tags": json.loads(r["tags"] or "[]"),
+                     "problem": r["problem"], "solution": r["solution"]}
+                    for r in rows]})
+            work = workflow.load_work(conn, target_id)
+            if work is None:
+                return fail(CODE_NOT_FOUND, "找不到工單 %s" % target_id)
+            return ok({"kind": "instruction", "work_id": target_id,
+                       "instructions": workflow.instructions_for(
+                           conn, work, limit=workflow.WI_MAX_IN_PROMPT)})
         milestone = conn.execute("SELECT * FROM milestones WHERE id = ?",
                                  (target_id,)).fetchone()
         if milestone is None:
@@ -758,9 +943,7 @@ class MCPServer:
                           args: Dict[str, Any]) -> Dict[str, Any]:
         conn = coordinator.conn
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
-            return fail(CODE_SESSION_UNVERIFIED,
-                        "UUID 不符或沒帶。這個 session 在註冊時拿到一組專屬 UUID，"
-                        "每次寫入都要帶上它（只有你知道）。")
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
         task = conn.execute("SELECT * FROM tasks WHERE id = ?",
                             (str(args["task_id"]),)).fetchone()
         if task is None:
@@ -778,6 +961,18 @@ class MCPServer:
                         "改需求要開新工單，不要在這張單上繼續交件。"
                         % (args["work_id"], work.get("superseded_by") or "",
                            work.get("supersede_reason") or ""))
+        if task["status"] != "open":
+            # **task 已經不是開著的**（2026-12-01 live 實測）。
+            #
+            # 退件後引擎會把舊 task 收掉、另開一個新的重派 →
+            # 角色若還拿舊 task 來交，舊寫法會**照收**，
+            # 然後在核對時回一句莫名其妙的「message 已被用過」，
+            # 把真正的問題（task 已作廢）藏起來。
+            # 實測：角色為此把退件次數用光、整張單停擺。
+            return fail(CODE_TASK_STALE,
+                        "這個 task %s 已經作廢（退件後引擎會用新的 task 重派給你）"
+                        "——請用**最新派工提示詞**裡的 task_id 與 message_id 重交。"
+                        % task["id"])
         if int(work["version"]) != int(args["expected_version"]):
             return fail(CODE_TASK_STALE, "版本不符（正本是 %d，你送的是 %d）"
                         % (int(work["version"]), int(args["expected_version"])),
@@ -797,7 +992,7 @@ class MCPServer:
                            args: Dict[str, Any]) -> Dict[str, Any]:
         conn = coordinator.conn
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
-            return fail(CODE_SESSION_UNVERIFIED, "UUID 不符")
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
         task = conn.execute("SELECT * FROM tasks WHERE id = ?",
                             (str(args["task_id"]),)).fetchone()
         if task is None:
@@ -823,7 +1018,7 @@ class MCPServer:
                                args: Dict[str, Any]) -> Dict[str, Any]:
         conn = coordinator.conn
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
-            return fail(CODE_SESSION_UNVERIFIED, "UUID 不符")
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
         result = coordinator.apply_milestone_review(
             str(args["task_id"]), str(args["milestone_id"]),
             int(args["expected_version"]), session_id, str(args["action"]),
@@ -834,7 +1029,7 @@ class MCPServer:
                                     args: Dict[str, Any]) -> Dict[str, Any]:
         conn = coordinator.conn
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
-            return fail(CODE_SESSION_UNVERIFIED, "UUID 不符")
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
         result = coordinator.apply_project_review(
             str(args["task_id"]), int(args["expected_version"]), session_id,
             str(args["action"]), str(args.get("reason") or ""),
@@ -842,16 +1037,85 @@ class MCPServer:
             list(args.get("improvements") or []))
         return result
 
+    def _tool_report_post_close(self, coordinator: Any, session_id: str,
+                                args: Dict[str, Any]) -> Dict[str, Any]:
+        """**結案後的改善詢問結果**（PLANNER 問完 USER 回報上來）。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        answers = args.get("answers")
+        if not isinstance(answers, dict):
+            answers = {}
+        return coordinator.apply_post_close(
+            str(args["task_id"]), int(args["expected_version"]), session_id,
+            answers)
+
     # -- 建立 ---------------------------------------------------------
+
+    def _tool_requirement_draft(self, coordinator: Any, session_id: str,
+                                args: Dict[str, Any]) -> Dict[str, Any]:
+        text, criterion = args["text"].strip(), args["criterion"].strip()
+        if not text or not criterion:
+            return fail(CODE_INPUT_INVALID, "需求及完成條件不可空白")
+        # **驗證層級是硬門檻**（2026-12-02 DEC-022）：
+        # 層級屬於需求 → 必須宣告；而且條款的措辭不能跟宣告打架。
+        layers_raw = args.get("validation_layers")
+        problem = workflow.layer_input_problem(layers_raw)
+        if problem:
+            return fail(CODE_INPUT_INVALID, problem)
+        layers = workflow.normalize_layers(layers_raw)
+        conflict = workflow.criterion_layer_conflict(criterion, layers)
+        if conflict:
+            return fail(CODE_INPUT_INVALID, conflict)
+        conn = coordinator.conn
+        requirement_id = args.get("requirement_id")
+        with store.tx(conn):
+            if requirement_id:
+                cursor = conn.execute(
+                    "UPDATE requirements SET text=?, success_criterion=?,"
+                    " validation_layers=?, draft_version=draft_version+1"
+                    " WHERE id=? AND confirmed_at IS NULL AND draft_version=?",
+                    (text, criterion, json.dumps(layers, ensure_ascii=False),
+                     requirement_id, args.get("expected_version")))
+                if cursor.rowcount != 1:
+                    return fail(CODE_WORK_REJECTED, "草稿版本已變更或已確認")
+            else:
+                requirement_id = store.next_id(conn, "requirements", "R", 3)
+                while conn.execute("SELECT 1 FROM requirements WHERE id=?", (requirement_id,)).fetchone():
+                    requirement_id = store.next_id(conn, "requirements", "R", 3)
+                conn.execute("INSERT INTO requirements(id,text,success_criterion,"
+                             "validation_layers,created_at,draft_version)"
+                             " VALUES(?,?,?,?,?,1)",
+                             (requirement_id, text, criterion,
+                              json.dumps(layers, ensure_ascii=False), store.now()))
+            row = conn.execute("SELECT * FROM requirements WHERE id=?", (requirement_id,)).fetchone()
+            return ok({"requirement": dict(row)})
+
+    def _tool_decompose_complete(self, coordinator: Any, session_id: str,
+                                  args: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            coordinator.complete_decompose(args["task_id"], session_id)
+        except ValueError as exc:
+            return fail(CODE_WORK_REJECTED, str(exc))
+        return ok({"task_id": args["task_id"]})
 
     def _tool_work_create(self, coordinator: Any, session_id: str,
                           args: Dict[str, Any]) -> Dict[str, Any]:
         try:
+            contracts = args.get("contract_on")
+            if contracts is not None and not isinstance(contracts, dict):
+                raise ValueError("contract_on 必須是「前置工單 ID → 契約摘要」的物件")
+            ownership = args.get("layer_ownership")
+            if ownership is not None and not isinstance(ownership, dict):
+                raise ValueError("layer_ownership 必須是「層 → 工單 ID」的物件")
             work_id = coordinator.create_work(
                 str(args["title"]), str(args["requirement_id"]), str(args["content"]),
                 list(args.get("expected_outputs") or []),
                 str(args.get("milestone_id") or ""),
-                skill=str(args.get("skill") or ""))
+                skill=str(args.get("skill") or ""), depends_on=args.get("depends_on"),
+                contract_on=contracts,
+                validation_layers=args.get("validation_layers"),
+                layer_ownership=ownership)
         except ValueError as exc:
             # 需求未確認、里程碑必須指定這類**可判定**的拒絕 → 回穩定代碼，
             # 不要變成 INTERNAL（那是「程式壞了」，不是「你還不能做這件事」）。
@@ -865,9 +1129,7 @@ class MCPServer:
         """**把已發出的工單標成已取代**（需求變了 → 開新工單）。"""
         conn = coordinator.conn
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
-            return fail(CODE_SESSION_UNVERIFIED,
-                        "UUID 不符或沒帶。這個 session 在註冊時拿到一組專屬 UUID，"
-                        "每次寫入都要帶上它（只有你知道）。")
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
         replacements = args.get("replacement_work_ids")
         if not isinstance(replacements, list) or not replacements:
             return fail(CODE_CONTENT_MISSING,
@@ -945,6 +1207,11 @@ class MCPServer:
             "compacts": compact.ledger_snapshot(conn),
             # **目前用哪一種收合方式**（compact＝壓縮／reset＝清空對話）。
             "compact_mode": compact.mode_of(conn),
+            # **這個 session 連的引擎是不是舊版**（2026-11-26）。
+            # 舊版 → 新增的 MCP 工具它看不到也用不了 → 要人重連。
+            # 放在這裡是因為 **status 是每輪都會呼叫的工具**，
+            # 提示詞有 1,500 字上限，沒空間放這種提醒。
+            "engine": coordinator.session_engine_status(session_id),
         })
 
     # ------------------------------------------------------------ JSON-RPC

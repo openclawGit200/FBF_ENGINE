@@ -33,17 +33,53 @@ from typing import Any, Dict, List, Optional, Tuple
 #: 角色表 `session_id`／`delivery_handle` 以這些前綴開頭 → 走宿主終端通道。
 HOST_HANDLE_PREFIXES = ("term_",)
 
+#: **presence 三態**（與 `platform` 的 BUSY／IDLE／UNKNOWN 同義但獨立定義——
+#: `platform` 匯入本模組，反向匯入會變成循環）。
+BUSY = "busy"
+IDLE = "idle"
+UNKNOWN = "unknown"
+
+#: 宿主回報的 agent 狀態 → **忙碌**（正在跑回合、等模型、等工具）。
+#:
+#: 來源：宿主 CLI 的 `agent list --json`（實測回 `working`）。
+_BUSY_STATES = ("working", "running", "busy")
+
+#: 宿主回報的 agent 狀態 → **閒置**（回合結束、等人輸入、或被擋住待人處理）。
+#:
+#: 來源同上（實測回 `done`；文件另列 `blocked`／`waiting`）。
+_IDLE_STATES = ("done", "idle", "waiting", "blocked")
+
 
 class HostUnavailable(Exception):
     """宿主 CLI 不存在或查不到。這**不是**「所有 session 離線」。"""
 
 
+class HostCommandError(HostUnavailable):
+    """宿主 CLI **回錯**（`ok: false`）——不是「CLI 掛了」。
+
+    帶著錯誤碼與資料。**`orchestrationRequestId` 就是可重播的 request id**：
+    宿主說「Re-issue the exact command with the reported --retry-request ID」。
+
+    為什麼要分出這一類：`_run` 原本把 `ok: false` 也當成 `HostUnavailable`
+    → 呼叫端以為「查不到」→ 送達狀態永遠不明。
+    但宿主其實已經給了**確定性的答案**（例如 `terminal_handle_stale`
+    ＝ 這個終端 handle 已經沒了 → 訊息**確定沒送達**）。
+    """
+
+    def __init__(self, message: str, code: str = "", data: Any = None):
+        super().__init__(message)
+        self.code = code
+        self.data = data if isinstance(data, dict) else {}
+
+
 class HostSendError(Exception):
     """宿主送達失敗。`state` 說明是「明確失敗」還是「狀態不明」。"""
 
-    def __init__(self, message: str, state: str = "failed"):
+    def __init__(self, message: str, state: str = "failed", request_id: str = ""):
         super().__init__(message)
         self.state = state
+        #: 宿主回的 durable request id（有的話）→ 之後可以用它**重播觀察**。
+        self.request_id = request_id or ""
 
 
 # ---------------------------------------------------------------- CLI
@@ -102,8 +138,12 @@ def _run(cli: str, args: List[str], timeout: int = 30) -> Dict[str, Any]:
         raise HostUnavailable("宿主 CLI 回應非合法 JSON：%s" % exc)
     if not envelope.get("ok"):
         error = envelope.get("error") or {}
-        raise HostUnavailable("宿主 CLI 回錯（%s）：%s"
-                              % (error.get("code", "?"), error.get("message", "")))
+        # **宿主回錯 ≠ CLI 掛了**：把錯誤碼與資料帶出去，
+        # 呼叫端才能分辨「確定沒送達」（如 handle 已失效）與「狀態不明」。
+        raise HostCommandError("宿主 CLI 回錯（%s）：%s"
+                               % (error.get("code", "?"), error.get("message", "")),
+                               code=str(error.get("code") or ""),
+                               data=error.get("data") or {})
     return envelope.get("result") or {}
 
 
@@ -199,7 +239,20 @@ def find_session(sessions: List[Dict[str, Any]], session_id: str) -> Optional[Di
 
 
 def presence_of_handle(sessions: List[Dict[str, Any]], session_id: str) -> str:
-    """用**已經掃好的**清單判斷 presence（一次 tick 掃一次，不逐列敲 CLI）。"""
+    """用**已經掃好的**清單判斷 presence（一次 tick 掃一次，不逐列敲 CLI）。
+
+    回傳 `busy`／`idle`／`unknown`：
+
+    - **busy**：宿主說這個 agent 正在跑（`working` 等）。
+    - **idle**：宿主說它這一輪結束了（`done`／`waiting`／`blocked`）。
+    - **unknown**：這個終端沒在清單裡、或宿主沒認出它的 agent
+      （純 shell、沒接 agent）→ **沒有活動訊號**。
+
+    ⚠️ `unknown` **不等於「沒在動」**——呼叫端要自己決定怎麼處理
+    （派工閘門走「冷卻時間」放行，不要當成可派）。
+    """
+    if not session_id:
+        return UNKNOWN
     target = find_session(sessions, session_id)
     if target is None:
         return UNKNOWN
@@ -214,8 +267,41 @@ def presence_of_handle(sessions: List[Dict[str, Any]], session_id: str) -> str:
 
 # ---------------------------------------------------------------- 送達
 
+def _receipt(send_info: Dict[str, Any]) -> Dict[str, Any]:
+    """從宿主回應裡抽出 **durable prompt receipt**（2026-12-01）。
+
+    宿主 CLI 的 `terminal send --json` 回應形狀：
+
+    ```
+    {"ok": true, "result": {"send": {"accepted": true,
+       "prompt": {"requestId": "…", "stages": ["input_accepted","turn_started"],
+                  "provider": "claude-code", "observation": "…",
+                  "processIncarnation": "…"}}}}
+    ```
+
+    **`requestId` 是可重播的鑰匙**：同一個 id 搭配**一模一樣的指令**重跑，
+    宿主只會**回放結果**，不會再送一次（`--retry-request <id>`）。
+
+    `requestId` 綁在「提示詞內容 ＋ 該終端行程世代」上 → 內容變了就不算同一筆。
+
+    舊宿主沒有 durable receipt（`requestId == "unsupported-old-host"`）
+    → **回空字串**（沒有 id 就沒有重播這條路）。
+    """
+    prompt = send_info.get("prompt") or {}
+    request_id = str(prompt.get("requestId") or "")
+    if request_id == "unsupported-old-host":
+        request_id = ""
+    return {
+        "request_id": request_id,
+        "process_incarnation": str(prompt.get("processIncarnation") or ""),
+        "observation": str(prompt.get("observation") or ""),
+        "stages": [str(s) for s in (prompt.get("stages") or [])],
+        "provider": str(prompt.get("provider") or ""),
+    }
+
+
 def send(handle: str, text: str, cli: str = "", wait_submit: int = 30,
-         timeout: int = 120) -> Dict[str, Any]:
+         timeout: int = 120, verbatim: bool = False) -> Dict[str, Any]:
     """把提示詞送進一個宿主終端。
 
     回傳：
@@ -227,6 +313,14 @@ def send(handle: str, text: str, cli: str = "", wait_submit: int = 30,
 
     多行文字一次送進去：宿主對認得的 agent 自己用 bracketed paste，
     嵌入的跳脫字元會被中和；shell 終端則是逐字寫入（本層只送 agent 提示詞）。
+
+    **`verbatim=True`＝逐字輸入**（2026-11-26 實測）：文字**逐字寫進 PTY**
+    （不帶 `--enter`），再補送一個 `\r`。
+    **只有這條路徑會讓宿主把開頭的斜線指令當指令執行**——
+    bracketed paste 會讓 `/compact`、`/clear` 變成普通訊息。
+
+    **回傳值另外帶 durable receipt**（`request_id`／`observation`／`stages`…）
+    → 呼叫端可以存起來，之後用 `observe()` 重播觀察（2026-12-01）。
     """
     if not handle:
         raise HostSendError("沒有終端 handle，無法派工", "failed")
@@ -235,24 +329,142 @@ def send(handle: str, text: str, cli: str = "", wait_submit: int = 30,
     resolved = resolve_cli(cli)
     if not resolved:
         raise HostSendError("找不到宿主 CLI，無法派工", "failed")
+    if verbatim:
+        return _send_verbatim(resolved, handle, text, timeout)
     args = ["terminal", "send", "--terminal", handle, "--text", text,
             "--enter", "--wait-submit", str(max(1, int(wait_submit))), "--json"]
     try:
         result = _run(resolved, args, timeout)
+    except HostCommandError as exc:
+        # **宿主回錯**：它已經給了確定性的答案 → 不要當成「查不到」。
+        request_id = str((exc.data or {}).get("orchestrationRequestId") or "")
+        if exc.code == "terminal_handle_stale":
+            # **這個終端已經沒了** → 提示詞**確定沒送達**（不是狀態不明）。
+            raise HostSendError("宿主終端已失效：%s" % exc, "failed") from exc
+        # 其他錯誤（例如代理擋在權限提示）→ 狀態不明，但**有 id 可以觀察**。
+        raise HostSendError(str(exc), "unknown", request_id=request_id) from exc
     except HostUnavailable as exc:
         # 傳輸層不知道有沒有送達 → 狀態不明（宿主 CLI 本身掛了）
-        raise HostSendError(str(exc), "unknown")
+        raise HostSendError(str(exc), "unknown") from exc
     send_info = result.get("send") or {}
     prompt = send_info.get("prompt") or {}
     stages = prompt.get("stages") or []
     if not send_info.get("accepted"):
         raise HostSendError("宿主沒有接受輸入：%s" % json.dumps(
             send_info, ensure_ascii=False)[:300], "failed")
+    receipt = _receipt(send_info)
+    observation = receipt["observation"]
     if "turn_started" in stages:
-        return {"state": "delivered", "channel": "host_terminal",
-                "detail": "宿主看到回合開始（provider=%s）" % prompt.get("provider", "?")}
+        state = "delivered"
+    elif observation == "incarnation_replaced":
+        # **終端行程被換掉了** → 這一則提示詞已經不在那個行程裡
+        # → **確定沒送達**（可重送，但**不可**用同一個 request id 重播：
+        # 那個 id 綁的就是已經死掉的那個行程 → 所以**不帶** id 出去）。
+        raise HostSendError(
+            "宿主回報終端行程已被換掉 → 這一筆確定沒送達（可重送）", "failed")
+    else:
+        # 輸入被接受，但宿主觀察不到回合（例如代理正卡在權限提示）
+        # → 要由回執層／重播觀察再核對一次。
+        state = "submitted"
+    return {"state": state, "channel": "host_terminal",
+            "detail": "宿主回執：provider=%s stages=%s" % (
+                receipt["provider"] or "?", "->".join(receipt["stages"]) or "?"),
+            **receipt}
+
+
+def observe(handle: str, text: str, request_id: str, cli: str = "",
+            wait_submit: int = 30, timeout: int = 120) -> Dict[str, Any]:
+    """**用同一個 request id 重播剛才那一筆** → 宿主回放結果，**不會再送一次**。
+
+    這是「送達狀態不明」能收斂的關鍵。宿主 CLI 的說明：
+
+    > After an ambiguous transport failure, reissue the exact command with the
+    > reported --retry-request ID. The ID is bound to the prompt payload and
+    > exact terminal process incarnation.
+
+    所以有兩個前提，呼叫端必須自己守住：
+
+    1. **指令要一模一樣**（同樣的 `--text`、同樣的 `--terminal`）
+       → 內容不一致就不是同一筆，宿主會拒。
+    2. **只能在 bracketed paste 那條路徑上用**
+       （CLI 規定 `--retry-request` 要配 `--text --enter`）
+       → **逐字輸入（`verbatim`）沒有這條路**。
+
+    回傳形狀與 `send()` 相同（`state` ＋ durable receipt）。
+    """
+    if not handle:
+        raise HostSendError("沒有終端 handle，無法觀察", "failed")
+    if not request_id:
+        raise HostSendError("沒有 request id，無法重播觀察", "failed")
+    if not isinstance(text, str) or not text.strip():
+        raise HostSendError("提示詞是空的，無法重播觀察", "failed")
+    resolved = resolve_cli(cli)
+    if not resolved:
+        raise HostSendError("找不到宿主 CLI，無法觀察", "failed")
+    args = ["terminal", "send", "--terminal", handle, "--text", text,
+            "--enter", "--wait-submit", str(max(1, int(wait_submit))),
+            "--retry-request", request_id, "--json"]
+    try:
+        result = _run(resolved, args, timeout)
+    except HostCommandError as exc:
+        raise HostSendError(str(exc), "unknown",
+                            request_id=str((exc.data or {}).get(
+                                "orchestrationRequestId") or request_id)) from exc
+    except HostUnavailable as exc:
+        raise HostSendError(str(exc), "unknown", request_id=request_id) from exc
+    send_info = result.get("send") or {}
+    if not send_info.get("accepted"):
+        raise HostSendError("重播沒有被接受：%s" % json.dumps(
+            send_info, ensure_ascii=False)[:300], "unknown", request_id=request_id)
+    receipt = _receipt(send_info)
+    stages = receipt["stages"]
+    if "turn_started" in stages:
+        state = "delivered"
+    elif receipt["observation"] == "incarnation_replaced":
+        state = "failed"
+    else:
+        state = "submitted"
+    return {"state": state, "channel": "host_terminal",
+            "detail": "重播觀察：provider=%s stages=%s" % (
+                receipt["provider"] or "?", "->".join(receipt["stages"]) or "?"),
+            **receipt}
+
+
+def _send_verbatim(resolved: str, handle: str, text: str, timeout: int) -> Dict[str, Any]:
+    """**逐字輸入**（不帶 `--enter`）＋補送 Enter。
+
+    兩段式的原因：宿主 CLI 的說明寫得很清楚——
+    「Without `--enter`, `--text` is written to the PTY **verbatim**」、
+    「With `--enter` … a prompt to a recognized running agent is
+    **bracketed-pasted**」。斜線指令（`/compact`、`/clear`）**只有在
+    逐字輸入時才會被當指令執行**。
+
+    送出後**沒有 agent 回合**（斜線指令由宿主自己處理）→
+    只能回 `submitted`，收合有沒有真的發生交給**宿主紀錄**判定
+    （`compact.claude_last_compact`）。
+    """
+    try:
+        first = _run(resolved, ["terminal", "send", "--terminal", handle,
+                                 "--text", text, "--json"], timeout)
+    except HostUnavailable as exc:
+        raise HostSendError(str(exc), "unknown")
+    if not (first.get("send") or {}).get("accepted"):
+        raise HostSendError("宿主沒有接受逐字輸入：%s" % json.dumps(
+            first.get("send") or {}, ensure_ascii=False)[:300], "failed")
+    try:
+        second = _run(resolved, ["terminal", "send", "--terminal", handle,
+                                  "--text", "\r", "--json"], timeout)
+    except HostUnavailable as exc:
+        raise HostSendError(str(exc), "unknown")
+    if not (second.get("send") or {}).get("accepted"):
+        # 文字可能已經進了輸入框，但 Enter 沒送出 → 狀態不明，不重送
+        raise HostSendError("Enter 沒有被接受（輸入框可能留著半句）", "unknown")
     return {"state": "submitted", "channel": "host_terminal",
-            "detail": "輸入被接受，但宿主觀察不到回合（provider=%s）" % prompt.get("provider", "?")}
+            "detail": "逐字輸入並送出 Enter（宿主端指令）",
+            # **逐字輸入沒有 durable receipt**（CLI 規定 `--retry-request`
+            # 只能配 `--text --enter`）→ 這一條路徑**不可重播觀察**。
+            "request_id": "", "process_incarnation": "",
+            "observation": "", "stages": [], "provider": ""}
 
 
 # ---------------------------------------------------------------- 讀取

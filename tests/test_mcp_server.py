@@ -192,6 +192,56 @@ class TestIdentity(MCPHarness):
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], mcp_server.CODE_SESSION_UNVERIFIED)
 
+    def test_the_unverified_message_says_how_to_get_a_new_uuid(self):
+        """**UUID 掉了要自己脫困**——錯誤訊息必須寫出重新認領這條路。
+
+        實測 2026-12-01：session 被 `/clear` 清掉 UUID → 角色只會回報
+        「我拿不到 UUID」→ 單子卡死 → 最後要人把 UUID 貼回去。
+        **引擎手裡就有出路**（`fbflow_register` 會發新的 UUID）→ 訊息要寫。
+        """
+        self.bind_all()
+        work_id = self.make_work()
+        self.coordinator.tick()
+        task = self.conn.execute(
+            "SELECT * FROM tasks WHERE work_id = ? AND status = 'open'", (work_id,)).fetchone()
+        version = self.conn.execute(
+            "SELECT version FROM works WHERE id = ?", (work_id,)).fetchone()["version"]
+        result = self.call("fbflow_report_work", {
+            "task_id": task["id"], "work_id": work_id, "expected_version": version,
+            "stage": "design", "payload": {}, "message_id": "m1",
+            "session_uuid": ""}, session=THINKER)
+        self.assertFalse(result["ok"])
+        message = result.get("message") or ""
+        self.assertIn("fbflow_register", message,
+                      "錯誤訊息必須寫出重新認領（拿新 UUID）的下一步")
+        self.assertIn("雜湊", message,
+                      "要說明為什麼引擎給不回舊值（正本只存雜湊）")
+
+    def test_reregistering_recovers_a_session_that_lost_its_uuid(self):
+        """**重新認領 → 拿得到新 UUID → 立刻能交件**（死結的正式出口）。"""
+        self.bind_all()
+        work_id = self.make_work()
+        self.coordinator.tick()
+        task = self.conn.execute(
+            "SELECT * FROM tasks WHERE work_id = ? AND status = 'open'", (work_id,)).fetchone()
+        version = self.conn.execute(
+            "SELECT version FROM works WHERE id = ?", (work_id,)).fetchone()["version"]
+        args = {
+            "task_id": task["id"], "work_id": work_id, "expected_version": version,
+            "stage": "design", "payload": {}, "message_id": "m1",
+            "session_uuid": ""}
+        self.assertFalse(self.call("fbflow_report_work", args,
+                                   session=THINKER)["ok"])
+        # **同一個 session 重新認領**（不是別的 session 搶席位）
+        again = self.call("fbflow_register",
+                           {"role": "THINKER", "short_name": "T1"}, session=THINKER)
+        self.assertTrue(again["ok"], again)
+        new_uuid = again["data"]["session_uuid"]
+        self.assertTrue(new_uuid)
+        args["session_uuid"] = new_uuid
+        self.assertTrue(self.call("fbflow_report_work", args,
+                                   session=THINKER)["ok"])
+
     def test_no_uuid_registered_still_passes_host_binding(self):
         """沒有登記 UUID 的 session → host 綁定就足以放行。"""
         self.bind_all()
@@ -416,6 +466,91 @@ class TestReport(MCPHarness):
 
 # ---------------------------------------------------------------- 讀取與狀態
 
+class TestEngineVersionReporting(MCPHarness):
+    """**引擎版本靠「session 說話時」回報**（2026-11-26）。
+
+    **為什麼不是「認領席位時記」**（兩個實測踩到的坑）：
+    1. **重連後不會更新**——重連不重新認領席位 → 席位上留的還是舊版號
+       → 引擎會**永遠**誤判它落後、一直催重連，而它早就重連完了。
+    2. **放過最該提醒的那批**——版本欄位是這一版才加的
+       → 之前綁定的 session 記的是空值 → 判成「不落後」。
+
+    → 改成由**正在服務的 MCP server 每次被呼叫時**回報自己這份程式碼的版本。
+    """
+
+    def test_calling_a_tool_records_the_running_version(self):
+        """**工具呼叫 → 回報版本**（端到端）。"""
+        self.bind_all()
+        with store.tx(self.conn):
+            self.conn.execute("UPDATE roles SET engine_version = '20261101a'")
+        result = self.call("fbflow_status", {})
+        self.assertTrue(result["ok"], result)
+        row = self.conn.execute(
+            "SELECT engine_version FROM roles WHERE session_id = ?",
+            (PLANNER,)).fetchone()
+        self.assertEqual(row["engine_version"], engine.ENGINE_VERSION,
+                         "工具呼叫後沒有回報版本 → 舊 server 永遠被判成落後")
+
+    def test_the_status_response_carries_the_engine_state(self):
+        """**`fbflow_status` 帶著引擎狀態**——每輪都會呼叫的工具。"""
+        self.bind_all()
+        result = self.call("fbflow_status", {})
+        self.assertTrue(result["ok"], result)
+        self.assertIn("engine", result["data"], "status 沒帶 engine 資訊")
+        self.assertEqual(result["data"]["engine"]["current_engine_version"],
+                         engine.ENGINE_VERSION)
+        self.assertFalse(result["data"]["engine"]["stale"],
+                         "剛回報過當前版本卻被判成落後")
+
+    def test_an_outdated_session_is_told_to_reconnect(self):
+        """**落後的 session 拿到可行動的指示**——「請人重連」。"""
+        self.bind_all()
+        with store.tx(self.conn):
+            self.conn.execute("UPDATE roles SET engine_version = '20261101a'")
+        # **不要讓這次呼叫自己把版本補上**——那是新 server 的行為；
+        # 這裡要模擬「舊 server 在說話」→ 它報的還是舊版。
+        self.server.call_tool = self._server_without_version_reporting()
+        result = self.call("fbflow_status", {})
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["data"]["engine"]["stale"],
+                        "舊 server 說話卻沒被判成落後")
+        self.assertIn("/mcp reconnect", result["data"]["engine"]["hint"])
+
+    def test_reporting_the_version_is_cheap(self):
+        """**已經是同一版就不寫**——每個工具呼叫都會走這裡。
+
+        每次都寫＝每個工具呼叫都開一次交易 → SQLite 寫入壓力，
+        而且會跟其他寫入搶鎖。**只在不一樣時才寫**。
+        """
+        self.bind_all()
+        self.call("fbflow_status", {})
+        before = self.conn.execute(
+            "SELECT engine_version FROM roles WHERE session_id = ?",
+            (PLANNER,)).fetchone()["engine_version"]
+        self.assertEqual(before, engine.ENGINE_VERSION)
+
+        # **量實際的寫入次數**——用 SQLite 的總變更數（`total_changes`，唯讀）。
+        before_changes = self.conn.total_changes
+        self.call("fbflow_status", {})
+        self.call("fbflow_status", {})
+        self.assertEqual(self.conn.total_changes, before_changes,
+                         "版本沒變卻還在寫 → 每個工具呼叫都多一次交易")
+
+    def _server_without_version_reporting(self):
+        """**假扮舊 server**：呼叫時不回報版本。"""
+        original = self.server.call_tool
+
+        def call_without_reporting(name, args, params=None):
+            coordinator = self.coordinator
+            note = coordinator.note_session_engine_version
+            coordinator.note_session_engine_version = lambda session_id: None
+            try:
+                return original(name, args, params)
+            finally:
+                coordinator.note_session_engine_version = note
+        return call_without_reporting
+
+
 class TestReadAndStatus(MCPHarness):
 
     def test_read_returns_version_and_snapshot(self):
@@ -484,6 +619,21 @@ class TestReadAndStatus(MCPHarness):
         result = self.call("fbflow_status", {}, session=WORKER)
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["data"]["tasks"], [])
+
+    def test_thinker_cannot_read_cross_work_instructions(self):
+        self.bind_all()
+        first = self.make_work()
+        second = self.coordinator.create_work("先前的單", "R-001", "內容", [])
+        workflow.store_instructions(self.conn, second, [{
+            "problem": "舊做法", "solution": "舊解法", "tags": ["R-001"]}])
+        for target in (first, "all"):
+            result = self.call("fbflow_read", {
+                "target_kind": "instruction", "target_id": target}, session=THINKER)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["data"]["instructions"], [])
+        allowed = self.call("fbflow_read", {
+            "target_kind": "instruction", "target_id": "all"}, session=PLANNER)
+        self.assertEqual(len(allowed["data"]["instructions"]), 1)
 
 
 # ---------------------------------------------------------------- JSON-RPC
@@ -629,6 +779,40 @@ class TestPlannerGetsRequirements(MCPHarness):
         self.assertFalse(result.get("ok"))
         self.assertEqual(result["code"], mcp_server.CODE_NOT_FOUND)
 
+    def test_thinker_cannot_read_worker_selfcheck(self):
+        self.bind_all()
+        created = self.call("fbflow_work_create", {"title": "測試", "requirement_id": "R-001",
+                            "content": "驗收"}, session=PLANNER)
+        self.assertTrue(created.get("ok"), created)
+        work_id = created["data"]["work_id"]
+        marker = "WORKER_PRIVATE_SELFCHECK"
+        self.conn.execute("UPDATE works SET build_result=? WHERE id=?",
+                          (json.dumps({"selfcheck": marker, "outputs": [{"path": "out.txt"}]}), work_id))
+        args = {"target_kind": "work", "target_id": work_id}
+        thinker = self.call("fbflow_read", args, session=THINKER)
+        planner = self.call("fbflow_read", args, session=PLANNER)
+        self.assertTrue(thinker.get("ok"), thinker)
+        self.assertNotIn(marker, json.dumps(thinker))
+        self.assertIn("out.txt", json.dumps(thinker))
+        self.assertIn(marker, json.dumps(planner))
+
+    def test_requirement_draft_rejects_stale_updates(self):
+        registered = self.register(PLANNER, "PLANNER", "P1")
+        self.assertTrue(registered.get("ok"), registered)
+        initial = self.call("fbflow_requirement_draft",
+                             {"text": "草稿", "criterion": "可核對",
+                              "validation_layers": ["logic"]}, session=PLANNER)
+        self.assertTrue(initial.get("ok"), initial)
+        draft = initial["data"]["requirement"]
+        self.assertIsNone(draft["confirmed_at"])
+        update = {"requirement_id": draft["id"], "expected_version": 1,
+                  "text": "已修訂", "criterion": "可核對",
+                  "validation_layers": ["logic"]}
+        second = self.call("fbflow_requirement_draft", update, session=PLANNER)
+        self.assertTrue(second.get("ok"), second)
+        self.assertEqual(second["data"]["requirement"]["draft_version"], 2)
+        self.assertFalse(self.call("fbflow_requirement_draft", update, session=PLANNER).get("ok"))
+
     def test_decompose_prompt_embeds_requirement_id(self):
         prompt = prompts.render_decompose_prompt("T-000001", self.tmp)
         self.assertIn("R-001", prompt)
@@ -646,9 +830,12 @@ class TestHumanCommandsNotExposed(MCPHarness):
             self.assertNotIn(forbidden, names)
 
     def test_tool_count(self):
-        # 12 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
-        # ＋ `fbflow_work_supersede`（需求變了 → 開新工單、舊單標成已取代）。
-        self.assertEqual(len(mcp_server.TOOLS), 12)
+        # 15 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
+        # ＋ `fbflow_work_supersede`（需求變了 → 開新工單、舊單標成已取代）
+        # ＋ `fbflow_report_post_close`（結案後問要不要產生改善意見或新 SKILL）
+        # ＋ `fbflow_requirement_draft`（需求草稿；人確認指定版本一次）
+        # ＋ `fbflow_decompose_complete`（PLANNER 明確提交拆單完成；引擎核對工單覆蓋）。
+        self.assertEqual(len(mcp_server.TOOLS), 15)
 
 
 if __name__ == "__main__":

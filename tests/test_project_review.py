@@ -23,7 +23,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import engine, store, workflow  # noqa: E402
+from fbf_engine import engine, project, store, workflow  # noqa: E402
 from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
 
 
@@ -51,7 +51,7 @@ class ProjectReviewMixin(Harness):
     def _review_row(self):
         return self.conn.execute(
             "SELECT * FROM project_reviews WHERE id = ?",
-            (engine.PROJECT_REVIEW_ID,)).fetchone()
+            (project.review_id(self.conn),)).fetchone()
 
 
 # ---------------------------------------------------------------- A. 退件 LOG
@@ -126,7 +126,7 @@ class TestProjectReviewTrigger(ProjectReviewMixin):
 
         task = self._review_task()
         self.assertEqual(task["assigned_role"], "PLANNER")
-        self.assertEqual(task["project_review_id"], engine.PROJECT_REVIEW_ID)
+        self.assertEqual(task["project_review_id"], project.review_id(self.conn))
         row = self._review_row()
         self.assertEqual(row["state"], workflow.PR_REVIEWING)
         self.assertEqual(int(row["version"]), 1)
@@ -320,7 +320,7 @@ class TestApplyProjectReview(ProjectReviewMixin):
         row = self.conn.execute(
             "SELECT * FROM engine_improvements ORDER BY id DESC LIMIT 1").fetchone()
         self.assertIsNotNone(row, "改善建議必須落表")
-        self.assertEqual(row["review_id"], engine.PROJECT_REVIEW_ID)
+        self.assertEqual(row["review_id"], project.review_id(self.conn))
         self.assertIn("范例", row["suggestion"])
 
     def test_version_mismatch_rejected(self):

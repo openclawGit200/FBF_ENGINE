@@ -348,12 +348,23 @@ def collect_state(conn: sqlite3.Connection) -> Dict[str, Any]:
         health = []
 
     try:
+        # **當前專案代碼那一輪的結案審**（2026-11-28：專案代碼是生命週期的錨點）。
+        code = store.get_setting(conn, "project_code", "")
         review_row = conn.execute(
             "SELECT * FROM project_reviews WHERE id = ?",
-            ("PRJ-001",)).fetchone()
+            (code,)).fetchone()
         project_review = dict(review_row) if review_row else None
     except sqlite3.DatabaseError:
         project_review = None
+
+    try:
+        # **這個專案開過幾輪**（每一輪一個專案代碼）。
+        code_rows = conn.execute(
+            "SELECT code, seq, state, reason, created_at, closed_at"
+            " FROM project_codes ORDER BY seq").fetchall()
+        project_codes = [dict(r) for r in code_rows]
+    except sqlite3.DatabaseError:
+        project_codes = []
 
     return {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -365,6 +376,7 @@ def collect_state(conn: sqlite3.Connection) -> Dict[str, Any]:
         "lease": lease or {},
         "seats": [dict(r) for r in roles],
         "project_review": project_review,
+        "project_codes": project_codes,
         "improvements": collect_improvements(conn),
         "rejections": collect_rejections(conn),
     }
@@ -659,6 +671,9 @@ PAGE_HTML = """<!DOCTYPE html>
       kv.appendChild(document.createTextNode('狀態：'));
       kv.appendChild(el('b', '', pr.state || '-'));
       kv.appendChild(document.createTextNode('　第 ' + (pr.review_count || 0) + ' 輪'));
+      // **專案代碼**（2026-11-28）：每一輪一個代碼 → 看得出這是第幾代專案。
+      kv.appendChild(document.createTextNode('　代碼：'));
+      kv.appendChild(el('b', '', state.project_code || '-'));
       if (pr.reason) {
         kv.appendChild(document.createTextNode('　理由：'));
         kv.appendChild(el('b', '', pr.reason));

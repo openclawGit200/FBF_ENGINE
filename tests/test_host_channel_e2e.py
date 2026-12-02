@@ -74,8 +74,9 @@ class HostChannelHarness(unittest.TestCase):
         self._real_delivery = receipts.delivery_state
         self.host_calls = []  # (handle, text, cli) 紀錄，用於斷言「有送出去」
 
-        def fake_host_send(handle, text, cli="", wait_submit=30, timeout=120):
-            self.host_calls.append((handle, text, cli, wait_submit))
+        def fake_host_send(handle, text, cli="", wait_submit=30, timeout=120,
+                           verbatim=False):
+            self.host_calls.append((handle, text, cli, wait_submit, verbatim))
             return {"state": "delivered", "channel": "host_terminal",
                     "detail": "fake delivered"}
 
@@ -243,7 +244,7 @@ class HostChannelHarness(unittest.TestCase):
 
         # hostterm.send 應該真的被呼叫（經過 send_hostterm）
         self.assertEqual(len(self.host_calls), 1)
-        handle, text, cli, wait_submit = self.host_calls[0]
+        handle, text, cli, wait_submit = self.host_calls[0][:4]
         self.assertEqual(handle, TERM_THINKER)
         self.assertEqual(cli, "", "cli 必須留空讓 resolve_cli 走完整解析")
         self.assertIn(task["id"], text)
@@ -372,8 +373,9 @@ class TestHostDispatchRouting(unittest.TestCase):
 
     def test_term_handle_calls_hostterm_send(self):
         """session_id 以 term_ 開頭 → hostterm.send 被呼叫，cli='host CLI'。"""
-        def fake_send(handle, text, cli="", wait_submit=30, timeout=120):
-            self.host_calls.append((handle, cli))
+        def fake_send(handle, text, cli="", wait_submit=30, timeout=120,
+                      verbatim=False):
+            self.host_calls.append((handle, cli, verbatim))
             return {"state": "delivered", "channel": "host_terminal"}
 
         platform.hostterm.send = fake_send
@@ -385,8 +387,9 @@ class TestHostDispatchRouting(unittest.TestCase):
 
     def test_non_term_handle_does_not_call_hostterm_send(self):
         """非 term_ 開頭 → 不應該呼叫 hostterm.send（走 OpenCode 原生）。"""
-        def fake_send(handle, text, cli="", wait_submit=30, timeout=120):
-            self.host_calls.append((handle, cli))
+        def fake_send(handle, text, cli="", wait_submit=30, timeout=120,
+                      verbatim=False):
+            self.host_calls.append((handle, cli, verbatim))
             return {"state": "delivered", "channel": "host_terminal"}
 
         platform.hostterm.send = fake_send

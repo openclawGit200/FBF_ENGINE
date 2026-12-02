@@ -75,6 +75,24 @@ version: r1
 | 總判 | `pass`／`fail`／`partial`（**程式算**） | `works.verdict` |
 | 交接 | 每棒八欄 | `handoffs` |
 | 軌跡 | 每一次裁決與狀態轉移 | `decisions`／`journal` |
+| **工作指示** | 這張單踩過的坑與當時怎麼解的（PLANNER 結案時交） | `work_instructions` |
+
+## 結案時記工作指示（WI） {#stage-planner-instruction}
+
+**這是給後面同類工單用的**——一張大工作拆成多張小單時，後面那幾張
+不該從零開始踩同一個坑。
+
+結案（`action=close`）時，**可以**在 payload 交 `instructions`：
+
+```
+instructions: [{problem: "當時遇到什麼問題", solution: "當時怎麼解的",
+                 tags: ["專案 SKILL 名", "需求 id"]}]
+```
+
+- **`problem` 與 `solution` 都要有**——只有問題沒有解法的是半句話，不會被記。
+- **`tags` 是配對用的**：同標籤的工單才會拿到這條經驗。
+  用**專案 SKILL 名**（同一類工作）或**需求 id**（同一批工作）。
+- **沒有值得留的就不要交**——留著沒有用���經驗是噪音，會擠掉真正有用的那些。
 
 ## 分解維度 {#stage-planner-decompose}
 
@@ -91,6 +109,37 @@ PLANNER 只能從這幾個面向挑，**不得自創**：
 
 **拆解信號**（任一成立就拆）：超過一個專注時段、驗收條件寫不出三條以內、
 跨到兩個以上獨立子系統、標題裡出現「而且」。
+
+**工單大小：原則上單張不超過半小時（30 分鐘）的施工時間。**
+
+這是**判斷依據，不是硬門檻**——由 PLANNER 在分解時自己判斷，
+THINKER 在解法設計時再判斷一次。理由是**失敗成本**：
+
+一張超大的工單如果產出不如預期，浪費的是整張的時間與花費。
+實測（一份 988 頁型錄的專案）：988 頁那張單獨燒掉全案 **81.9%** 的
+token（161M／197M），跑了 **182 分鐘**；而同一案裡 12 頁的試點單
+只要 **15 分鐘／12M token**——量差 13 倍，工單數卻只差 1 張。
+
+所以拆解時要問的不是「這件事好不好做」，而是**「這件事做壞了要赔多少」**：
+30 分鐘是一個**單次失敗的最大承受額**。
+
+判斷時請估算：
+- **施工時間**（不含等待與模型思考以外的空轉）：一張單從動工到交件。
+- **token 花費**：量級比時間更難預估，但同一型態的工作是可比照的——
+  先看專案裡同型態的工單實際花過多少，再往上推。
+
+估算方式自己判斷（**這裡不給換算公式**——公式會被無腦套用，
+不同專案的頁數、複雜度、模型差異太大）。判斷依據是同型態工單的實績，
+以及「這件事如果做壞了，我能不能承受重做一次」。
+
+**超過 30 分鐘怎麼辦**（按優先順序）：
+1. **拆**——拆成幾張各自 30 分鐘內的小單，串得起來（前一張的產物是後一張的輸入）。
+2. **拆不動就明講**——如果這件事本質上不可分割（例如「遷移整個資料庫」
+   沒有「先遷移一半」這種中間狀態），**不要硬拆成假的兩張**。
+   在工單裡寫清楚預估超過 30 分鐘與原因，讓驗收的人知道這張單的失敗成本比較高。
+
+**三句話原則與工單大小的關係**：三句話講不完的事，通常也做不進半小時。
+反過來講，一張能在半小時內做完的工單，三句話一定講得完。
 
 ## 驗收方式 {#stage-planner-acceptance}
 
@@ -155,10 +204,13 @@ PLANNER 只能從這幾個面向挑，**不得自創**：
 
 1. **讀正本**：`fbflow_read(target_kind="work", target_id=...)` 與 `fbflow_status()`。
 2. **讀交接**：交接檔八欄，特別是「RULES AND NUMBERS IN FORCE」——**門檻可能已變，不要用舊值**。
-3. **照交件清單做**：這一棒要交的欄位由狀態決定（見下）。
-4. **自檢**：照驗收方式跑過，記錄案例數與產物指紋。
-5. **交件**：`fbflow_report_work(task_id, work_id, expected_version, stage, payload, message_id)`。
-6. **別自己改狀態**：交完就停，狀態由協調器推進。
+3. **看先前同類工作的經驗**：派工提示詞有「先前同類工作的經驗（別重蹈）」段
+   時，**先讀完再動工**——那些是前面同型態工單踩過的坑與解法，不要重蹈。
+   （完整清單可用 `fbflow_read(target_kind="instruction", target_id=<單號>)` 查。）
+4. **照交件清單做**：這一棒要交的欄位由狀態決定（見下）。
+5. **自檢**：照驗收方式跑過，記錄案例數與產物指紋。
+6. **交件**：`fbflow_report_work(task_id, work_id, expected_version, stage, payload, message_id)`。
+7. **別自己改狀態**：交完就停，狀態由協調器推進。
 
 **設計階段（`design`）的額外要求**：
 每棒至少交**兩案**解法，由你**在同一棒直接產出**——**不分派 SUBAGENT**、
@@ -295,6 +347,34 @@ PLANNER 只能從這幾個面向挑，**不得自創**：
 
 **總判是程式算的**——THINKER 說 PASS 不等於能結案。
 
+## 專案結案後的改善詢問 {#stage-planner-post-close}
+
+專案結案（雙向追溯通過）**之後**，引擎會派一則提示詞給 PLANNER。
+**那不是叫你去做——是叫你去問 USER。**
+
+問 USER 三個問題（一次問完）：
+
+1. 要不要產生 **MCP 改善意見**（這次流程中引擎哪裡該改）？
+2. 要不要產生 **搭配 SKILL 的改善意見**（這個專案 SKILL 哪裡該改）？
+3. 要不要**從這次工作分析出新的 SKILL**？
+
+**三個都可以不要**——USER 說不要就不要，**不要為了交差而硬做**。
+
+問完用 `fbflow_report_post_close(task_id, expected_version, answers, session_uuid)` 回報：
+
+```
+answers: {
+  mcp_improvements:   [{target, suggestion, reason}],
+  skill_improvements: [{skill, target, suggestion, reason}],
+  new_skill:          {name, purpose, source}
+}
+```
+
+**USER 說不要的那一項就不要給**（省略那個 key）；全部不要就交 `{}`。
+
+**新 SKILL 不在這裡生成**——它要用 Claude Code 的 skill 建立工具做。
+你只要把**需求**交上來（name／purpose／source）。
+
 ---
 
 ## 附錄：工具清單
@@ -306,7 +386,7 @@ PLANNER 只能從這幾個面向挑，**不得自創**：
 |---|---|---|
 | `fbflow_project_join` | 任何 session | **新專案的第一個動作**：把目前專案加入引擎（建正本、席位、設定檔，並把自己綁上去） |
 | `fbflow_register` | 任何 session | **接著呼叫的工具**：綁角色席位、取回私有提示詞（含專屬 UUID） |
-| `fbflow_read` | 已註冊 session | 讀工單／ISSUE／里程碑正本 |
+| `fbflow_read` | 已註冊 session | 讀工單／ISSUE／里程碑正本；`target_kind="instruction"` 讀跨工單的經驗庫 |
 | `fbflow_report_work` | task 指派者 | 交工單這一棒（**不轉狀態**） |
 | `fbflow_report_issue` | task 指派者 | 交 ISSUE 這一棒 |
 | `fbflow_report_milestone` | 里程碑檢視的受派者 | 段末對照結果 |
@@ -314,6 +394,7 @@ PLANNER 只能從這幾個面向挑，**不得自創**：
 | `fbflow_work_supersede` | PLANNER | **需求變了 → 開新工單後，把舊工單標成已取代**（不改舊單的內容與狀態） |
 | `fbflow_issue_create` | WORKER／THINKER | 發起 ISSUE |
 | `fbflow_milestone_create` | PLANNER | 建立里程碑 |
+| `fbflow_report_post_close` | PLANNER | **結案後的改善詢問結果**（問完 USER 後回報三選一） |
 | `fbflow_status` | 已註冊 session | 自己的任務、待處理缺口、目前里程碑 |
 
 **第一步：`fbflow_project_join`（還沒加入這個專案的話）→ 接著 `fbflow_register`**：

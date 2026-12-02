@@ -76,7 +76,10 @@ class TestClassify(unittest.TestCase):
 
 class TestEngineOnlyNudgesWhenReallyIdle(Harness):
 
-    def _backdate_task(self, task_id, minutes=20):
+    def _backdate_task(self, task_id, minutes=None):
+        """把這一棒的時間往回推。**不寫死分鐘數**——門檻是引擎常數。"""
+        if minutes is None:
+            minutes = engine.WAKE_UP_SECONDS // 60 + 1
         old = (datetime.datetime.now() - datetime.timedelta(minutes=minutes)).isoformat(
             timespec="seconds")
         with store.tx(self.conn):
@@ -96,7 +99,7 @@ class TestEngineOnlyNudgesWhenReallyIdle(Harness):
         self.coordinator.tick()
         task = self.open_task("W-001", workflow.DESIGN)
         self.assertIsNotNone(task)
-        self._backdate_task(task["id"], minutes=40)
+        self._backdate_task(task["id"], minutes=engine.WAKE_UP_SECONDS // 60 + 10)
         return task
 
     def test_waiting_for_the_model_is_not_woken_up(self):
@@ -132,12 +135,24 @@ class TestEngineOnlyNudgesWhenReallyIdle(Harness):
         self.assertEqual(row["status"], "open", "剛被壓縮卻被收掉重派")
 
     def test_idle_is_still_woken_up_and_cancelled(self):
-        """**真的沒動靜 → 照舊**：先喚醒，逾時才收掉重派。"""
+        """**真的沒動靜 → 照舊**：先喚醒，逾時才收掉重派。
+
+        ⚠️ **喚醒與收掉是兩個門檻**（2026-11-28 使用者裁決）：
+        閒置滿 30 分鐘先推一把，閒置滿 60 分鐘才放棄那一棒。
+        中間那段**不能收掉**——收了角色就回不來了，
+        而且「喚醒」的存在意義（在放棄之前先推一把）就沒了。
+        """
         task = self._prepare()
         self._set_host_state(hostact.STATE_IDLE)
         self.coordinator.tick()
         self.assertTrue(self._wakeup_rows(), "真的沒動靜卻沒被叫")
-        self._backdate_task(task["id"], minutes=40)
+        # 已經喚醒、但還沒到收掉的門檻 → 那一棒要留著
+        row = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
+                                (task["id"],)).fetchone()
+        self.assertEqual(row["status"], "open",
+                         "喚醒之後不該立刻收掉——喚醒就是要把它叫回來")
+        # 超過收掉的門檻才收
+        self._backdate_task(task["id"], minutes=engine.ROLE_STALL_SECONDS // 60 + 1)
         self.coordinator.tick()
         row = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
                                 (task["id"],)).fetchone()
@@ -151,9 +166,11 @@ class TestEngineOnlyNudgesWhenReallyIdle(Harness):
         row = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
                                 (task["id"],)).fetchone()
         self.assertEqual(row["status"], "open",
-                         "查不到宿主紀錄就照 30 分鐘收掉 → 可能誤殺")
-        # 超過加倍門檻才收
-        self._backdate_task(task["id"], minutes=80)
+                         "查不到宿主紀錄就照一般門檻收掉 → 可能誤殺")
+        # 超過**加倍**門檻才收
+        self._backdate_task(task["id"],
+                            minutes=engine.ROLE_STALL_SECONDS // 60
+                            * engine.UNKNOWN_ACTIVITY_MULTIPLIER + 1)
         self.coordinator.tick()
         row = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
                                 (task["id"],)).fetchone()

@@ -33,7 +33,8 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import compact, hostact, platform, prompts, receipts, store, workflow
+from . import (compact, hostact, hostterm, platform, project, prompts, receipts,  # noqa: E501
+               store, workflow)
 
 #: outbox 狀態。詞彙沿用既有 INFORM 通道（v1 專案的 `workflow_outbox` 表），
 #: 讓兩套系統對同一件事的描述一致：
@@ -93,6 +94,96 @@ def _idle_hours(timestamp: str) -> float:
 MAX_SUBMISSIONS_PER_TICK = 50
 
 
+def _age_minutes(timestamp: Optional[str]) -> float:
+    """從時間字串算出「距今幾分鐘」。沒有紀錄或格式不對 → 回 0。"""
+    if not timestamp:
+        return 0.0
+    try:
+        moment = time.strptime(timestamp[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return 0.0
+    return max(0.0, (time.time() - time.mktime(moment)) / 60.0)
+
+
+def _dict_list(value: Any) -> List[Dict[str, Any]]:
+    """把可能是陣列的東西整理成「只含 dict 的清單」。
+
+    **模型交來的形狀不可信**：可能是 None、單一 dict、字串、陣列。
+    一律先整理成清單再處理——不整理就會在迭代時炸掉。
+    """
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def start_new_project(conn: sqlite3.Connection, actor: str = "human",
+                      reason: str = "") -> Dict[str, Any]:
+    """**專案已結案、又有了新工作 → 開一個新專案（發新的專案代碼）。**
+
+    **使用者裁決（2026-11-28）**：
+
+    1. 走**專案建立流程** → 一個新專案代碼。
+    2. **專案已結案**（不管復盤做完沒）→ **只要開新工單，就視為新專案** →
+       新的專案代碼。
+
+    **為什麼要換代碼**（這次改動真正要修的洞）：
+    以前「這個專案是誰」是**寫死的** `PRJ-001` ＋ `settings.closed_at`，
+    專案代碼只是拿來顯示的 → 復盤產出**跨輪累積、從不清空**，
+    復盤的**輸入**（退件紀錄）也不分輪 → PLANNER 每一輪都在重講上一輪的故事，
+    還漏掉這一輪真正該反思的退件（實測 2026-11-27：同一件事記了 3 次、
+    本輪的 4 筆退件一筆沒提）。
+
+    **現在**：專案代碼就是生命週期的錨點——
+    結案審、結案後詢問、復盤產出全部掛在**當前代碼**上 → 每一輪自然分開。
+
+    **不動的**：已結案的工單、上一輪的結案理由（那是歷史，不是錯了要清掉）。
+
+    **做成模組層函式**（不用 Coordinator 方法）：它只需要 `conn`，
+    而「人下指令」這條路徑走的是 CLI、拿不到 Coordinator。
+    """
+    with store.tx(conn):
+        old_code = project.current_code(conn)
+        # **還沒結案 → 不開新的**：現在這一輪還在跑，開新的等於把
+        # 正在進行的工作切掉。判準是「這個專案代碼封存了沒有」
+        # （不是 `closed_at`——那個會被清掉，判準必須耐得住）。
+        if not project.is_closed(conn, old_code):
+            return {"ok": True, "reopened": False, "project_code": old_code,
+                    "message": "這個專案還沒結案，不用開新的"}
+        previous = conn.execute(
+            "SELECT reason FROM project_reviews WHERE id = ?", (old_code,)).fetchone()
+        previous_reason = previous["reason"] if previous else ""
+        new_code = project.issue_code(conn, reason=reason or "專案有了新工作")
+        store.set_setting(conn, "closed_at", "")
+        store.set_setting(conn, "closed_by", "")
+        # **收掉上一輪還開著的單**——它們問的是「上一輪的工作」。
+        # 不收的話它們會**擋住新的結案檢視**（`_maybe_review_project` 會看到
+        # 「還有開著的 task」就停）——實測就卡在這裡。
+        stale: List[str] = []
+        for stage, op in ((workflow.STAGE_POST_CLOSE, "post_close.cancel"),
+                          (workflow.STAGE_PROJECT_REVIEW, "project_review.cancel")):
+            for r in conn.execute(
+                    "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
+                    (stage,)).fetchall():
+                conn.execute(
+                    "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                    (store.now(), r["id"]))
+                store.journal(conn, op, r["id"], actor=actor,
+                              detail={"reason": "專案重新開案", "project_code": new_code})
+                stale.append(r["id"])
+        store.journal(conn, "project.open", new_code, actor=actor,
+                      detail={"reason": reason or "專案有了新工作",
+                              "previous_code": old_code,
+                              "previous_reason": previous_reason,
+                              "cancelled_tasks": stale})
+    return {"ok": True, "reopened": True, "project_code": new_code,
+            "previous_code": old_code,
+            "message": "已開新專案（代碼 %s）——下一輪 tick 會派結案檢視" % new_code}
+
+
 class _StaleSubmission(Exception):
     """套用時樂觀鎖沒中（版本被別人改過）→ **整筆交易回滾**、標 `stale`。
 
@@ -111,7 +202,15 @@ MAX_STAGE_REJECTIONS = 3
 #: 這是「最後一個會讓單子靜靜卡住的洞」：其他重派路徑都假設角色會回應。
 #: 計時基準是**角色最近一次交件**，不是某一棒的建立時間——
 #: 同一個 session 排了多棒時，後面幾棒是「在排隊」而不是「失聯」。
-ROLE_STALL_SECONDS = 30 * 60
+#:
+#: **必須大於 `WAKE_UP_SECONDS`**（2026-11-28 使用者裁決「session 閒置
+#: 30 分鐘才提示下一步」）：兩者**共用同一個計時基準**（`_activity_baseline`），
+#: 而且 `tick()` 裡**喚醒排在收掉之前**——門檻一樣的話，兩件事會在
+#: **同一分鐘**發生：引擎一邊喊「現在輪到你了」，一邊把那棒收掉重派 →
+#: 角色同時收到**催促＋全新派工**兩則訊息（更吵），
+#: 而且「喚醒」的存在意義（在放棄之前先推一把）直接消失。
+#: 這裡留 **30 分鐘的差距**：閒置 30 分鐘時先推一把，60 分鐘才真的放棄。
+ROLE_STALL_SECONDS = 60 * 60
 
 #: **模型端停滯多久才記一個健康事件**（秒）。
 #:
@@ -135,13 +234,84 @@ STUCK_MINUTES = 45
 #: 待人處理停多久算「等人太久」（分鐘）——巡檢用。
 AWAITING_TOO_LONG_MINUTES = 240
 
-#: 派工後多久還沒交件就**喚醒**一次（秒）。
-WAKE_UP_SECONDS = 10 * 60
+#: **單張工單的施工時間上限**（Lean 的小批量；2026-12-01）。
+#:
+#: spec 早就寫了這條（「單張工單的施工時間原則上不超過 30 分鐘」
+#: ——**判斷依據，不是硬門檻**），但它一直沒有任何後果：
+#: live 實測 W-010 的 build 棒跑了 100 分鐘 → 後面 4 張單全部排隊等它。
+#: 這裡把它變成**可量測、可回報**的東西（`_oversized_work_problems`）。
+WORK_SIZE_LIMIT_MINUTES = 30
+
+#: 一張單自上次交件之後被「逾時收掉重派」幾次，就算「根本沒在試」（巡檢用）。
+#:
+#: 這個門檻不是隨便抓的數字：實測（2026-11-27）專案結案檢視被連續收掉重派
+#: **18 次**，每一輪只寫一句「逾時重派」→ 人完全看不出來是
+#: **交件的 MCP 工具被 deny 規則擋掉**。三次就足以判定「不是運氣不好」。
+REDISPATCH_STALL_THRESHOLD = 3
+
+#: 每一類單子「交件」要呼叫的 MCP 工具——**巡檢提醒用**。
+#:
+#: 為什麼要記在程式裡（而不是寫在提示詞裡）：交不出去時要能直接說出
+#: **該呼叫哪個工具、task_id 是多少**。只說「請交件」等於把診斷推回給人。
+#: 簽名照 `mcp_server.py` 的工具定義，兩邊不一致就會教錯人。
+REPORT_TOOL_BY_KIND = {
+    "work": "fbflow_report_work(task_id, work_id, expected_version, payload, message_id)",
+    "issue": "fbflow_report_issue(task_id, issue_id, expected_version, payload, message_id)",
+    "milestone": "fbflow_report_milestone(task_id, milestone_id, expected_version,"
+                 " action, reason, session_uuid)",
+    "project_review": "fbflow_report_project_review(task_id, expected_version, action,"
+                      " reason, new_works, improvements, session_uuid)",
+    "post_close": "fbflow_report_post_close(task_id, expected_version, answers, session_uuid)",
+}
+
+#: 巡檢訊息裡各類單子的中文名。
+TARGET_LABEL_BY_KIND = {
+    "work": "工單",
+    "issue": "ISSUE",
+    "milestone": "里程碑檢視",
+    "project_review": "專案結案檢視",
+    "post_close": "結案後復盤",
+}
+
+
+def target_kind_of(row: Any) -> Tuple[str, str]:
+    """一列 task 屬於**哪一類單、哪一張單**。
+
+    一張單可以走很多棒（design／verify／…），但它永遠是「工單」或「ISSUE」；
+    里程碑檢視、專案結案檢視、結案後復盤則是**專案層級**的單。
+    巡檢要知道「該呼叫哪個回報工具」，就得先把這張單歸類。
+    """
+    for kind, column in (("work", "work_id"), ("issue", "issue_id"),
+                         ("milestone", "milestone_id"),
+                         ("project_review", "project_review_id"),
+                         ("post_close", "post_close_id")):
+        value = row[column]
+        if value:
+            return kind, value
+    return "", ""
+
+#: session **閒置多久才提示下一步**（秒）——「提示下一步」＝**喚醒**。
+#:
+#: 喚醒的訊息會告訴角色「現在輪到誰做、這張單、這一棒是什麼」，
+#: 所以它是在 session 已經沒有任何動作之後，引擎再推一把。
+#:
+#: **2026-11-28 使用者裁決**：由 10 分鐘延長到 **30 分鐘**
+#: ——閒置中的 session 不要被太早吵到。
+#:
+#: ⚠️ **必須小於 `ROLE_STALL_SECONDS`**（逾時收掉重派）：兩個機制共用同一個
+#: 計時基準，門檻一樣會在同一分鐘一起發生 → 變成「催促＋收掉」同時上。
+#: 現在是 30 分鐘推一把、60 分鐘才放棄。
+WAKE_UP_SECONDS = 30 * 60
 
 #: 同一棒最多喚醒幾次（避免一直叫）。
 MAX_WAKE_UPS = 3
 
 #: 兩次喚醒之間至少隔多久（秒）。
+#:
+#: ⚠️ **這是「已經開始催之後」的間隔**，不是「閒置多久才開始催」
+#: （那是 `WAKE_UP_SECONDS`）。所以現在的節奏是：
+#: 閒置 30 分鐘 → 第 1 次；之後每 10 分鐘再推一次，最多 3 次；
+#: 60 分鐘時引擎放棄那一棒、收掉重派。
 WAKE_UP_REPEAT_SECONDS = 10 * 60
 
 #: **閒置落定期**（秒）：session 多久沒有任何活動，才算「真的閒下來了」。
@@ -166,11 +336,22 @@ MAX_CONTEXT_EXPIRIES = 3
 #: 流程停下來等人類裁決」）。
 MAX_ISSUE_RETURNS = 2
 
-#: **專案結案檢視**用的固定 ID。
+#: **舊正本裡那兩列的固定 ID**（2026-11-28 起不再拿來控管生命週期）。
 #:
-#: 一個專案一輪接一輪（補工單 → 再檢視），所以用固定 ID ＋ `version` 樂觀鎖，
-#: 不用流水號（流水號會讓「這一輪是第幾輪」散在多列裡）。
-PROJECT_REVIEW_ID = "PRJ-001"
+#: 以前「這個專案是誰」是**寫死的** `PRJ-001` ＋ `settings.closed_at`，
+#: 專案代碼只是拿來顯示的 → 復盤產出**跨輪累積、從不清空**，
+#: 復盤的**輸入**（退件紀錄）也不分輪 → PLANNER 每一輪都在重講上一輪的
+#: 故事，還漏掉這一輪真正該反思的退件。
+#:
+#: 現在**專案代碼才是生命週期的錨點**：
+#: - 結案審的 ID ＝當前專案代碼（`project.review_id(conn)`）
+#: - 結案後詢問的 ID ＝同代碼的 `PCR-` 版本（`project.post_close_id(conn)`）
+#:
+#: 這兩個常數**只留給舊資料遷移**（見 `project.ensure_rows`）：
+#: 升級前的正本裡那一列 `PRJ-001` 要**補登**到第一代專案代碼上，
+#: 否則那個專案會看起來「從來沒結案過」。
+LEGACY_PROJECT_REVIEW_ID = project.LEGACY_REVIEW_ID
+LEGACY_POST_CLOSE_REVIEW_ID = project.LEGACY_POST_CLOSE_ID
 
 #: 派工提示詞裡帶多少筆退件紀錄給 PLANNER 復盤（太多就看不清重點）。
 MAX_REJECTION_SUMMARY = 30
@@ -184,7 +365,7 @@ MAX_REJECTION_SUMMARY = 30
 #:
 #: **改了引擎就要換版本號**：新版靠它判斷「持有者是不是舊版」並強制接手 ✓
 #: （同版本不會搶 → 舊行程會一直霸著租約，新程式碼永遠載入不了 ✓）。
-ENGINE_VERSION = "20261125i"
+ENGINE_VERSION = "20261202e"
 
 
 class Coordinator:
@@ -754,10 +935,10 @@ class Coordinator:
             bound += 1
         return bound
 
-    def _pick_session(self, role: str) -> Optional[Dict[str, Any]]:
-        """派工對象選擇（規格第 6 節）。
+    def _seat_candidates(self, role: str) -> List[Dict[str, Any]]:
+        """這個角色**有哪些席位**，依派工優先序排好。
 
-        優先序：**未完成工單數最少 → 最久未被指派 → session ID 字典序**。
+        優先序（規格第 6 節）：**未完成工單數最少 → 最久未被指派 → session ID 字典序**。
         """
         rows = self.conn.execute(
             "SELECT r.session_id AS session_id, r.role AS role, r.short_name AS short_name,"
@@ -768,12 +949,93 @@ class Coordinator:
             "         AS last_assigned"
             " FROM roles r WHERE r.role = ? AND r.status = 'active'"
             "   AND r.session_id IS NOT NULL AND r.session_id <> ''", (role,)).fetchall()
-        if not rows:
-            return None
         ordered = sorted(rows, key=lambda r: (int(r["load"]),
                                              (r["last_assigned"] or ""),
                                              str(r["session_id"])))
-        return dict(ordered[0])
+        return [dict(r) for r in ordered]
+
+    def _pick_session(self, role: str) -> Optional[Dict[str, Any]]:
+        """這個角色現在**有沒有席位**（不看忙不忙）。
+
+        **「有席位」≠「可以派」**——派工要用 `_pick_free_session`。
+        這裡只回答「這個人認領席位了嗎」，給席位對位與
+        `unassigned_targets`（有沒有人可以去接手）用。
+        """
+        rows = self._seat_candidates(role)
+        return rows[0] if rows else None
+
+    def _pick_free_session(self, role: str) -> Optional[Dict[str, Any]]:
+        """派工對象：**只挑現在可以接單的席位**。
+
+        沒有閒置席位就回 None → 這張單**等下一趟 tick**再派，
+        不硬塞給正在忙的人（使用者裁決 2026-11-27：「一張一張派」）。
+        """
+        for row in self._seat_candidates(role):
+            if self._seat_is_free(row["role"], row["session_id"]):
+                return row
+        return None
+
+    def _seat_presence(self, session_id: str) -> str:
+        """這個 session 現在忙不忙（`busy`／`idle`／`unknown`）。
+
+        **宿主認得最准**：它直接說這個 agent 正在跑還是不在跑
+        （`hostterm.scan_sessions()` 收的 `state` 欄位）。
+        說不出來（沒接 agent、純 shell、宿主認不出來）→ `unknown`
+        ——**不要猜**。
+        """
+        if not session_id:
+            return hostterm.UNKNOWN
+        presence = hostterm.presence_of_handle(self._host_sessions(), session_id)
+        if presence != hostterm.UNKNOWN:
+            return presence
+        row = self.conn.execute(
+            "SELECT agent FROM roles WHERE session_id = ?", (session_id,)).fetchone()
+        agent = ((row["agent"] if row else "") or "").strip().lower()
+        if agent == "opencode":
+            return platform.presence_of(self.endpoint, session_id, self.binary)
+        return presence
+
+    def _seat_is_free(self, role: str, session_id: str) -> bool:
+        """**派工閘門**：這個 session 現在可以接單嗎。
+
+        兩道條件（任何一道不成立 → 不派）：
+
+        1. **正本**：手上沒有開著的單（有一張在做 → 不是閒置）。
+        2. **宿主**：現在不是在忙（宿主說它正在跑回合 → 忙）。
+
+        **查不到宿主狀態 → 不擋**（`unknown`）：正本那一道已經擋住
+        「手上還有單」的情況；再擋會讓整條流程卡住，卻沒有任何證據說它忙。
+        寧可派出去（頂多重疊一次），也不要靜靜停擺。
+
+        為什麼要有第 2 條（使用者裁決 2026-11-27）：
+        「一張一張派」不只是「一個人同時只有一張單」——
+        **剛交完件、回合還沒結束**的 session 也不算閒置。
+        這時候塞新單下去，提示詞會插進正在跑的那一回合，
+        agent 就在同一個回合裡連做兩張 → **拆單變成沒有意義**
+        （三小時的工作拆成六張，session 還是一次做完）。
+        """
+        if not role or not session_id:
+            return False
+        inflight = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE assigned_session = ?"
+            " AND status = 'open'", (session_id,)).fetchone()["n"]
+        if inflight:
+            return False
+        presence = self._seat_presence(session_id)
+        return presence != hostterm.BUSY
+
+    def _seat_block_reason(self, role: str) -> str:
+        """派不出去的原因（給人看）：`""`／`no_seat`／`busy`。
+
+        - `no_seat`：這個角色根本沒人認領席位 → 要人去開 session。
+        - `busy`：席位有人，但**現在不能接單**（手上已有單、或正在跑回合）
+          → 不用找人，等下一趟 tick 就會再派。
+        """
+        if not self._seat_candidates(role):
+            return "no_seat"
+        if self._pick_free_session(role) is not None:
+            return ""
+        return "busy"
 
     # ------------------------------------------------------------ 建立
 
@@ -791,12 +1053,33 @@ class Coordinator:
 
     def create_work(self, title: str, requirement_id: str, content: str,
                     expected_outputs: List[Any], milestone_id: str = "",
-                    role: str = "", skill: str = "") -> str:
+                    role: str = "", skill: str = "", depends_on: Optional[List[str]] = None,
+                    contract_on: Optional[Dict[str, str]] = None,
+                    validation_layers: Optional[List[str]] = None,
+                    layer_ownership: Optional[Dict[str, str]] = None) -> str:
         """建立工單（狀態 `backlog`）。
 
         `skill`＝**搭配的專案 SKILL**（spec：PLANNER 填寫工作名稱、內容、解法、
         驗收方式、搭配的專案 SKILL）。它會寫進工單檔案與每一棒派工提示詞。
+
+        `contract_on`＝**契約先行（DUMMY）依賴**：`{"<前置工單ID>": "<契約摘要>"}`。
+        它的意思是「我等的是這張前置單的**契約**（介面／資料格式／假產出），
+        不是等它**結案**」→ 前置還在做的時候，這張單就能開工。
+        對應的解法：先照契約做（可並行），最後用一張「一致性比對」工單比對真實產出。
+
+        `validation_layers`／`layer_ownership`＝**驗證層級**（2026-12-02 DEC-022）。
+        見 `_guard_validation_layers()`。
         """
+        # **專案已結案 ＋ 開新工單 ＝ 新專案**（使用者裁決 2026-11-28）：
+        # 「專案已結案，不管是不是復盤完了，只要開新工單，就視為新專案」
+        # → 發一個**新的專案代碼**。
+        #
+        # 為什麼要在**建立這張工單之前**換代碼：這張工單屬於新的一輪，
+        # 所以它要記新代碼（`works.project_code`）。
+        #
+        # 為什麼掛在這裡：這是**所有**開單路徑的收口——
+        # 分解、需求變了開新單、里程碑補工單、專案結案檢視補工單，
+        # 全都走這裡。掛在別處就會漏掉某條路。
         with store.tx(self.conn):
             requirement = self.conn.execute(
                 "SELECT * FROM requirements WHERE id = ?", (requirement_id,)).fetchone()
@@ -809,17 +1092,185 @@ class Coordinator:
             if has_milestone and not milestone_id:
                 raise ValueError("此專案有里程碑，工單必須指定 milestone_id")
             work_id = store.next_id(self.conn, "works", "W", 3)
+            dependencies = [] if depends_on is None else depends_on
+            if not isinstance(dependencies, list):
+                raise ValueError("depends_on 必須是工單 ID 陣列")
+            for predecessor in dependencies:
+                if not isinstance(predecessor, str):
+                    raise ValueError("前置工單 ID 必須是字串")
+                row = self.conn.execute(
+                    "SELECT w.superseded_by, m.seq FROM works w LEFT JOIN milestones m"
+                    " ON m.id=w.milestone_id WHERE w.id=?", (predecessor,)).fetchone()
+                if row is None or row["superseded_by"]:
+                    raise ValueError("前置工單不存在或已被取代：" + predecessor)
+                if milestone_id and row["seq"] is not None and self.conn.execute(
+                    "SELECT 1 FROM milestones WHERE id=? AND seq<?",
+                    (milestone_id, row["seq"])).fetchone():
+                    raise ValueError("前置工單位於較晚的里程碑：" + predecessor)
+            # **契約先行（DUMMY）依賴**（2026-12-01）。
+            # 形狀：`{"<前置工單ID>": "<契約摘要>"}`。
+            #
+            # **驗什麼**：
+            # 1. 鍵必須是字串、值必須是非空字串（契約摘要不能空——
+            #    空契約等於沒契約，下游會無從依循）。
+            # 2. 必須指向**既有且未被取代**的工單（跟 depends_on 同一套檢查）。
+            # 3. **不能同時出現在 `depends_on`**：同一張前置「既等結案又等契約」
+            #    是自相矛盾（等結案就已經包含了契約）→ 直接擋下並說清楚。
+            contract_deps: Dict[str, str] = {}
+            for predecessor, summary in (contract_on or {}).items():
+                if not isinstance(predecessor, str) or not predecessor:
+                    raise ValueError("契約依賴的前置工單 ID 必須是非空字串")
+                if not isinstance(summary, str) or not summary.strip():
+                    raise ValueError(
+                        "契約依賴 %s 必須附上契約摘要（介面／資料格式／假產出）"
+                        "——空的契約等於沒契約" % predecessor)
+                row = self.conn.execute(
+                    "SELECT superseded_by FROM works WHERE id=?", (predecessor,)).fetchone()
+                if row is None or row["superseded_by"]:
+                    raise ValueError("契約依賴的前置工單不存在或已被取代：" + predecessor)
+                if predecessor in dependencies:
+                    raise ValueError(
+                        "前置工單 %s 不能同時出現在 depends_on 與 contract_on"
+                        "——depends_on 是等它結案，contract_on 是照它的契約先開工"
+                        "（要等結案就已經包含契約了）" % predecessor)
+                contract_deps[predecessor] = summary
+            # **驗證層級守衛**（2026-12-02 DEC-022）。
+            # 見 `_guard_validation_layers()`：層級屬於需求、不得由切單時自決。
+            work_layers, ownership = self._guard_validation_layers(
+                requirement, validation_layers, layer_ownership)
+            if project.is_closed(self.conn):
+                start_new_project(self.conn, actor="engine",
+                                  reason="專案已結案 → 開新專案")
+            code = project.current_code(self.conn)
             self.conn.execute(
                 "INSERT INTO works(id, title, requirement_id, milestone_id, state, version,"
-                " assigned_role, content, expected_outputs, skill, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,1,?,?,?,?,?,?)",
+                " assigned_role, content, expected_outputs, skill, project_code, depends_on,"
+                " contract_on, validation_layers, layer_ownership, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?)",
                 (work_id, title, requirement_id, milestone_id or None, workflow.BACKLOG,
                  role or None, content, json.dumps(expected_outputs or [], ensure_ascii=False),
-                 skill or None, store.now(), store.now()))
+                 skill or None, code, json.dumps(list(dict.fromkeys(dependencies))),
+                 json.dumps(contract_deps, ensure_ascii=False),
+                 json.dumps(work_layers, ensure_ascii=False),
+                 json.dumps(ownership, ensure_ascii=False),
+                 store.now(), store.now()))
             store.journal(self.conn, "work.create", work_id,
                           detail={"requirement_id": requirement_id,
-                                  "milestone_id": milestone_id})
+                                  "milestone_id": milestone_id,
+                                  "project_code": code,
+                                  "contract_on": contract_deps,
+                                  "validation_layers": work_layers,
+                                  "layer_ownership": ownership})
+        # **新工單 → 收掉還開著的「專案結案檢視」單**（2026-11-27 使用者裁決
+        # 「一張一張派」之後加的）。
+        #
+        # 為什麼要收：那張單的**前提**是「所有工單都結案了」——
+        # 現在有新工單，前提就不成立。它還開著就會**佔住 PLANNER 的席位**，
+        # 而席位被佔住 → 後面所有該 PLANNER 做的棒都派不出去（實測：
+        # WI 測試裡第二張單卡在「找不到 acceptance_design 的待辦」）。
+        # 結案檢視會在所有工單都結案時**重新派**（`_maybe_review_project`），
+        # 所以收掉它不會漏掉判定。
+        self._cancel_stale_project_review(work_id)
         return work_id
+
+    def _guard_validation_layers(self, requirement: Any,
+                                 validation_layers: Optional[List[str]],
+                                 layer_ownership: Optional[Dict[str, str]]
+                                 ) -> Tuple[List[str], Dict[str, str]]:
+        """**驗證層級守衛**（2026-12-02 DEC-022）→ 回 `(本單的層, 層歸屬表)`。
+
+        **這是「能限死就限死」的地方**：spec 說「層級是需求的一部分，
+        不是 PLANNER 切單時能自己決定的細節」——所以這裡**不是提示詞提醒，
+        是程式擋**。擋不住才會漏到「驗收 PASS 但上線即壞」。
+
+        **三條規則**：
+        1. **本單必須宣告層級**，且必須是**需求宣告層級的子集**
+           ——不能驗需求沒宣告的東西（那是自己加戲）。
+        2. **需求宣告、但本單不驗的層，必須指明歸屬哪張單**
+           ——沒歸屬＝責任真空（「上游說成功、下游沒動作」）。
+        3. 歸屬的層必須是需求宣告過的層（不能亂指）。
+
+        **舊需求（宣告為空）怎麼辦**：**不擋**。
+        引擎升版前確認的需求沒有層級欄位 → 硬擋等於擋掉所有既有流程。
+        但**新草稿**（走 `fbflow_requirement_draft`）一律要宣告 → 新流程全部有層級。
+        """
+        try:
+            required_layers = workflow.normalize_layers(
+                json.loads(requirement["validation_layers"] or "[]"))
+        except (TypeError, ValueError):
+            required_layers = []
+        # **舊需求沒有層級 → 不擋**（見 docstring）。
+        if not required_layers:
+            return [], {}
+
+        problem = workflow.layer_input_problem(validation_layers)
+        if problem:
+            raise ValueError(
+                "%s（需求 %s 宣告要驗 %s）"
+                % (problem, requirement["id"],
+                   workflow.layer_names(required_layers)))
+        work_layers = workflow.normalize_layers(validation_layers)
+
+        outside = [l for l in work_layers if l not in required_layers]
+        if outside:
+            raise ValueError(
+                "這張單要驗 %s 層，但需求 %s 只宣告 %s 層——"
+                "不能驗需求沒宣告的層（層級屬於需求，不在切單時自決）"
+                % (workflow.layer_names(outside),
+                   requirement["id"],
+                   workflow.layer_names(required_layers)))
+
+        ownership: Dict[str, str] = {}
+        if not isinstance(layer_ownership or {}, dict):
+            raise ValueError("layer_ownership 必須是「層 → 工單 ID」的物件")
+        for layer, owner in (layer_ownership or {}).items():
+            if layer not in required_layers:
+                raise ValueError(
+                    "layer_ownership 指了 %s 層，但需求 %s 只宣告 %s 層"
+                    % (layer, requirement["id"],
+                       workflow.layer_names(required_layers)))
+            if not isinstance(owner, str) or not owner.strip():
+                raise ValueError("layer_ownership 的 %s 層必須指明歸屬哪張工單" % layer)
+            ownership[layer] = owner.strip()
+
+        # **需求宣告的每一層都要有歸屬方**——本單自己驗的算一種。
+        # **同需求其他工單已宣告的層也算**（拆單是多張單一起cover一條需求的）。
+        covered = set(work_layers) | set(ownership)
+        for row in self.conn.execute(
+                "SELECT validation_layers FROM works WHERE requirement_id=?"
+                " AND COALESCE(superseded_by,'')=''", (requirement["id"],)).fetchall():
+            try:
+                covered.update(workflow.normalize_layers(
+                    json.loads(row["validation_layers"] or "[]")))
+            except (TypeError, ValueError):
+                pass
+        uncovered = [l for l in required_layers if l not in covered]
+        if uncovered:
+            raise ValueError(
+                "需求 %s 宣告要驗 %s 層，但沒有人負責——"
+                "每一層都要有歸屬方：這張單驗它，或用 layer_ownership 指明哪張單驗"
+                "（沒有歸屬＝責任真空：上游說成功、下游沒動作，沒人發現）"
+                % (requirement["id"],
+                   workflow.layer_names(uncovered)))
+        return work_layers, ownership
+
+    def _cancel_stale_project_review(self, work_id: str) -> List[str]:
+        """收掉還開著的「專案結案檢視」單（前提已不成立：專案又有新工單）。"""
+        cancelled: List[str] = []
+        with store.tx(self.conn):
+            stale = [r["id"] for r in self.conn.execute(
+                "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
+                (workflow.STAGE_PROJECT_REVIEW,)).fetchall()]
+            for task_id in stale:
+                self.conn.execute(
+                    "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                    (store.now(), task_id))
+                store.journal(self.conn, "project_review.cancel", task_id,
+                              actor="engine",
+                              detail={"reason": "專案有了新工單 %s" % work_id,
+                                      "stage": workflow.STAGE_PROJECT_REVIEW})
+                cancelled.append(task_id)
+        return cancelled
 
     def supersede_work(self, work_id: str, replacement_work_ids: List[str],
                        reason: str, session_id: str = "") -> Dict[str, Any]:
@@ -860,6 +1311,12 @@ class Coordinator:
             if work["superseded_by"]:
                 raise ValueError("工單 %s 已經被取代了（%s）"
                                  % (work_id, work["superseded_by"]))
+            dependent = self.conn.execute(
+                "SELECT w.id FROM works w, json_each(w.depends_on) d WHERE d.value=?"
+                " AND COALESCE(w.superseded_by,'')='' AND w.state<>? LIMIT 1",
+                (work_id, workflow.CLOSED)).fetchone()
+            if dependent:
+                raise ValueError("請先替換仍依賴此前置工單的工單：" + dependent["id"])
             for rid in replacements:
                 if rid == work_id:
                     raise ValueError("工單不能取代自己")
@@ -911,6 +1368,18 @@ class Coordinator:
                           detail={"work_id": work_id, "trigger_kind": trigger_kind})
         return issue_id
 
+    def _host_agent_of(self, session_id: str) -> str:
+        """宿主說這個終端跑的是哪個 agent（`claude`／`opencode`…）。
+
+        **只有宿主終端（`term_…`）查得到**；查不到就回 ""（不要猜）。
+        """
+        if not session_id or not platform.is_host_handle(session_id):
+            return ""
+        for row in self._host_sessions():
+            if str(row.get("handle") or "") == session_id:
+                return str(row.get("agent_identity") or "").strip().lower()
+        return ""
+
     def bind_role(self, role: str, short_name: str, session_id: str,
                   agent: str = "opencode", project_code: str = "",
                   workdir: str = "") -> Dict[str, Any]:
@@ -945,14 +1414,27 @@ class Coordinator:
                                    "請讓人跑 `fbf.py role release --role %s "
                                    "--short-name %s` 釋放席位，再用新的 session 認領。"
                                    % (row["session_id"], role, short_name)}
+            # **席位是宿主終端 → agent 由宿主說了算**（2026-11-27）。
+            #
+            # session **自報**的 agent 可能是錯的：實測宿主終端裡的 Claude Code
+            # 終端自報成 `opencode` → 引擎拿錯的通道去查它的對話紀錄 →
+            # 收合紀錄永遠讀不到 → 每次都以為「沒收過」→ 每 30 分鐘重複問一次。
+            # **宿主知道那個終端跑的是什麼** → 聽它的。
+            host_agent = self._host_agent_of(session_id)
+            if host_agent:
+                agent = host_agent
             self.conn.execute(
                 "UPDATE roles SET session_id = ?, agent = ?, status = 'active',"
                 " project_code = ?, workdir = COALESCE(NULLIF(workdir,''), ?),"
-                " updated_at = ? WHERE role = ? AND short_name = ?",
+                " engine_version = ?, updated_at = ? WHERE role = ? AND short_name = ?",
                 (session_id, agent or "opencode", project_code or "", workdir or "",
-                 store.now(), role, short_name))
+                 ENGINE_VERSION, store.now(), role, short_name))
             store.journal(self.conn, "role.bind", "%s/%s" % (role, short_name),
-                          session_id=session_id, detail={"project_code": project_code})
+                          session_id=session_id,
+                          detail={"project_code": project_code,
+                                  "agent": agent or "opencode",
+                                  "agent_source": "host" if host_agent else "self",
+                                  "engine_version": ENGINE_VERSION})
         # 把 tab 標題設成席位名，重啟後才有東西可以對位（失敗不影響綁定）。
         if platform.is_host_handle(session_id):
             platform.rename_host_session(session_id,
@@ -965,6 +1447,101 @@ class Coordinator:
             "SELECT * FROM roles WHERE role = ? AND short_name = ?",
             (role, short_name)).fetchone()
         return dict(row) if row else None
+
+    def session_engine_status(self, session_id: str) -> Dict[str, Any]:
+        """**這個 session 連的引擎是不是舊版？**
+
+        **為什麼需要**：session 的 MCP server 是**它啟動時那一版**的程式碼。
+        改了引擎之後，還活著的 session 仍是舊版 → **新的 MCP 工具它看不到、
+        也用不了**（實測 2026-11-26：改了引擎，session 是前天開的 →
+        `fbflow_report_post_close` 根本不存在，結案後的改善詢問提示詞送到了，
+        PLANNER 卻回報不了）。
+
+        **怎麼判**：`roles.engine_version` 記的是**最近一次聽到這個 session
+        說話時**的引擎版本（由 `note_session_engine_version` 寫入）。
+        引擎升級了 → 那個 session 手上的 server 還是舊版 → 它說話時報的
+        還是舊版號 → 需要重連。
+
+        **為什麼是「最近一次說話」而不是「認領席位時」**（2026-11-26 實測）：
+        認領席位時記版本有兩個致命問題——
+        1. **重連後不會更新**：session 重連（MCP server 換成新程式碼）不會
+           重新認領席位 → 席位上留的還是舊版號 → 引擎會**永遠**誤判它落後
+           → 一直催重連，而它早就重連完了。
+        2. **放過最該提醒的那批**：版本欄位是這一版才加的 → 之前綁定的
+           session 記的是空值 → 判成「不落後」→ **正好漏掉最舊的那幾個**。
+
+        → 改成由**正在服務的 MCP server 每次被呼叫時**回報自己的版本
+        （`mcp_server` → `note_session_engine_version`）：
+        舊 server 回報舊版號 → 判落後 → 提醒重連；
+        重連後新 server 回報新版號 → 不再提醒。**自我修正，不需要人介入**。
+
+        **重連只能由人做**（2026-11-26 實測）：引擎可以把
+        `/mcp reconnect fbf-engine` 送進宿主終端，但那會走 bracketed paste
+        → **斜線指令不會被當指令執行**（PID 不變，實測過）。
+        宿主 CLI 也沒有「重連 MCP」的子指令。
+        → 所以引擎的責任是**把這件事講清楚**，讓 session 裡的 agent 轉告人。
+        """
+        row = self.conn.execute(
+            "SELECT engine_version FROM roles WHERE session_id = ?",
+            (session_id,)).fetchone()
+        if row is None:
+            # 還沒認領席位 → 用「未知」而不是「舊版」（它可能根本沒連上）。
+            return {"engine_version": None, "current_engine_version": ENGINE_VERSION,
+                    "stale": False, "hint": ""}
+        seen = (row["engine_version"] or "").strip()
+        # **沒有版本號＝從沒回報過**（版本欄位是 2026-11-26 才加的，
+        # 之前綁定的 session 記的是空值）→ **那正是最舊的那批**，
+        # 不能因為「讀不到版本」就說它不落後。
+        # 判定：只要**說得出版本**且跟現在不同 → 落後。
+        # 說不出（沒綁席位／還沒說過話）→ 不催（可能根本沒連上）。
+        stale = bool(seen) and seen != ENGINE_VERSION
+        hint = ""
+        if stale:
+            # **要短**（2026-11-26）：這段會被塞進派工提示詞，而提示詞有
+            # 字數上限；落後的 session 每一次派工都會多帶這一段。
+            # 重連只能由人做（bracketed paste 擋掉斜線指令），所以要講清楚
+            # 「請**人**執行」——agent 自己做不到。
+            hint = ("⚠ 引擎已升版（你的 %s → 現在 %s）：MCP 工具清單可能是舊的，"
+                    "請人執行 `/mcp reconnect fbf-engine`（你無法自己重連）。"
+                    % (seen, ENGINE_VERSION))
+        return {"engine_version": seen or None,
+                "current_engine_version": ENGINE_VERSION,
+                "stale": stale, "hint": hint}
+
+    def note_session_engine_version(self, session_id: str) -> None:
+        """**記下「這個 session 剛才說話時用的是哪一版引擎」**。
+
+        **為什麼要在「說話時」記**（2026-11-26 實測發現的兩個坑）：
+        - 認領席位時記 → **重連後不會更新**（重連不重新認領席位）
+          → 引擎會永遠誤判它落後 → 一直催重連，而它早就重連完了。
+        - 版本欄位是這一版才加的 → **之前綁定的 session 記的是空值**
+          → 判成「不落後」→ 正好放過最舊、最需要提醒的那幾個。
+
+        **由正在服務的 MCP server 呼叫**（`mcp_server.call_tool`）——
+        它報的就是**自己這一份程式碼**的版本，最準。
+        → 舊 server 報舊版號 → 判落後 → 提醒重連；
+        → 重連後新 server 報新版號 → 不再提醒。**自我修正**。
+
+        **寫入要輕**：每個工具呼叫都會走到這裡 → 不能每次都開交易。
+        所以先讀後寫、只在**不一樣**時才寫。
+        """
+        if not session_id:
+            return
+        row = self.conn.execute(
+            "SELECT engine_version FROM roles WHERE session_id = ?",
+            (session_id,)).fetchone()
+        if row is None:
+            return
+        if (row["engine_version"] or "").strip() == ENGINE_VERSION:
+            return                      # 已經是同一版 → 不用寫
+        try:
+            with store.tx(self.conn):
+                self.conn.execute(
+                    "UPDATE roles SET engine_version = ? WHERE session_id = ?",
+                    (ENGINE_VERSION, session_id))
+        except sqlite3.DatabaseError:
+            # **寫入失敗不該擋住工具呼叫**——版本記錄只是提醒用的線索。
+            pass
 
     # ------------------------------------------------------------ 提交
 
@@ -1052,7 +1629,8 @@ class Coordinator:
         """一趟協調。回傳這一趟做了什麼（給 CLI 與測試看）。"""
         report: Dict[str, Any] = {"applied": [], "stale": [], "unverified": [],
                                   "expired": [], "rejected": [], "dispatched": [],
-                                  "deferred": [], "milestones": [], "awaiting": [],
+                                  "deferred": [], "deferred_dispatch": [],
+                                  "milestones": [], "awaiting": [],
                                   "project_reviews": [], "errors": []}
         # **宿主終端快照每趟重掃**（終端會開關，handle 會變）。
         self._host_sessions_cache = None
@@ -1125,6 +1703,11 @@ class Coordinator:
         # 3b) **專案結案檢視**（與里程碑無關）：
         #     所有單據都結案了 → 通知 PLANNER 對照產出與任務目標 → 判定結案。
         self._maybe_review_project(report)
+
+        # 3b-2) **結案後的改善詢問**（2026-11-26 使用者裁決）：
+        #       專案判定結案 → 主動問一次要不要產生改善意見或新 SKILL。
+        #       問完就結束（`post_close_reviews.state = answered`），不會反覆問。
+        self._maybe_ask_post_close(report)
 
         # 3c) **上下文收合提醒**：沒有工作可以做的 session，
         #     離上一次 compact 已經有一段時間 → 叫它 /compact 收合上下文。
@@ -1353,7 +1936,10 @@ class Coordinator:
 
         if gaps:
             # **逐欄位解說**：哪個欄位不標準、為什麼、標準是什麼、範例。
-            details = workflow.explain_form(work["state"], payload)
+            # **門檻／required 被放寬**另外逐條附上「人要走的下一步」
+            # （2026-11-30，補引擎缺口②：不可達的門檻要有出路）。
+            details = (workflow.explain_form(work["state"], payload)
+                       + workflow.explain_threshold_revision(self.conn, work, payload))
             self._mark_submission(submission["id"], SUB_REJECTED, gaps, details)
             store.record_decision(self.conn, scan_id, "rejected", target_id=work["id"],
                                   from_state=work["state"], submission_id=submission["id"],
@@ -1685,13 +2271,19 @@ class Coordinator:
             session_id = issue["initiator_session"] or ""
             assigned_role = issue["initiator_role"] or ""
         else:
-            assigned = self._pick_session(role)
+            # **只派給現在能接單的席位**（2026-11-27 使用者裁決）：
+            # 席位有人但正在忙 → 這張 ISSUE 等下一趟 tick，不塞進別人的回合。
+            assigned = self._pick_free_session(role)
             if assigned is None:
                 return None
             session_id = assigned["session_id"]
             assigned_role = role
         if not session_id:
             return None
+        # **延後派工的說明**（席位忙時先存起來，補派時要帶上）。
+        stashed = self._peek_pending_note(self.conn, "issue", issue_id)
+        if stashed and not note:
+            note = stashed
         with store.tx(self.conn):
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             self.conn.execute(
@@ -1706,6 +2298,8 @@ class Coordinator:
                 note or self._pending_rejection_note(self.conn, "issue", issue_id))
             self._enqueue_outbox(self.conn, task_id, "dispatch", session_id,
                                  assigned_role, issue_id, text)
+            if stashed:
+                self._clear_pending_note(self.conn, "issue", issue_id)
         return task_id
 
     def _skill_of_issue(self, issue: Dict[str, Any]) -> str:
@@ -1819,7 +2413,12 @@ class Coordinator:
             else:
                 role = (workflow.ISSUE_STATES.get(state) or {}).get("role") or ""
                 if role and role != "initiator":
-                    self._notify_unassigned("issue", issue["id"], state, role, report)
+                    # **席位忙 ≠ 沒人接手**（2026-11-27 使用者裁決「一張一張派」）：
+                    # 忙 → 等下一趟 tick；沒人認領席位 → 才要出聲找人。
+                    if self._seat_block_reason(role) == "busy":
+                        self._notify_deferred("issue", issue["id"], state, role, report)
+                    else:
+                        self._notify_unassigned("issue", issue["id"], state, role, report)
 
     # ------------------------------------------------------------ 回執
 
@@ -2117,6 +2716,76 @@ class Coordinator:
             if issue is not None:
                 self._redispatch_issue_after_rejection(issue, task, gaps, scan_id, report)
 
+    def _human_decision_base(self, kind: str, target_id: str) -> int:
+        """**上一次人類裁決的 decision 序號**（沒有就用 0）。
+
+        用途：退件上限只算「人類裁決之後」的退件次數。
+
+        **為什麼要這樣算**（2026-12-01 live 實測）：人裁決「再給一次機會」，
+        舊寫法卻把**全部歷史**退件算進來 → 上限早已被過去用完
+        → 人明明放行了，下一次退件**立刻**又停 → **「再給一次機會」其實給了 0 次**。
+        """
+        row = self.conn.execute(
+            "SELECT MAX(id) AS last FROM decisions"
+            " WHERE action LIKE 'awaiting.%' AND target_id = ?",
+            (target_id,)).fetchone()
+        try:
+            return int(row["last"] or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _rejection_count(self, kind: str, target_id: str, state: str) -> int:
+        """**這一階段被退件幾次**（會讓引擎停等人裁決的那種退件）。
+
+        **只算「內容退件」**（2026-12-01 live 實測）：`receipt.message_reused`
+        是**重放防護**——角色用同一個 message_id 又交了一次。
+        那是「傳輸層沒照契約走」，**不是內容不合格**；把它算進上限，
+        角色手滑重交一次就會燒光退件預算 → 真正做好的工作被引擎判死
+        （實測：W-010 在 rework_build 被退 4 次，其中 2 次是重放防護，
+        上限 3 → 直接標待人處理、停派）。
+
+        也只算**人類裁決之後**的退件（見 `_human_decision_base`）。
+        """
+        base = self._human_decision_base(kind, target_id)
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM decisions WHERE action = 'rejected'"
+            " AND target_id = ? AND from_state = ? AND id > ?"
+            " AND gaps NOT LIKE ?",
+            (target_id, state, base, "%" + REASON_RECEIPT_MESSAGE_REUSED + "%")
+        ).fetchone()
+        return int(row["n"] or 0)
+
+    def _notify_awaiting_human(self, kind: str, target_id: str, state: str,
+                                reason_code: str, count: int,
+                                report: Dict[str, Any]) -> None:
+        """**引擎自己把單子停等人裁決 → 要問人，不是靜靜停住**（2026-12-01）。
+
+        live 實測 17:04：W-010 因退件上限被標 `submit_rejected`，
+        **journal 裡沒有任何一筆**（錯誤只寫進 tick 報告，會被下一輪覆蓋）
+        → 停擺了一個多小時完全沒人知道，是人自己去查出來的。
+
+        現在：寫 journal（每個 (單, 狀態) 只記一次）＋ 把**可執行的下一步**
+        寫進訊息裡（跟 DEC-014 決策 6 同一個原則：訊息必須說清楚下一步）。
+        """
+        label = "工單" if kind != "issue" else "ISSUE"
+        message = ("%s %s 在 %s 被退件 %d 次，引擎已停止派工等人裁決。"
+                   "放行指令：`python3 fbf.py --project <專案路徑> awaiting resolve"
+                   " --id %s --action revise --reason \"<理由>\"`"
+                   % (label, target_id, state, count, target_id))
+        flag = "awaiting_notified:%s:%s:%s" % (kind, target_id, state)
+        with store.tx(self.conn):
+            seen = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM counters WHERE name = ?",
+                (flag,)).fetchone()["n"]
+            if not seen:
+                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
+                                  " ON CONFLICT(name) DO NOTHING", (flag,))
+                store.journal(self.conn, "%s.awaiting_human" % kind, target_id,
+                              detail={"kind": kind, "state": state,
+                                      "reason_code": reason_code,
+                                      "rejections": count, "message": message})
+        report["errors"].append(message)
+
     def _redispatch_after_rejection(self, work: Dict[str, Any], task: sqlite3.Row,
                                     gaps: List[str], scan_id: str,
                                     report: Dict[str, Any],
@@ -2131,10 +2800,7 @@ class Coordinator:
 
         退件次數有上限（不允許無限繞圈）：超過就標待人處理。
         """
-        count = int(self.conn.execute(
-            "SELECT COUNT(*) AS n FROM decisions WHERE action = 'rejected'"
-            " AND target_id = ? AND from_state = ?",
-            (work["id"], work["state"])).fetchone()["n"])
+        count = self._rejection_count("work", work["id"], work["state"])
         if count > MAX_STAGE_REJECTIONS:
             with store.tx(self.conn):
                 self.conn.execute(
@@ -2144,6 +2810,8 @@ class Coordinator:
             report["errors"].append(
                 "工單 %s 在 %s 階段退件 %d 次，標待人處理"
                 % (work["id"], work["state"], count))
+            self._notify_awaiting_human("work", work["id"], work["state"],
+                                         "submit_rejected", count, report)
             return
 
         # 舊的那一棒收掉（角色改交新的 task）
@@ -2152,12 +2820,22 @@ class Coordinator:
                 "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
                 (store.now(), task["id"]))
 
+        note = self._rejection_note(gaps, "work", detail, details)
         task_id = self._create_task_for_state(
-            work["id"], work["state"], self.conn, bump=False,
-            note=self._rejection_note(gaps, "work", detail, details))
+            work["id"], work["state"], self.conn, bump=False, note=note)
         if task_id:
             report["dispatched"].append({"work": work["id"], "task": task_id,
                                          "note": "rejected"})
+        else:
+            # **席位忙 → 這一趟派不出去 → 退件理由不能跟著消失**
+            # （2026-11-30，補引擎缺口①）。
+            #
+            # **為什麼要存**：退件理由是角色下一次重交時**唯一**的線索。
+            # 沒有這行 → 席位一忙，角色下一次拿到的是一句沒頭沒尾的提示詞
+            # → 它交出同樣的東西再被退一次 → 白繞一圈。
+            # （逾時重派那一路本來就有存，見 `_redispatch_stalled_task`；
+            #  **退件這一路漏了** → 兩條路徑不一致，資訊在延後中遺失。）
+            self._stash_pending_note("work", work["id"], note)
 
     def _redispatch_issue_after_rejection(self, issue: Dict[str, Any], task: sqlite3.Row,
                                           gaps: List[str], scan_id: str,
@@ -2165,10 +2843,7 @@ class Coordinator:
                                           details: Optional[List[Dict[str, str]]] = None
                                           ) -> None:
         """ISSUE 退件後重新派一棒（理由與工單同一套）。"""
-        count = int(self.conn.execute(
-            "SELECT COUNT(*) AS n FROM decisions WHERE action = 'rejected'"
-            " AND target_id = ? AND from_state = ?",
-            (issue["id"], issue["state"])).fetchone()["n"])
+        count = self._rejection_count("issue", issue["id"], issue["state"])
         if count > MAX_STAGE_REJECTIONS:
             with store.tx(self.conn):
                 self.conn.execute(
@@ -2177,18 +2852,23 @@ class Coordinator:
                     ("submit_rejected", store.now(), issue["id"]))
             report["errors"].append(
                 "ISSUE %s 退件 %d 次，標待人處理" % (issue["id"], count))
+            self._notify_awaiting_human("issue", issue["id"], issue["state"],
+                                         "submit_rejected", count, report)
             return
 
         with store.tx(self.conn):
             self.conn.execute(
                 "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
                 (store.now(), task["id"]))
+        note = self._rejection_note(gaps, "issue", "", details)
         task_id = self._create_task_for_issue_state(
-            issue["id"], issue["state"],
-            note=self._rejection_note(gaps, "issue", "", details))
+            issue["id"], issue["state"], note=note)
         if task_id:
             report["dispatched"].append({"issue": issue["id"], "task": task_id,
                                          "note": "rejected"})
+        else:
+            # 同上（2026-11-30，補引擎缺口①）：派不出去 → 退件理由先存起來。
+            self._stash_pending_note("issue", issue["id"], note)
 
     # ------------------------------------------------------------ 派工
 
@@ -2208,6 +2888,30 @@ class Coordinator:
                                     info.get("error") or "",
                                     info.get("gap_details") or [],
                                     task_hint=task_hint)
+
+    def _pending_note_key(self, kind: str, target_id: str) -> str:
+        return "pending_note:%s:%s" % (kind, target_id)
+
+    def _stash_pending_note(self, kind: str, target_id: str, note: str) -> None:
+        """**延後派工的說明先存起來**（2026-11-27）。
+
+        席位忙 → 這張單這一趟派不出去 → 說明（例：逾時重派的原因）
+        會跟著消失。存進正本，之後補派時再帶上——**資訊不因為延後而遺失**。
+        """
+        if not note:
+            return
+        with store.tx(self.conn):
+            store.set_setting(self.conn, self._pending_note_key(kind, target_id), note)
+
+    def _peek_pending_note(self, conn: sqlite3.Connection, kind: str,
+                            target_id: str) -> str:
+        """看有沒有「延後派工要帶的說明」（不清掉）。"""
+        return store.get_setting(conn, self._pending_note_key(kind, target_id), "")
+
+    def _clear_pending_note(self, conn: sqlite3.Connection, kind: str,
+                             target_id: str) -> None:
+        conn.execute("DELETE FROM settings WHERE key = ?",
+                     (self._pending_note_key(kind, target_id),))
 
     def _create_task_for_state(self, work_id: str, state: str,
                                conn: sqlite3.Connection,
@@ -2229,9 +2933,16 @@ class Coordinator:
         if int(work.get("awaiting_human") or 0):
             return None
 
-        assigned = self._pick_session(role)
+        # **只派給現在能接單的席位**（2026-11-27 使用者裁決）：
+        # 席位有人但正在忙 → 這張單等下一趟 tick（`_dispatch_pending` 會再來）。
+        assigned = self._pick_free_session(role)
         if assigned is None:
             return None
+        # **延後派工的說明**：之前因為席位忙沒派出去、說明先存在正本裡
+        # → 這一棒補派時要把它帶上（資訊不因為延後而遺失）。
+        stashed = self._peek_pending_note(conn, "work", work_id)
+        if stashed and not note:
+            note = stashed
         task_id = store.next_id(conn, "tasks", "T", 6)
         conn.execute(
             "INSERT INTO tasks(id, work_id, issue_id, stage, assigned_session, assigned_role,"
@@ -2253,19 +2964,54 @@ class Coordinator:
             output_dir = ("%s/" % short_name) if short_name else ""
 
         contract = workflow.stage_contract(state)
+        # **帶上前人的經驗（WI）**：同一批工作拆成多張工單時，
+        # 前面那張踩過的坑要帶到後面那幾張（2026-11-26 使用者裁決）。
+        # **WI 給 WORKER 棒與 PLANNER 的驗收方式設計棒**（2026-11-26 使用者裁決）。
+        #
+        # - **WORKER 棒**：開工的人要知道前面同類工單踩過什麼坑、怎麼解。
+        # - **PLANNER 的驗收方式設計棒**（含重工那一關）：挑選解法時多一分參考——
+        #   哪些做法已經被驗證可行、哪些坑已經有人踩過。
+        #
+        # **THINKER 棒刻意不帶**（使用者裁決）：他要在**解法設計**時不受既有
+        # 做法的框限——帶了 WI 會污染他的思路，讓他只會往既有解法裡想。
+        # 設計要獨立，選擇才需要參考。
+        instructions = []
+        if role == "WORKER" or state in (workflow.ACCEPTANCE_DESIGN,
+                                        workflow.REWORK_ACCEPTANCE_DESIGN):
+            instructions = workflow.instructions_for(conn, work)
+        # **引擎版本落後 → 提醒人重連**（2026-11-26）。
+        # 這個 session 的 MCP server 是它啟動時那一版；引擎升級後它仍是舊版
+        # → 新增的工具它看不到也用不了。
+        engine_hint = ""
+        status = self.session_engine_status(assigned["session_id"])
+        if status.get("stale"):
+            engine_hint = status.get("hint") or ""
         text = platform.build_dispatch_text(
             {"id": task_id, "stage": state}, work, contract, role,
             note or self._pending_rejection_note(conn, "work", work_id),
             skill=work.get("skill") or "",
             output_dir=output_dir,
-            method_notes=prompts.method_note(state))
+            method_notes=prompts.method_note(state),
+            instructions=instructions,
+            engine_hint=engine_hint)
         self._enqueue_outbox(conn, task_id, "dispatch", assigned["session_id"], role,
                              work_id, text)
+        # **說明已經帶出去了** → 清掉存的那份（否則下一棒會重複帶）。
+        if stashed:
+            self._clear_pending_note(conn, "work", work_id)
         return task_id
 
     def _enqueue_outbox(self, conn: sqlite3.Connection, task_id: str, kind: str,
                         session_id: str, role: str, target_id: str, text: str) -> int:
-        text += "\n\n" + workflow.SESSION_IDLE_RULE
+        if kind != "compact":
+            # **收合提示詞不加收尾規則**：宿主終端那一路的 payload 是
+            # **斜線指令本身**（現在只剩 `/compact`；`/clear` 已拿掉，
+            # 它會清空對話、把 session 的專屬 UUID 一起清掉），
+            # 斜線指令必須是
+            # 「訊息開頭、單獨一行」才會被宿主當指令執行（官方文件：
+            # a command is only recognized at the start of your message）→
+            # 多一行說明，指令就失效了。
+            text += "\n\n" + workflow.SESSION_IDLE_RULE
         cur = conn.execute(
             "INSERT INTO outbox(task_id, kind, recipient_session, recipient_role, target_id,"
             " payload, status, attempts, created_at, updated_at)"
@@ -2309,9 +3055,9 @@ class Coordinator:
                 "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
                 (workflow.STAGE_GRILL,)).fetchone()["n"]:
             return
-        assigned = self._pick_session("PLANNER")
+        assigned = self._pick_free_session("PLANNER")
         if assigned is None:
-            return  # PLANNER 還沒綁上 → 下一輪再試
+            return  # PLANNER 沒席位、或正在忙 → 下一輪再試
         with store.tx(self.conn):
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             self.conn.execute(
@@ -2332,7 +3078,7 @@ class Coordinator:
 
         守衛（全部機器可查，不靠提示詞自覺）：
         - 沒有已確認需求 → 不派（第 2 段還沒完成）。
-        - 已有**任何**工單 → 收掉開著的 decompose task（流水線接管），不重派。
+        - 有尚未涵蓋的有效需求才派，完成由 PLANNER 交件。
         - 已有 open 的 decompose task → 不重派。
         - PLANNER 席位沒綁 session → 等下一輪。
         """
@@ -2341,28 +3087,15 @@ class Coordinator:
         ).fetchone()["n"]
         if not confirmed:
             return
-        with store.tx(self.conn):
-            works = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM works").fetchone()["n"]
-            if works:
-                # 第一張工單已建 → 收掉 decompose task（流水線接管）
-                open_ids = [r["id"] for r in self.conn.execute(
-                    "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
-                    (workflow.STAGE_DECOMPOSE,)).fetchall()]
-                for task_id in open_ids:
-                    self.conn.execute(
-                        "UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
-                        (store.now(), task_id))
-                    store.journal(self.conn, "decompose.close", task_id,
-                                  detail={"reason": "first.work.created"})
-                return
+        if not self._undecomposed_requirements():
+            return
         if self.conn.execute(
                 "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
                 (workflow.STAGE_DECOMPOSE,)).fetchone()["n"]:
             return
-        assigned = self._pick_session("PLANNER")
+        assigned = self._pick_free_session("PLANNER")
         if assigned is None:
-            return  # PLANNER 還沒綁上 → 下一輪再試
+            return  # PLANNER 沒席位、或正在忙 → 下一輪再試
         with store.tx(self.conn):
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             self.conn.execute(
@@ -2377,6 +3110,108 @@ class Coordinator:
             store.journal(self.conn, "decompose.dispatch", task_id,
                           session_id=assigned["session_id"])
         report["dispatched"].append({"decompose": task_id, "task": task_id})
+
+    def _undecomposed_requirements(self) -> List[str]:
+        return [row["id"] for row in self.conn.execute(
+            "SELECT r.id FROM requirements r WHERE r.confirmed_at IS NOT NULL"
+            " AND COALESCE(r.superseded_by,'')='' AND NOT EXISTS"
+            " (SELECT 1 FROM works w WHERE w.requirement_id=r.id"
+            " AND COALESCE(w.superseded_by,'')='') ORDER BY r.id")]
+
+    def complete_decompose(self, task_id: str, session_id: str) -> None:
+        with store.tx(self.conn):
+            task = self.conn.execute(
+                "SELECT status FROM tasks WHERE id=? AND stage=? AND assigned_session=?",
+                (task_id, workflow.STAGE_DECOMPOSE, session_id)).fetchone()
+            if task is None or task["status"] not in ("open", "done"):
+                raise ValueError("找不到此 session 的拆單任務")
+            if task["status"] == "done":
+                return
+            missing = self._undecomposed_requirements()
+            if missing:
+                raise ValueError("尚未建工單的需求：" + "、".join(missing))
+            # **層級全體覆蓋檢查**（2026-12-02 DEC-022）——
+            # 拆單結束前，需求宣告的**每一層**都必須有歸屬方。
+            #
+            # **為什麼在這裡檢查**：建單是**逐張**的，那時候其他單可能還沒建
+            # → 「誰負責這層」要等全部建完才知道。
+            # **沒有歸屬＝責任真空**（實例 W-010：鏈路層沒人負責，
+            # 驗收 PASS 但上線即壞，8.5 小時白燒）。
+            self._guard_layer_coverage()
+            self.conn.execute("UPDATE tasks SET status='done', updated_at=? WHERE id=?",
+                              (store.now(), task_id))
+            store.journal(self.conn, "decompose.close", task_id, session_id=session_id)
+
+    def _guard_layer_coverage(self) -> None:
+        """**每一層都要有歸屬方**——沒有歸屬就是責任真空（2026-12-02 DEC-022）。
+
+        **這是「層級」最後一道閘**：前面幾道管「宣告得對不對」，
+        這一道管「**有沒有人負責**」——
+        需求宣告要驗三層，但工單只驗了一層、另外兩層沒人接 → 拆單不算完成。
+
+        **舊需求（沒有宣告層級）不擋**——升版不影響既有流程。
+        """
+        for req in self.conn.execute(
+                "SELECT id, validation_layers FROM requirements"
+                " WHERE confirmed_at IS NOT NULL AND COALESCE(superseded_by,'')=''"
+        ).fetchall():
+            try:
+                declared = workflow.normalize_layers(json.loads(req["validation_layers"] or "[]"))
+            except (TypeError, ValueError):
+                declared = []
+            if not declared:
+                continue
+            covered = set()
+            for work in self.conn.execute(
+                    "SELECT id, validation_layers, layer_ownership FROM works"
+                    " WHERE requirement_id=? AND COALESCE(superseded_by,'')=''"
+            , (req["id"],)).fetchall():
+                try:
+                    covered.update(workflow.normalize_layers(
+                        json.loads(work["validation_layers"] or "[]")))
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    ownership = json.loads(work["layer_ownership"] or "{}")
+                except (TypeError, ValueError):
+                    ownership = {}
+                for layer, owner in (ownership or {}).items():
+                    # **歸屬指向的工單必須真的存在、而且真的有驗那一層**。
+                    target = self.conn.execute(
+                        "SELECT requirement_id, validation_layers, superseded_by"
+                        " FROM works WHERE id=?", (owner,)).fetchone()
+                    if target is None:
+                        raise ValueError(
+                            "需求 %s 的 %s 層歸屬到工單 %s，但那張工單不存在"
+                            % (req["id"], workflow.LAYER_LABELS.get(layer, layer) + "（%s）" % layer, owner))
+                    if target["requirement_id"] != req["id"]:
+                        raise ValueError(
+                            "需求 %s 的 %s 層歸屬到工單 %s，但那張工單屬於需求 %s；"
+                            "歸屬必須是同一需求的工單"
+                            % (req["id"], workflow.LAYER_LABELS.get(layer, layer) + "（%s）" % layer,
+                               owner, target["requirement_id"]))
+                    if target["superseded_by"]:
+                        raise ValueError(
+                            "需求 %s 的 %s 層歸屬到工單 %s，但那張工單已被取代"
+                            % (req["id"], workflow.LAYER_LABELS.get(layer, layer) + "（%s）" % layer, owner))
+                    try:
+                        target_layers = workflow.normalize_layers(
+                            json.loads(target["validation_layers"] or "[]"))
+                    except (TypeError, ValueError):
+                        target_layers = []
+                    if layer not in target_layers:
+                        raise ValueError(
+                            "需求 %s 的 %s 層歸屬到工單 %s，但那張工單沒有宣告驗這一層"
+                            % (req["id"], workflow.LAYER_LABELS.get(layer, layer) + "（%s）" % layer, owner))
+                    covered.add(layer)
+            uncovered = [l for l in declared if l not in covered]
+            if uncovered:
+                raise ValueError(
+                    "需求 %s 宣告要驗 %s 層，但沒有任何工單負責——"
+                    "每一層都要有歸屬方（沒有歸屬＝責任真空："
+                    "上游說成功、下游沒動作，沒有人發現）"
+                    % (req["id"],
+                       workflow.layer_names(uncovered)))
 
     def unassigned_targets(self) -> List[Dict[str, Any]]:
         """**派不出去、沒有人接手的單子**——由引擎自己說出來。
@@ -2429,15 +3264,9 @@ class Coordinator:
         回傳每個問題一筆：code／kind／id／message／age_minutes。
         """
         problems: List[Dict[str, Any]] = []
-        now = time.time()
 
         def _age(ts: Optional[str]) -> float:
-            if not ts:
-                return 0.0
-            try:
-                return (now - time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))) / 60.0
-            except ValueError:
-                return 0.0
+            return _age_minutes(ts)
 
         # 1) 派不出去：沒有席位
         for item in self.unassigned_targets():
@@ -2466,7 +3295,9 @@ class Coordinator:
 
         # 3) 停滯：很久沒有任何提交（也不在等人裁決、沒有在途提交）
         works = self.conn.execute(
-            "SELECT w.id, w.state, w.awaiting_human, w.created_at, w.updated_at,"
+            "SELECT w.id, w.state, w.awaiting_human, w.awaiting_reason,"
+            " w.created_at, w.updated_at,"
+            " w.depends_on,"
             " (SELECT MAX(s.created_at) FROM submissions s WHERE s.work_id = w.id) AS last_sub,"
             " (SELECT COUNT(*) FROM submissions s WHERE s.work_id = w.id"
             "  AND s.status IN (?,?)) AS inflight"
@@ -2475,6 +3306,22 @@ class Coordinator:
         for row in works:
             if int(row["awaiting_human"] or 0):
                 age = _age(row["updated_at"])
+                # **立刻問人**（2026-12-01）。
+                #
+                # 以前這裡只在「超過 4 小時（AWAITING_TOO_LONG_MINUTES）」才報
+                # → 引擎自己把單子停等人裁決之後，**整整一個多小時沒有任何訊息**
+                # （實測 17:04 W-010 因退件上限停住，人是後來自己查才發現的）。
+                #
+                # 現在：**停下來等裁決的那一刻就報**，並且把放行指令寫進訊息
+                # → 人看到就知道要跑哪一行。
+                problems.append({
+                    "code": "awaiting_decision", "kind": "work", "id": row["id"],
+                    "message": "工單 %s 停下來等人裁決（原因：%s，已等 %.0f 分鐘）。"
+                               "放行指令：`python3 fbf.py --project <專案路徑> awaiting"
+                               " resolve --id %s --action revise --reason \"<理由>\"`"
+                               % (row["id"], row["awaiting_reason"] or "?",
+                                  age, row["id"]),
+                    "age_minutes": int(age)})
                 if age >= AWAITING_TOO_LONG_MINUTES:
                     problems.append({
                         "code": "awaiting_too_long", "kind": "work", "id": row["id"],
@@ -2484,18 +3331,39 @@ class Coordinator:
                 continue
             if int(row["inflight"] or 0):
                 continue          # 引擎自己還在處理這張單的提交
-            age = _age(row["last_sub"] or row["updated_at"] or row["created_at"])
+            # **在等前置工單 → 不是停滯**（2026-11-30，補引擎缺口①）。
+            # 前置沒結案，它本來就不該有提交 → 報成「停滯、可能是 session 關了」
+            # **是假的**（live 實測：W-008 停在 backlog 被誤報 45 分鐘，
+            # 真相只是它等 W-007 結案）→ 人會去查錯的方向。
+            # 前置自己的問題會由它自己那一筆回報 → 這裡不重複報。
+            if self._waiting_predecessors(row["id"], row["depends_on"]):
+                continue
+            # **起算點＝它「真的可以動」的時刻**（2026-12-01）。
+            #
+            # live 實測 13:51:06：W-009 結案 → W-010 在**同一秒**被派出去，
+            # 但健康巡檢報「W-010 停在 backlog 已 296 分鐘沒有任何提交」
+            # → **假的**：它在 backlog 等前置的那段時間**不該計時**
+            #（那時它本來就動不了）；296 分鐘是從 W-010 **被建立**算起的。
+            #
+            # → 起算點取「最晚的那個前置結案時間」與「最後一次提交／最後更新」
+            #   之中**最新**的那個 → 剛解除封鎖的單不會被誤報成停滯。
+            floor = row["last_sub"] or row["updated_at"] or row["created_at"]
+            for dep_closed in self._predecessor_close_times(row["depends_on"]):
+                if dep_closed > (floor or ""):
+                    floor = dep_closed
+            age = _age(floor)
             if age >= STUCK_MINUTES:
                 problems.append({
                     "code": "stuck", "kind": "work", "id": row["id"],
                     "message": "工單 %s 停在 %s 已 %.0f 分鐘沒有任何提交"
                                "（這一棒輪到 %s；席位很久沒動靜的話可能是 session 關了）"
                                % (row["id"], row["state"], age,
-                                  (workflow.WORK_STATES.get(row["state"]) or {}).get("role") or "?"),
+                                  self._role_of_work(row["state"]) or "?"),
                     "age_minutes": int(age)})
 
         issues = self.conn.execute(
-            "SELECT i.id, i.state, i.awaiting_human, i.created_at, i.updated_at,"
+            "SELECT i.id, i.state, i.awaiting_human, i.awaiting_reason,"
+            " i.created_at, i.updated_at,"
             " (SELECT MAX(s.created_at) FROM submissions s WHERE s.issue_id = i.id) AS last_sub,"
             " (SELECT COUNT(*) FROM submissions s WHERE s.issue_id = i.id"
             "  AND s.status IN (?,?)) AS inflight"
@@ -2504,6 +3372,15 @@ class Coordinator:
         for row in issues:
             if int(row["awaiting_human"] or 0):
                 age = _age(row["updated_at"])
+                # **立刻問人**（2026-12-01，同 works 那一段的理由）。
+                problems.append({
+                    "code": "awaiting_decision", "kind": "issue", "id": row["id"],
+                    "message": "ISSUE %s 停下來等人裁決（原因：%s，已等 %.0f 分鐘）。"
+                               "放行指令：`python3 fbf.py --project <專案路徑> awaiting"
+                               " resolve --id %s --action revise --reason \"<理由>\"`"
+                               % (row["id"], row["awaiting_reason"] or "?",
+                                  age, row["id"]),
+                    "age_minutes": int(age)})
                 if age >= AWAITING_TOO_LONG_MINUTES:
                     problems.append({
                         "code": "awaiting_too_long", "kind": "issue", "id": row["id"],
@@ -2520,6 +3397,351 @@ class Coordinator:
                     "message": "ISSUE %s 停在 %s 已 %.0f 分鐘沒有任何提交"
                                % (row["id"], row["state"], age),
                     "age_minutes": int(age)})
+
+        # 4) 連續被收掉重派、卻一次都沒交件——「根本沒在試」。
+        problems.extend(self._redispatch_no_submit_problems())
+        # 5) **席位閒著，但沒有一張單能並行做**（2026-12-01）。
+        problems.extend(self._seat_blocked_problems())
+        # 6) **單張太大**（Lean 的小批量）—— 實際施工時間超過 30 分鐘。
+        problems.extend(self._oversized_work_problems())
+        # 7) **照 DUMMY 開工卻沒有一致性比對** —— 落差沒人發現（2026-12-01）。
+        problems.extend(self._dummy_without_comparison())
+        # 8) **叫不醒 → 先講原因**（2026-12-02）：喚醒用完仍沒交件。
+        problems.extend(self._unwakeable_problems())
+        return problems
+
+    # ------------------------------------------------- 單張太大（Lean）
+
+    def _oversized_work_problems(self) -> List[Dict[str, Any]]:
+        """**實際施工時間超過 30 分鐘的單 → 回報**（2026-12-01，Lean 的小批量）。
+
+        spec 早就有這條規則（`spec/FBF ENGINE工作流.md`）：
+        「分拆時另一個依據是**單張工單的施工時間原則上不超過 30 分鐘**
+        （判斷依據，不是硬門檻）」。
+
+        **但它一直沒有任何後果**——live 實測 2026-12-01：
+        W-010 的 build 棒跑了 **100 分鐘**（原則的 3.3 倍）、verify 48 分鐘，
+        整張單從頭到尾 3 小時 37 分 → **後面 4 張單（depends_on 它）全部排隊等它**。
+
+        Lean 的第一課是**先量測**：看不到批量大小，就不會有人去拆。
+        這裡量的是**實際**時間（task 建立 → 交件完成），不是角色自估。
+
+        **只報未結案的單**：已結案的單再大也改不了，要報的是「**現在還能拆**」那些。
+        """
+        problems: List[Dict[str, Any]] = []
+        rows = self.conn.execute(
+            "SELECT t.id AS task_id, t.work_id, t.stage, t.created_at, t.updated_at,"
+            " w.state AS work_state"
+            " FROM tasks t JOIN works w ON w.id = t.work_id"
+            " WHERE t.status = 'done' AND t.work_id IS NOT NULL"
+            " AND w.state <> ?", (workflow.CLOSED,)).fetchall()
+        latest: Dict[str, Any] = {}
+        for row in rows:
+            try:
+                started = time.mktime(time.strptime(row["created_at"][:19],
+                                                   "%Y-%m-%dT%H:%M:%S"))
+                ended = time.mktime(time.strptime(row["updated_at"][:19],
+                                                 "%Y-%m-%dT%H:%M:%S"))
+            except (TypeError, ValueError):
+                continue
+            minutes = (ended - started) / 60.0
+            if minutes < WORK_SIZE_LIMIT_MINUTES:
+                continue
+            work_id = str(row["work_id"])
+            previous = latest.get(work_id)
+            if previous is None or minutes > previous["minutes"]:
+                latest[work_id] = {"minutes": minutes, "stage": row["stage"],
+                                   "task_id": row["task_id"]}
+        for work_id, info in latest.items():
+            problems.append({
+                "code": "work_too_big", "kind": "work", "id": work_id,
+                "message": "工單 %s 上一棒（%s）實際花了 %.0f 分鐘"
+                           "（spec 原則：單張不超過 %d 分鐘）"
+                           "→ 這張單太大，拆小一點，後面的單才不用排隊等它。"
+                           % (work_id, info["stage"], info["minutes"],
+                              WORK_SIZE_LIMIT_MINUTES),
+                "age_minutes": int(info["minutes"])})
+        return problems
+
+    # ----------------------------------------- 叫不醒：先講原因，再問人
+
+    def _unwakeable_problems(self) -> List[Dict[str, Any]]:
+        """**喚醒用完卻仍沒交件的單 → 回報「為什麼叫不醒」**（2026-12-02）。
+
+        **這是 DEC-017 的同一族**：引擎自己判死時要**問人**，
+        但**問人之前要先說清楚原因**——否則人只看到「又卡了」。
+
+        **live 實測（PRJ-8BW3EJ，12-01）**：W-013 那棒被喚醒 3 次後，
+        引擎靜靜放棄 → **接下來 7 小時零事件**（journal 全空），
+        人完全不知道卡在哪。實際原因是宿主回執只有 `input_accepted`
+        （文字送進去了）但**沒有 `turn_started`**（回合沒起來）
+        → 代理卡在權限提示／更新提示那種要人按鍵的畫面上。
+
+        **判準**：某一棒喚醒次數已用完（`MAX_WAKE_UPS`）、
+        至今仍沒有交件 → 診斷成因並回報。
+
+        **回報要含三樣**：① 是哪張單哪一棒；② **為什麼叫不醒**（成因）；
+        ③ **下一步該做什麼**（`hostact.CAUSE_EXPLANATIONS`）。
+        """
+        problems: List[Dict[str, Any]] = []
+        rows = self.conn.execute(
+            "SELECT t.id AS task_id, t.work_id, t.issue_id, t.stage, t.assigned_session,"
+            "       t.assigned_role, t.created_at FROM tasks t"
+            " WHERE t.status = 'open'").fetchall()
+        for row in rows:
+            task_id = row["task_id"]
+            count = self._counter_value("wakeups:%s" % task_id)
+            if count < MAX_WAKE_UPS:
+                continue
+            # 這一棒自己已有交件在途 → 角色有在做事，不用問。
+            inflight = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM submissions WHERE task_id = ?"
+                " AND status IN (?,?)", (task_id, SUB_PENDING, SUB_UNVERIFIED)
+            ).fetchone()["n"]
+            if inflight:
+                continue
+            cause = self._diagnose_wakeup_failure(row, count)
+            explanation = hostact.explain_wakeup_failure(cause)
+            target_id = row["work_id"] or row["issue_id"] or ""
+            problems.append({
+                "code": "unwakeable", "kind": "work" if row["work_id"] else "issue",
+                "id": target_id,
+                "message": "%s 這一棒（%s）已經喚醒 %d 次仍沒交件"
+                           "→ **為什麼叫不醒**：%s"
+                           % (target_id, row["stage"], count, explanation),
+                "cause": cause,
+                "age_minutes": int(_age_minutes(row["created_at"]))})
+        return problems
+
+    # ------------------------------------- 席位閒著、單卻都卡在前置依賴
+
+    def _works_blocked_for_role(self, role: str) -> List[str]:
+        """「等這個角色、但現在誰都接不到」的工單（前置沒結案）。
+
+        這些單**不是**沒人要做，是被 `depends_on` 鎖住 → **不能並行**。
+        """
+        blocked: List[str] = []
+        for row in self.conn.execute(
+                "SELECT id, state, depends_on FROM works WHERE state <> ?"
+                " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0",
+                (workflow.CLOSED,)).fetchall():
+            if self._role_of_work(row["state"]) != role:
+                continue
+            if not self._waiting_predecessors(row["id"], row["depends_on"]):
+                continue
+            blocked.append(str(row["id"]))
+        return blocked
+
+    def _seat_blocked_problems(self) -> List[Dict[str, Any]]:
+        """**席位閒著、但所有待做的單都卡在前置依賴上 → 問人**（2026-12-01）。
+
+        **為什麼要問**：live 實測 2026-12-01 一天——
+        `客戶產品搜尋網站` 的 W-011～W-014 全部 `depends_on` 在 W-010（或其下游），
+        而 W-010 從 13:51 跑到 17:28 → 整段時間**只有一張單在進行**：
+
+        | 席位 | 08:00-17:35 手上真的有單的時間 |
+        |---|---|
+        | WORKER | 280 分鐘（49%） |
+        | THINKER | 127 分鐘（22%） |
+        | PLANNER | 85 分鐘（15%） |
+
+        **兩個席位幾乎整天閒著**，但引擎**完全看不見這件事**
+        （它只會報「有單沒人接」的 `no_seat`，不會報「人閒著但沒單可做」）。
+
+        **要問人，因為解法是設計裁決，不是引擎能自己決定的**：
+        - 拆一張**不依賴**前置的單 → 可以並行做（PLANNER 的決定）；
+        - 放寬 `depends_on` 的語意（spec 現況：「必須先結案的工單」）
+          → **要改規格**，是人的裁決。
+
+        **判準**：有閒置的席位（`_seat_is_idle`）**且**有卡在前置依賴上的單
+        → 那些單現在誰都接不到（連鎖），而席位在空轉 → 產能白放。
+        """
+        seats = self.conn.execute(
+            "SELECT role, session_id FROM roles"
+            " WHERE status = 'active' AND session_id IS NOT NULL"
+            " AND session_id <> ''").fetchall()
+        idle_roles = [seat["role"] for seat in seats
+                      if seat["role"] and seat["session_id"]
+                      and self._seat_is_idle(seat["role"], seat["session_id"])]
+        if not idle_roles:
+            return []
+        blocked: List[str] = []
+        for row in self.conn.execute(
+                "SELECT id, state, depends_on FROM works WHERE state <> ?"
+                " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0",
+                (workflow.CLOSED,)).fetchall():
+            if self._waiting_predecessors(row["id"], row["depends_on"]):
+                blocked.append(str(row["id"]))
+        if not blocked:
+            # 真的沒單可做 → 等新單，不是問題。
+            return []
+        return [{
+            "code": "seat_blocked_by_dependencies", "kind": "project",
+            "id": "workflow",
+            "message": "席位 %s 閒著，但待做的單（%s）全都卡在前置工單沒結案"
+                       "→ 沒有能並行做的單，產能白放。"
+                       "要嘛再開一張**不依賴**前置的單讓它們並行，"
+                       "要嘛裁決放寬 depends_on（spec 現況是「前置必須先結案」）。"
+                       % ("、".join(idle_roles), "、".join(blocked[:8])),
+            "idle_roles": idle_roles,
+            "blocked_works": blocked,
+            "age_minutes": 0}]
+
+    # --------------------------------- 契約先行（DUMMY）缺一致性比對
+
+    def _dummy_without_comparison(self) -> List[Dict[str, Any]]:
+        """**用了 DUMMY 開工，卻沒有一致性比對工單** → 問人（2026-12-01）。
+
+        **為什麼要問**：契約先行（DUMMY）的代價是「下游照著**假產出**做」。
+        如果最後沒有人拿**真實產出**去比對，落差會**沒人發現**——
+        下游可能整份做在錯誤的假設上，而且已經結案、已經往下游流下去。
+
+        → 這是引擎紅線（不得靜靜卡住／不得靜靜壞掉）的同一種情況：
+        **引擎看得見這個洞，就要出聲。**
+
+        **判準**：有工單用了 `contract_on`（軟依賴）→
+        必須存在一張工單的 `depends_on` **同時列出**那張單與它的軟依賴前置
+        （那就是「一致性比對」工單：等真的產出來比對）。
+
+        **不報的情況**：比對單已經存在（`depends_on` 有把相關工單都列進去）。
+        """
+        rows = self.conn.execute(
+            "SELECT id, depends_on, contract_on, state FROM works"
+            " WHERE state <> ? AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0"
+            " AND COALESCE(contract_on, '{}') <> '{}'",
+            (workflow.CLOSED,)).fetchall()
+        problems: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                soft = json.loads(row["contract_on"] or "{}")
+            except ValueError:
+                soft = {}
+            if not soft:
+                continue
+            needed = set(soft.keys()) | {str(row["id"])}
+            covered = False
+            for other in self.conn.execute(
+                    "SELECT depends_on FROM works WHERE state <> ?"
+                    " AND COALESCE(superseded_by, '') = '' AND COALESCE(awaiting_human,0)=0",
+                    (workflow.CLOSED,)).fetchall():
+                try:
+                    deps = set(json.loads(other["depends_on"] or "[]"))
+                except ValueError:
+                    deps = set()
+                if needed <= deps:
+                    covered = True
+                    break
+            if covered:
+                continue
+            problems.append({
+                "code": "dummy_without_comparison", "kind": "work", "id": row["id"],
+                "message": "工單 %s 是照前置（%s）的**假產出（DUMMY）**開工的，"
+                           "但沒有任何工單把 %s 與那些前置一起列進 depends_on"
+                           "→ 沒有「一致性比對」工單，真實產出跟 DUMMY 的落差沒人會發現。"
+                           "要嘛開一張比對工單（depends_on 列出 %s），"
+                           "要嘛把 %s 的 contract_on 拿掉、改用 depends_on 等前置結案。"
+                           % (row["id"], "、".join(sorted(soft.keys())),
+                              "、".join(sorted(needed)), row["id"], row["id"]),
+                "age_minutes": 0})
+        return problems
+
+    # ------------------------------------------------- 連續重派卻沒交件
+
+    def _last_report_ts(self, kind: str, target_id: str) -> str:
+        """這一類單**最近一次真的交件**的時間（沒有交過就是空字串）。
+
+        「交件」的正本憑據是 journal／submissions 裡的紀錄，不是計數欄位——
+        `project_reviews.review_count` 是在**派工**時累加的（`review_count=21`
+        代表「派了 21 輪」，不代表「交件 21 次」），拿它當交件依據會整個誤判。
+        """
+        if kind == "work":
+            row = self.conn.execute(
+                "SELECT MAX(created_at) AS t FROM submissions WHERE work_id = ?",
+                (target_id,)).fetchone()
+        elif kind == "issue":
+            row = self.conn.execute(
+                "SELECT MAX(created_at) AS t FROM submissions WHERE issue_id = ?",
+                (target_id,)).fetchone()
+        elif kind == "milestone":
+            row = self.conn.execute(
+                "SELECT MAX(ts) AS t FROM journal WHERE op = 'milestone.review'"
+                " AND target_id = ?", (target_id,)).fetchone()
+        elif kind == "project_review":
+            # **只有「回報動作」才算交件**：`project_review.dispatch`（引擎派的）
+            # 與 `project_review.reopen`（引擎重開的）都不算。
+            actions = ["project_review.%s" % a for a in workflow.PR_REVIEW_ACTIONS]
+            row = self.conn.execute(
+                "SELECT MAX(ts) AS t FROM journal WHERE op IN (%s) AND target_id = ?"
+                % ",".join("?" * len(actions)), actions + [target_id]).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT MAX(ts) AS t FROM journal WHERE op = 'post_close.answered'"
+                " AND target_id = ?", (target_id,)).fetchone()
+        return (row["t"] or "") if row else ""
+
+    def _stalls_since_last_report(self, kind: str, target_id: str) -> Tuple[int, str]:
+        """這張單**自上次交件之後**被「逾時收掉重派」了幾次（以及最後一次的時間）。"""
+        column = {"work": "work_id", "issue": "issue_id", "milestone": "milestone_id",
+                  "project_review": "project_review_id",
+                  "post_close": "post_close_id"}[kind]
+        rows = self.conn.execute(
+            "SELECT j.ts AS ts FROM journal j JOIN tasks t ON t.id = j.target_id"
+            " WHERE j.op = 'task.stalled' AND t.%s = ?" % column,
+            (target_id,)).fetchall()
+        last = self._last_report_ts(kind, target_id)
+        hits = [(r["ts"] or "") for r in rows if not last or (r["ts"] or "") > last]
+        return len(hits), (max(hits) if hits else "")
+
+    def _redispatch_no_submit_problems(self) -> List[Dict[str, Any]]:
+        """**連續被收掉重派、卻一次都沒交件**——這是「根本沒在試」的訊號。
+
+        跟「停滯」不同：停滯是「交過件、但後來不動」；
+        這裡是「引擎一直派、一直收，就是沒有任何一筆提交回來」。
+
+        **為什麼要單獨抓這一題**：實測（2026-11-27）專案結案檢視被連續收掉
+        重派 **18 次**，每一輪只留一句「逾時重派」→ 人看不出來真正的原因是
+        **交件的 MCP 工具被 deny 規則擋掉**（角色拿到提示詞卻交不回去）。
+        所以這一題要直接說出：**該呼叫哪個工具、task_id 是多少、去哪裡看 deny**。
+
+        判定：**自這張單上一次真的交件之後**，被收掉重派 ≥ 門檻。
+        只看「現在還有開著的單」——已經收掉的舊單不算數。
+        """
+        problems: List[Dict[str, Any]] = []
+        rows = self.conn.execute(
+            "SELECT id, work_id, issue_id, milestone_id, project_review_id,"
+            " post_close_id, stage, assigned_role FROM tasks"
+            " WHERE status = 'open'").fetchall()
+        now = time.time()
+        for row in rows:
+            kind, target_id = target_kind_of(row)
+            if not kind:
+                continue
+            count, last_ts = self._stalls_since_last_report(kind, target_id)
+            if count < REDISPATCH_STALL_THRESHOLD:
+                continue
+            label = TARGET_LABEL_BY_KIND.get(kind, kind)
+            tool = REPORT_TOOL_BY_KIND.get(kind, "")
+            age = 0.0
+            if last_ts:
+                try:
+                    age = (now - time.mktime(time.strptime(last_ts[:19],
+                                                           "%Y-%m-%dT%H:%M:%S"))) / 60.0
+                except ValueError:
+                    age = 0.0
+            problems.append({
+                "code": "redispatch_no_submit", "kind": kind, "id": target_id,
+                "task_id": row["id"],
+                "message": (
+                    "%s %s 自上次交件後被連續收掉重派 %d 次、一次都沒交件"
+                    "（角色 %s 拿到提示詞卻交不回去；目前開著的單 %s）。"
+                    "交件要用 MCP 工具 %s（task_id 用 %s）。"
+                    "交不出去最常見的原因是工具被 deny 規則擋掉 → "
+                    "檢查專案層 .claude/settings.local.json 的 permissions.deny，"
+                    "以及 ~/.claude/settings.json 的 allow 清單"
+                    "（deny 永遠蓋過 allow）；也可能是這個 session 根本沒收到提示詞。"
+                    % (label, target_id, count, row["assigned_role"] or "?", row["id"],
+                       tool, row["id"])),
+                "age_minutes": int(age)})
         return problems
 
     def _run_health_check(self, report: Dict[str, Any]) -> None:
@@ -2569,6 +3791,33 @@ class Coordinator:
                                   "message": message})
         report["errors"].append(message)
 
+    def _notify_deferred(self, kind: str, target_id: str, state: str,
+                         role: str, report: Dict[str, Any]) -> None:
+        """**席位忙 → 延後派工**（2026-11-27 使用者裁決「一張一張派」）。
+
+        跟 `_notify_unassigned` 分開是因為**處置完全不同**：
+
+        - 沒人認領席位 → 要人去開 session → 進 `errors`（要出聲）。
+        - 席位有人但正在忙 → **不用叫人**，等下一趟 tick 就會再派
+          → 只留 journal（同一張單同一個狀態只記一次，避免每 30 秒洗一次），
+          並在 tick 報告的 `deferred_dispatch` 裡留一份現況。
+        """
+        flag = "dispatch_deferred:%s:%s:%s" % (kind, target_id, state)
+        message = ("工單 %s 在 %s 等一等：%s 正在忙，做完才派下一張"
+                   % (target_id, state, role or "該角色"))
+        with store.tx(self.conn):
+            seen = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM counters WHERE name = ?",
+                (flag,)).fetchone()["n"]
+            if not seen:
+                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
+                                  " ON CONFLICT(name) DO NOTHING", (flag,))
+                store.journal(self.conn, "dispatch.deferred", target_id,
+                              detail={"kind": kind, "state": state, "role": role,
+                                      "message": message})
+        report.setdefault("deferred_dispatch", []).append(
+            {"kind": kind, "target": target_id, "state": state, "role": role})
+
     def _dispatch_pending(self, report: Dict[str, Any]) -> None:
         """派發目前里程碑中尚無開啟任務的工單。"""
         rows = self.conn.execute(
@@ -2580,6 +3829,26 @@ class Coordinator:
         for row in rows:
             work = dict(row)
             with store.tx(self.conn):
+                if work["state"] == workflow.BACKLOG and self.conn.execute(
+                    "SELECT 1 FROM tasks WHERE stage=? AND status='open'",
+                    (workflow.STAGE_DECOMPOSE,)).fetchone():
+                    continue
+                if work["depends_on"] != "[]" and self.conn.execute(
+                    "SELECT 1 FROM json_each(?) d JOIN works p ON p.id=d.value"
+                    " WHERE p.state <> ? OR COALESCE(p.superseded_by,'') <> '' LIMIT 1",
+                    (work["depends_on"], workflow.CLOSED)).fetchone():
+                    continue
+                # **契約先行（DUMMY）依賴不阻擋派工**（2026-12-01）。
+                #
+                # 這是 DUMMY 機制的**核心**：軟依賴的前置還在做的時候，
+                # 這張單照樣可以派出來（照契約施工）→ 席位不必空轉。
+                #
+                # **但契約必須真的存在**：contract_on 記的是「前置的契約摘要」，
+                # 沒有它就等於無契約可依 → 那就不能派（擋下來，別讓下游瞎猜）。
+                if work.get("contract_on") and work["contract_on"] != "{}":
+                    contracts = json.loads(work["contract_on"] or "{}")
+                    if any(not str(v or "").strip() for v in contracts.values()):
+                        continue
                 current = self._current_milestone()
                 if current is not None:
                     mine = work.get("milestone_id")
@@ -2591,11 +3860,17 @@ class Coordinator:
             if task_id:
                 report["dispatched"].append({"work": work["id"], "task": task_id})
             else:
+                role = (workflow.WORK_STATES.get(stage) or {}).get("role") or ""
+                # **分兩種情形**（2026-11-27 使用者裁決「一張一張派」）：
+                # - `busy`：席位有人，但正在忙 → **不用找人**，等下一趟 tick。
+                # - `no_seat`：根本沒人認領席位 → **要出聲**，沒有人知道要開 session。
+                if self._seat_block_reason(role or "") == "busy":
+                    self._notify_deferred("work", work["id"], stage, role, report)
+                    continue
                 # **沒有人接手要出聲**——不能靜靜卡住。
                 # live 實測（2026-11-23 00:43~10:41）：角色沒認領席位 →
                 # 派工送不出去、10 小時零提交，**引擎完全沒有留下任何訊息**
                 # （journal 只有 dispatch.verify）。沒有訊息就沒有人知道要開 session。
-                role = (workflow.WORK_STATES.get(stage) or {}).get("role") or ""
                 self._notify_unassigned("work", work["id"], stage, role or "該角色", report)
 
     def _heal_rejected_tasks(self, report: Dict[str, Any]) -> None:
@@ -2666,6 +3941,74 @@ class Coordinator:
             session_id, agent, endpoint=self.endpoint, binary=self.binary,
             host_sessions=self._host_sessions())
 
+    def _diagnose_wakeup_failure(self, row: Dict[str, Any], wakeup_count: int) -> str:
+        """**為什麼叫不醒？** → 診斷成因、寫 journal、回報給人（2026-12-02）。
+
+        **為什麼要這樣**：引擎的紅線是「不得靜靜卡住」。
+        但**問人之前要先說清楚是為什麼叫不醒**——
+        光說「又卡了」，人只會再花時間找原因；
+        說清楚「代理卡在權限提示的畫面上，等你按鍵」，
+        人一看就懂該做什麼。
+
+        **診斷用證據，不用猜**：
+        1. 宿主回執的 stage／observation（這幾筆喚醒送出去時存下來的）；
+        2. transcript 判出的 agent 狀態（等模型／跑工具／收合／閒置）；
+        3. 宿主 session 清單裡找不找得到這個 session。
+
+        回傳成因代碼（`hostact.CAUSE_*`）。
+        """
+        task_id = row["task_id"]
+        session_id = row["assigned_session"] or ""
+        target_id = row["work_id"] or row["issue_id"] or ""
+
+        # 證據一：這幾筆喚醒送出去時，宿主回了什麼 stage。
+        stages: List[str] = []
+        observation = ""
+        for item in self.conn.execute(
+                "SELECT delivery_stages, delivery_observation FROM outbox"
+                " WHERE kind = 'wakeup' AND target_id = ?"
+                " ORDER BY id DESC LIMIT 1", (target_id,)).fetchall():
+            stages = json.loads(item["delivery_stages"] or "[]")
+            observation = item["delivery_observation"] or ""
+            break
+
+        # 證據二：這個 session 現在在做什麼（等模型／跑工具／收合）。
+        activity = self._host_activity(session_id)
+        host_state = str(activity.get("state") or hostact.STATE_UNKNOWN)
+
+        # 證據三：宿主清單裡還找不找得到這個 session。
+        session_found = True
+        if session_id:
+            session_found = any(
+                str(s.get("handle") or "") == session_id
+                for s in self._host_sessions())
+
+        cause = hostact.classify_wakeup_failure({
+            "stages": stages,
+            "observation": observation,
+            "host_state": host_state,
+            "session_found": session_found,
+        })
+
+        with store.tx(self.conn):
+            # **只在成因變化時才寫 journal**——否則每 tick 都寫一遍會灌爆 journal。
+            # **雜湊要穩定**：Python 的 `hash()` 每個行程的鹽不同，
+            # resident 一重啟就算不出同一個值 → 會重複寫 journal。
+            # **+1** 是為了讓 0 保留給「還沒記過」→ 第一次一定會寫。
+            fingerprint = int(hashlib.sha256(cause.encode("utf-8")).hexdigest()[:8], 16) + 1
+            seen = self._counter_value("wakeup_cause:%s" % task_id)
+            if seen != fingerprint:
+                self._counter_set("wakeup_cause:%s" % task_id, fingerprint)
+                store.journal(self.conn, "wakeup.exhausted", target_id,
+                              session_id=session_id,
+                              detail={"task_id": task_id, "cause": cause,
+                                      "wakeup_count": wakeup_count,
+                                      "stages": stages,
+                                      "host_state": host_state,
+                                      "session_found": session_found,
+                                      "explanation": hostact.explain_wakeup_failure(cause)})
+        return cause
+
     def _activity_baseline(self, baseline: str, activity: Dict[str, Any]) -> float:
         """計時基準：**正本的交件時間**與**宿主的最後活動時間**取較晚者。
 
@@ -2714,6 +4057,18 @@ class Coordinator:
                 continue
             count = self._counter_value("wakeups:%s" % task_id)
             if count >= MAX_WAKE_UPS:
+                # **喚醒用完 → 先診斷「為什麼叫不醒」，再問人**（2026-12-02）。
+                #
+                # **舊行為**：`continue` 靜靜跳過 → 引擎從此再也不看這一棒，
+                # 也不寫 journal、也不在 health_check 回報 →
+                # live 實測（PRJ-8BW3EJ）：W-013 那棒被喚醒 3 次後，
+                # **接下來 7 小時零事件**，人只看到「又卡了」，
+                # 完全不知道真正原因是「代理卡在權限提示／更新提示，等人按鍵」。
+                #
+                # → 現在：**診斷成因 → 寫 journal → 在 health_check 回報原因與下一步**。
+                #   診斷要用**證據**（宿主回執的 stage／observation、
+                #   transcript 判出的 agent 狀態），不是猜。
+                self._diagnose_wakeup_failure(row, count)
                 continue
             last = self._counter_value("wakeup_at:%s" % task_id)
             if last and now - float(last) < WAKE_UP_REPEAT_SECONDS:
@@ -2838,13 +4193,46 @@ class Coordinator:
         stage = workflow.DESIGN if state == workflow.BACKLOG else state
         return (workflow.WORK_STATES.get(stage) or {}).get("role") or ""
 
+    def _waiting_predecessors(self, work_id: str, depends_on: Any) -> List[str]:
+        """這張單**還在等哪些前置工單**（沒結案的、或已被取代的）。
+
+        **為什麼要有**（2026-11-30，補引擎缺口①）：
+        前置工單沒結案 → 這張單本來就**不該**有提交。
+        沒有這條判斷 → 健康巡檢會把它報成「停滯、可能 session 關了」，
+        **那是假的**（live 實測 11-30：W-008 停在 backlog 被誤報 45 分鐘，
+        真相只是它等 W-007 結案）→ 人會照著錯的方向去查。
+
+        **判斷與派工用的是同一套條件**（見 `_dispatch_pending`）：
+        前置只要「沒結案」或「已被取代」→ 這張單就還不能派。
+        """
+        raw = depends_on or "[]"
+        if isinstance(raw, str):
+            try:
+                ids = json.loads(raw)
+            except ValueError:
+                ids = []
+        else:
+            ids = list(raw)
+        waiting: List[str] = []
+        for dep in ids:
+            row = self.conn.execute(
+                "SELECT state, superseded_by FROM works WHERE id = ?", (dep,)).fetchone()
+            if row is None:
+                continue
+            if row["state"] != workflow.CLOSED or (row["superseded_by"] or ""):
+                waiting.append(str(dep))
+        return waiting
+
     def _seat_is_idle(self, role: str, session_id: str) -> bool:
         """**看單據狀態**判定這個 session 現在有沒有工作可以做。
 
         1. 這個 session 自己有開著的 task → 有工作（不算閒置）。
         2. 有單據正處於「等這個角色做」的狀態，而且**還沒有人做**
            → 引擎下一趟 tick 就會派給它（或同角色的別人）→ 不算閒置。
-        3. 都沒有 → 它現在沒事做（單據都在別人手上、或都結束了）。
+        3. **但那張單的前置工單還沒結案 → 它現在誰都接不到**
+           → 引擎**不會**派（`_dispatch_pending` 的 depends_on 判斷）
+           → 不算「等一下就有事做」。
+        4. 都沒有 → 它現在沒事做（單據都在別人手上、或都結束了）。
         """
         if not role or not session_id:
             return False
@@ -2854,10 +4242,22 @@ class Coordinator:
         if inflight:
             return False
         for row in self.conn.execute(
-                "SELECT id, state FROM works WHERE state <> ?"
+                "SELECT id, state, depends_on FROM works WHERE state <> ?"
                 " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0",
                 (workflow.CLOSED,)).fetchall():
             if self._role_of_work(row["state"]) != role:
+                continue
+            # **前置工單還沒結案 → 這張單現在誰都接不到**
+            # （與 `_dispatch_pending` 用**同一套**條件，見該處的 depends_on 判斷）。
+            #
+            # 2026-12-01 live 實測：THINKER 的 W-010～W-014 全部排在 W-009 之後，
+            # W-009 還在 WORKER 手上 → 引擎卻判定「THINKER 有活要幹」→ 永遠不收合它
+            # → 它的上下文一路長到宿主視窗的門檻 → 宿主自己收合 → 專屬 UUID 跟著不見
+            # → 那個 session 之後每次寫入都被 `G-SESSION-UNVERIFIED` 擋
+            # → **永久失能**（這正是 2026-12-01 拿掉 `/clear` 的原因）。
+            #
+            # **被前置卡住的單不算「等一下就有事做」**——它要等的是別人，不是這個席位。
+            if self._waiting_predecessors(row["id"], row["depends_on"]):
                 continue
             taken = self.conn.execute(
                 "SELECT COUNT(*) AS n FROM tasks WHERE work_id = ? AND status = 'open'",
@@ -2877,6 +4277,20 @@ class Coordinator:
             if not taken:
                 return False
         return True
+
+    def _session_last_submission(self, session_id: str) -> str:
+        """這個 session 最近一次**交件**的時間（沒有就回 ""）。
+
+        用它判斷「自上次收合之後，這個 session 有沒有又做事」——
+        只靠引擎自己記的「上次要求收合」不足以分辨
+        「它又做了一張單（上下文又長了）」與「它從那之後就沒動過」。
+        """
+        if not session_id:
+            return ""
+        row = self.conn.execute(
+            "SELECT MAX(created_at) AS ts FROM submissions WHERE session_id = ?",
+            (session_id,)).fetchone()
+        return (row["ts"] or "") if row else ""
 
     def _session_last_activity(self, session_id: str) -> str:
         """這個 session 最近一次有動作的時間（journal／派工／任務）。"""
@@ -2940,6 +4354,26 @@ class Coordinator:
             last_compact = compact.newest(info.get("last_compact"), recorded)
             if last_compact is not None and now - last_compact < compact.COMPACT_REPEAT_SECONDS:
                 continue
+            # **條件 3b：自上次收合之後，這個 session 有沒有交過件**
+            # （2026-11-27 使用者裁決）。
+            #
+            # **交過件、而且交件早於上次收合** → 它自上次收合以來
+            # **沒有累積任何對話** → 再問一次沒有意義，只是噪音
+            # （實測：session 回「Not enough messages to compact」，
+            #  而引擎每 30 分鐘又問一次；一天問了六次）。
+            #
+            # **交過件、而且交件晚於上次收合** → 它又做了一張單，
+            # 上下文又長了 → 該收。
+            #
+            # ⚠️ **從沒交過件的 session 不跳過**：那種 session 可能只是
+            # 在跟人閒聊（閒聊也會撐大上下文）→ 照原規則收。
+            last_work = self._session_last_submission(session_id)
+            if last_compact and last_work:
+                work_epoch = compact.to_epoch(last_work)
+                compact_epoch = compact.to_epoch(last_compact)
+                if (work_epoch is not None and compact_epoch is not None
+                        and work_epoch <= compact_epoch):
+                    continue
             # 條件 4：有對話紀錄才值得收合
             has_history = info.get("has_history")
             if has_history is None:
@@ -2952,24 +4386,52 @@ class Coordinator:
                 ("%s:%d" % (session_id, int(now))).encode("utf-8")).hexdigest()[:12]
             mode = compact.mode_of(self.conn)
             command, note = compact.command_for(seat["agent"] or "", mode)
-            text = compact.prompt_text(mode, seat["agent"] or "", role,
-                                       minutes=compact.COMPACT_REPEAT_SECONDS // 60,
-                                       anchor=anchor)
+            handle = seat["session_id"] or ""
+            if platform.is_host_handle(handle):
+                # **宿主終端 → 只送指令本身**。
+                # 斜線指令必須是「訊息開頭、單獨一行」才會被宿主當指令執行
+                # （官方文件：a command is only recognized at the start of
+                # your message）→ 不能帶說明文字。
+                text = command
+            else:
+                # OpenCode 原生通道**沒有逐字輸入**這種事 → 只能請 agent
+                # 自己觸發（提示詞寫「觸發 auto compact」）。
+                text = compact.prompt_text(mode, role,
+                                           minutes=compact.COMPACT_REPEAT_SECONDS // 60,
+                                           anchor=anchor)
             with store.tx(self.conn):
-                if command:
-                    # 先排送指令，再釋放席位（釋放不會丟掉這筆 compact 派工）。
-                    self._enqueue_outbox(self.conn, anchor, "compact", session_id, role,
-                                         session_id, text)
+                # **引擎要收合 → 引擎就該負責它弄丟的那個秘密**（2026-12-01）。
+                #
+                # 專屬 UUID **只存在於對話裡**（正本只存雜湊、明文不落地）
+                # → 收合（壓縮對話）＝可能把它摘要掉 → 那個 session 之後
+                # 每次寫入都被 `G-SESSION-UNVERIFIED` 擋 → **它手上的單永遠交不出去**。
+                # **引擎自己造成這個破壞，就不該再要求它交出已經不存在的秘密。**
+                #
+                # 清掉之後 `check_uuid` 視為「這個 session 沒登記 UUID」
+                # → **host 綁定就足以放行**（UUID 本來就只是附加校驗，
+                # 主證據是 host 綁定——見 `prompts.check_uuid` 的說明）。
+                # 不會開後門：釋放／改綁席位本來就會清掉它（`release_role`／
+                # `bind_role`），而「別的 session 冒充」本來就被 task 的
+                # `assigned_session` 擋掉（`ROLE-DENIED`）。
+                self.conn.execute(
+                    "UPDATE roles SET uuid_sha256 = NULL WHERE session_id = ?",
+                    (session_id,))
+                # **一律排送**：收合的觸發句是給 session 自己用的
+                # （「觸發 auto compact」），不依賴這個 agent 有沒有斜線指令。
+                self._enqueue_outbox(self.conn, anchor, "compact", session_id, role,
+                                     session_id, text)
                 compact.record(self.conn, session_id, store.now(), "requested")
                 store.journal(self.conn, "compact.request", session_id,
                               session_id=session_id,
                               detail={"role": role, "anchor": anchor, "mode": mode,
                                       "command": command, "note": note,
+                                      "trigger": compact.AUTO_COMPACT_REQUEST,
                                       "last_compact": info.get("last_compact") or "",
                                       "last_activity": last_activity})
             report["dispatched"].append({"note": "compact", "session": session_id,
                                          "role": role, "anchor": anchor,
-                                         "mode": mode, "command": command})
+                                         "mode": mode, "command": command,
+                                         "trigger": compact.AUTO_COMPACT_REQUEST})
 
     def _dispatched_before(self, session_id: str) -> bool:
         """引擎跟這個 session 講過話嗎（它的對話不是空的）。"""
@@ -3076,11 +4538,17 @@ class Coordinator:
                 if work is not None:
                     new_task = self._create_task_for_state(
                         work["id"], work["state"], self.conn, bump=False, note=note) or ""
+                    if not new_task:
+                        # **席位忙 → 延後派**：逾時說明先存進正本，
+                        # 補派那一棒要帶上（不然會只剩一句沒頭沒尾的提示詞）。
+                        self._stash_pending_note("work", work["id"], note)
             elif task["issue_id"]:
                 issue = workflow.load_issue(self.conn, task["issue_id"])
                 if issue is not None:
                     new_task = self._create_task_for_issue_state(
                         issue["id"], issue["state"], note=note) or ""
+                    if not new_task:
+                        self._stash_pending_note("issue", issue["id"], note)
             report["dispatched"].append({"task": new_task or task["id"],
                                          "note": "stalled-%dm" % minutes})
 
@@ -3163,7 +4631,7 @@ class Coordinator:
         **不重複派**：一輪檢視一個 task（`stage='project_review'`）。
         """
         row = self.conn.execute(
-            "SELECT * FROM project_reviews WHERE id = ?", (PROJECT_REVIEW_ID,)).fetchone()
+            "SELECT * FROM project_reviews WHERE id = ?", (project.review_id(self.conn),)).fetchone()
         if row is not None and row["state"] in (workflow.PR_CLOSED, workflow.PR_AWAITING):
             return                      # 已結案／停等人 → 不再派
         # **state=reviewing 但沒有開著的檢視單 → 重新派一輪**：
@@ -3197,7 +4665,9 @@ class Coordinator:
                 "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
                 (workflow.STAGE_PROJECT_REVIEW,)).fetchone()["n"]:
             return
-        assigned = self._pick_session("PLANNER")
+        # **PLANNER 正在忙就不派**（2026-11-27 使用者裁決）：
+        # 結案審不該插進 PLANNER 正在做的別的一棒的中間。
+        assigned = self._pick_free_session("PLANNER")
         if assigned is None:
             return
         with store.tx(self.conn):
@@ -3205,7 +4675,7 @@ class Coordinator:
                 self.conn.execute(
                     "INSERT INTO project_reviews(id, state, version, review_count,"
                     " reason, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
-                    (PROJECT_REVIEW_ID, workflow.PR_REVIEWING, 1, 1, "",
+                    (project.review_id(self.conn), workflow.PR_REVIEWING, 1, 1, "",
                      store.now(), store.now()))
                 version = 1
             else:
@@ -3213,33 +4683,40 @@ class Coordinator:
                 self.conn.execute(
                     "UPDATE project_reviews SET state = ?, version = ?,"
                     " review_count = review_count + 1, updated_at = ? WHERE id = ?",
-                    (workflow.PR_REVIEWING, version, store.now(), PROJECT_REVIEW_ID))
+                    (workflow.PR_REVIEWING, version, store.now(), project.review_id(self.conn)))
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             self.conn.execute(
                 "INSERT INTO tasks(id, work_id, issue_id, milestone_id, project_review_id,"
                 " stage, assigned_session, assigned_role, status, created_at, updated_at)"
                 " VALUES (?,NULL,NULL,NULL,?,?,?,?, 'open', ?, ?)",
-                (task_id, PROJECT_REVIEW_ID, workflow.STAGE_PROJECT_REVIEW,
+                (task_id, project.review_id(self.conn), workflow.STAGE_PROJECT_REVIEW,
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
             text = self._project_review_prompt(version, task_id)
             self._enqueue_outbox(self.conn, task_id, "dispatch",
-                                 assigned["session_id"], "PLANNER", PROJECT_REVIEW_ID, text)
-            store.journal(self.conn, "project_review.dispatch", PROJECT_REVIEW_ID,
+                                 assigned["session_id"], "PLANNER", project.review_id(self.conn), text)
+            store.journal(self.conn, "project_review.dispatch", project.review_id(self.conn),
                           session_id=assigned["session_id"],
                           detail={"task_id": task_id, "version": version})
-        report["project_reviews"].append({"review": PROJECT_REVIEW_ID, "task": task_id})
+        report["project_reviews"].append({"review": project.review_id(self.conn), "task": task_id})
 
     def _project_review_summary(self) -> Dict[str, Any]:
         """派工提示詞要給 PLANNER 的三份東西：**任務目標、產出、退件紀錄**。
 
         結案判定＝「把產出跟任務目標比一比」；復盤＝「從退件紀錄看引擎哪裡該改」。
         沒有目標就無從比、沒有產出就無從對、沒有退件紀錄就無從復盤。
+
+        ⚠️ **退件紀錄只看「這一輪」的**（2026-11-28 使用者裁決：
+        「每一次復盤的範圍也僅限這一次專案開啟跟結束間的產生的紀錄」）。
+        以前是 `ORDER BY id DESC LIMIT 30`（**歷史上全部**退件）→
+        PLANNER 每一輪都在重講上一輪的故事，還漏掉這一輪真正該反思的退件
+        （實測 2026-11-27：它重提了 11-25 的三件事，本輪的 4 筆退件一筆沒提）。
         """
         requirements = self.conn.execute(
             "SELECT id, text, success_criterion FROM requirements"
             " WHERE confirmed_at IS NOT NULL AND confirmed_at <> '' ORDER BY id").fetchall()
         works = self.conn.execute(
-            "SELECT id, title, state, verdict, requirement_id FROM works ORDER BY id").fetchall()
+            "SELECT id, title, state, verdict, requirement_id, project_code FROM works"
+            " ORDER BY id").fetchall()
         outputs = []
         for row in works:
             checks = self.conn.execute(
@@ -3251,16 +4728,30 @@ class Coordinator:
                 "id": row["id"], "title": row["title"] or "",
                 "state": row["state"] or "", "verdict": row["verdict"] or "",
                 "requirement_id": row["requirement_id"] or "",
+                # **這張工單是哪一輪開的**（2026-11-28）——分輪查得到。
+                "project_code": row["project_code"] or "",
                 "checks": [{"id": c["check_id"], "required": int(c["required"] or 0),
                             "status": c["status"] or workflow.NOT_RUN}
                            for c in checks],
             })
-        rejections = self.conn.execute(
-            "SELECT target_kind, target_id, submission_id, stage, role, short_name,"
-            " gaps, fields, reason, created_at FROM rejection_log"
-            " ORDER BY id DESC LIMIT ?",
-            (MAX_REJECTION_SUMMARY,)).fetchall()
+        # **這一輪的起點**＝當前專案代碼建立的時間。
+        code = project.current_code(self.conn)
+        row = project.code_row(self.conn, code)
+        since = (row["created_at"] if row is not None else "") or ""
+        if since:
+            rejections = self.conn.execute(
+                "SELECT target_kind, target_id, submission_id, stage, role, short_name,"
+                " gaps, fields, reason, created_at FROM rejection_log"
+                " WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+                (since, MAX_REJECTION_SUMMARY)).fetchall()
+        else:
+            rejections = self.conn.execute(
+                "SELECT target_kind, target_id, submission_id, stage, role, short_name,"
+                " gaps, fields, reason, created_at FROM rejection_log"
+                " ORDER BY id DESC LIMIT ?",
+                (MAX_REJECTION_SUMMARY,)).fetchall()
         return {
+            "project_code": code,
             "requirements": [dict(r) for r in requirements],
             "outputs": outputs,
             "rejections": [dict(r) for r in rejections],
@@ -3278,7 +4769,7 @@ class Coordinator:
         lines = [
             "【FBF ENGINE 專案結案檢視派工】",
             "task_id: %s" % task_id,
-            "review_id: %s" % PROJECT_REVIEW_ID,
+            "review_id: %s" % project.review_id(self.conn),
             "expected_version: %d" % int(version),
             "",
             "**所有單據都已標示結案。**這一棒做兩件事：",
@@ -3388,7 +4879,7 @@ class Coordinator:
         with store.tx(self.conn):
             row = self.conn.execute(
                 "SELECT * FROM project_reviews WHERE id = ?",
-                (PROJECT_REVIEW_ID,)).fetchone()
+                (project.review_id(self.conn),)).fetchone()
             if row is None:
                 return {"ok": False, "code": "project_review.missing",
                         "message": "找不到專案結案檢視"}
@@ -3426,7 +4917,7 @@ class Coordinator:
                 cur = self.conn.execute(
                     "INSERT INTO engine_improvements(review_id, target, suggestion, reason,"
                     " status, created_at) VALUES (?,?,?,?,?,?)",
-                    (PROJECT_REVIEW_ID, str(item.get("target") or ""), suggestion,
+                    (project.review_id(self.conn), str(item.get("target") or ""), suggestion,
                      str(item.get("reason") or ""),
                      str(item.get("status") or "open"), store.now()))
                 saved_improvements.append(int(cur.lastrowid))
@@ -3444,6 +4935,9 @@ class Coordinator:
                             "details": trace["details"]}
                 store.set_setting(self.conn, "closed_at", store.now())
                 store.set_setting(self.conn, "closed_by", "PLANNER:%s" % session_id)
+                # **把這個專案代碼封存**（2026-11-28）：它是「開新工單 →
+                # 視為新專案」的判準，必須**耐得住**（不能被任何重開動作清掉）。
+                project.close_code(self.conn, project.review_id(self.conn))
                 new_state = workflow.PR_CLOSED
             elif action == workflow.PR_ADD_WORK:
                 for item in new_works or []:
@@ -3455,7 +4949,7 @@ class Coordinator:
                             str(item.get("requirement_id") or ""),
                             str(item.get("content") or ""),
                             list(item.get("expected_outputs") or []),
-                            str(item.get("milestone_id") or ""))
+                            str(item.get("milestone_id") or ""), depends_on=item.get("depends_on"))
                     except ValueError as exc:
                         return {"ok": False, "code": "work.create_failed",
                                 "message": str(exc)}
@@ -3470,23 +4964,256 @@ class Coordinator:
             self.conn.execute(
                 "UPDATE project_reviews SET state = ?,"
                 " reason = ?, updated_at = ? WHERE id = ? AND version = ?",
-                (new_state, reason, store.now(), PROJECT_REVIEW_ID, int(row["version"])))
+                (new_state, reason, store.now(), project.review_id(self.conn), int(row["version"])))
             self.conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
                               (store.now(), task_id))
             store.record_decision(self.conn, uuid.uuid4().hex[:12],
                                   "project_review.%s" % action,
-                                  target_id=PROJECT_REVIEW_ID,
+                                  target_id=project.review_id(self.conn),
                                   detail={"reason": reason,
                                           "improvements": saved_improvements,
                                           "new_works": created_works})
-            store.journal(self.conn, "project_review.%s" % action, PROJECT_REVIEW_ID,
+            if action == workflow.PR_COMPLETE:
+                self._save_closure_stats(project.review_id(self.conn))
+            store.journal(self.conn, "project_review.%s" % action, project.review_id(self.conn),
                           session_id=session_id,
                           detail={"task_id": task_id, "new_works": created_works,
                                   "improvements": saved_improvements})
-            return {"ok": True, "data": {"review_id": PROJECT_REVIEW_ID,
+            return {"ok": True, "data": {"review_id": project.review_id(self.conn),
                                          "state": new_state,
                                          "new_works": created_works,
                                          "improvements": saved_improvements}}
+
+    # ------------------------------------------------- 結案後的改善詢問
+
+    def _maybe_ask_post_close(self, report: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """**專案結案後主動問一次**：要不要產生改善意見或新 SKILL。
+
+        **時機**：專案結案檢視判定 `complete`（雙向追溯通過）之後。
+
+        **為什麼要有**：一個專案跑完，最有價值的產出往往**不在工單裡**——
+        是「這次踩的坑」「這個專案 SKILL 哪裡寫得不好」
+        「這個工作型態值得變成一個新的 SKILL」。
+        沒有這一步，這些東西隨專案一起消失。
+
+        **由 PLANNER 去問 USER**（2026-11-26 裁決）：引擎的通道只有 session，
+        不能直接對人說話。引擎只負責「發問」與「收答案」。
+        """
+        if self.conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
+                (workflow.STAGE_POST_CLOSE,)).fetchone()["n"]:
+            return None
+        # **專案必須真的結案了**——還在審視或停等人裁決時不問。
+        review = self.conn.execute(
+            "SELECT state FROM project_reviews WHERE id = ?",
+            (project.review_id(self.conn),)).fetchone()
+        if review is None or review["state"] != workflow.PR_CLOSED:
+            return None
+        # **而且現在沒有任何未完成的工單**（2026-11-26 修正）。
+        #
+        # 為什麼要這條：`project_reviews.state = closed` 是**上一次**結案的狀態，
+        # 它不會因為後來又開了新需求／新工單而改回去。實測就踩到：
+        # 專案昨天結案、今天又開了兩張工單 → 只看 state 會在**專案還在進行時**
+        # 就發出「結案後的改善詢問」——時序錯了。
+        #
+        # 所以判斷「真的結束了」要看**當下**：所有工單都 closed、沒有待人裁決的。
+        pending = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM works WHERE state <> ?",
+            (workflow.CLOSED,)).fetchone()["n"]
+        if pending:
+            return None
+        if self.conn.execute(
+                "SELECT COUNT(*) AS n FROM works WHERE awaiting_human = 1"
+        ).fetchone()["n"]:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM post_close_reviews WHERE id = ?",
+            (project.post_close_id(self.conn),)).fetchone()
+        if row is not None and row["state"] == workflow.PCR_ANSWERED:
+            return None                      # 已經問過並回報過了
+        # **PLANNER 正在忙就不派**（2026-11-27 使用者裁決）→ 下一趟 tick 再問。
+        assigned = self._pick_free_session("PLANNER")
+        if assigned is None:
+            return None
+        with store.tx(self.conn):
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO post_close_reviews(id, state, version, answers,"
+                    " created_at, updated_at) VALUES (?,?,1,'{}',?,?)",
+                    (project.post_close_id(self.conn), workflow.PCR_ASKED,
+                     store.now(), store.now()))
+                version = 1
+            else:
+                version = int(row["version"]) + 1
+                self.conn.execute(
+                    "UPDATE post_close_reviews SET state = ?, version = ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (workflow.PCR_ASKED, version, store.now(), project.post_close_id(self.conn)))
+            task_id = store.next_id(self.conn, "tasks", "T", 6)
+            self.conn.execute(
+                "INSERT INTO tasks(id, work_id, issue_id, milestone_id, project_review_id,"
+                " post_close_id, stage, assigned_session, assigned_role, status,"
+                " created_at, updated_at)"
+                " VALUES (?,NULL,NULL,NULL,NULL,?,?,?,?, 'open', ?, ?)",
+                (task_id, project.post_close_id(self.conn), workflow.STAGE_POST_CLOSE,
+                 assigned["session_id"], "PLANNER", store.now(), store.now()))
+            text = self._post_close_prompt(version, task_id)
+            self._enqueue_outbox(self.conn, task_id, "dispatch",
+                                 assigned["session_id"], "PLANNER", project.post_close_id(self.conn), text)
+            store.journal(self.conn, "post_close.ask", project.post_close_id(self.conn),
+                          session_id=assigned["session_id"],
+                          detail={"task_id": task_id, "version": version})
+        if report is not None:
+            report.setdefault("post_close", []).append(
+                {"review": project.post_close_id(self.conn), "task": task_id})
+        return task_id
+
+    def _post_close_prompt(self, version: int, task_id: str) -> str:
+        """**結案後的詢問提示詞**——要 PLANNER 去問 USER 三個問題。
+
+        **寫成「去問 USER」而不是「去做」**：這是給人的決定，不是引擎能替人做的。
+        """
+        works = self.conn.execute(
+            "SELECT id, title, skill FROM works ORDER BY id").fetchall()
+        skills = sorted({(row["skill"] or "") for row in works if row["skill"]})
+        lines = [
+            "【FBF ENGINE 結案後改善詢問】",
+            "task_id: %s" % task_id,
+            "expected_version: %s" % version,
+            "",
+            "專案已結案。**現在請你去問 USER 三個問題**（一次問完）：",
+            "",
+            "1. 要不要產生 **MCP 改善意見**（這次流程中，引擎哪裡該改）？",
+            "2. 要不要產生 **搭配 SKILL 的改善意見**（這個專案 SKILL 哪裡該改）？",
+            "3. 要不要**從這次工作分析出新的 SKILL**（這次的工作型態值得獨立成一個 SKILL）？",
+            "",
+            "**三個都可以不要**——USER 說不要就完全不要，不要為了交差而硬做。",
+            "",
+            "本次專案工單：",
+        ]
+        for row in works[:20]:
+            lines.append("  - %s %s" % (row["id"], row["title"]))
+        if skills:
+            lines.append("")
+            lines.append("本次用到的專案 SKILL：%s" % "、".join(skills))
+        lines += [
+            "",
+            "## USER 回答後要回的東西",
+            "",
+            "用 MCP 工具回報（不是 CLI）：",
+            "  fbflow_report_post_close(task_id, expected_version, answers, session_uuid)",
+            "",
+            "`answers` 是物件，三個 key 都可以有：",
+            "  mcp_improvements     陣列，每筆 {target, suggestion, reason}",
+            "  skill_improvements   陣列，每筆 {skill, target, suggestion, reason}",
+            "  new_skill            物件 {name, purpose, source}",
+            "",
+            "USER 說不要的那一項**就不要給**（省略那個 key 即可）。"
+            "全部不要就交 `{}`。",
+            "",
+            "**新 SKILL 不在這裡生成**——它要用 Claude Code 的 skill 建立工具做。",
+            "你只要把**需求**交上來（name／purpose／source），生成是另一個工具鏈的事。",
+            "",
+            "讀取：",
+            "  fbflow_read(target_kind=work, target_id=<單號>)",
+            "  fbflow_status()",
+        ]
+        return "\n".join(lines)
+
+    def apply_post_close(self, task_id: str, expected_version: int,
+                         session_id: str, answers: Optional[Dict[str, Any]] = None
+                         ) -> Dict[str, Any]:
+        """套用**結案後的詢問結果**（PLANNER 問完 USER 回報上來）。
+
+        **存三種產出**：
+        - `mcp_improvements` → `engine_improvements` 表（既有表）
+        - `skill_improvements` → `skill_improvements` 表（新增）
+        - `new_skill` → `new_skill_requests` 表（新增；**只記需求**）
+        """
+        row = self.conn.execute(
+            "SELECT * FROM post_close_reviews WHERE id = ?",
+            (project.post_close_id(self.conn),)).fetchone()
+        if row is None:
+            return {"ok": False, "code": "post_close.missing",
+                    "message": "找不到結案後的詢問紀錄"}
+        task = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if task is None:
+            return {"ok": False, "code": "task.missing", "message": "找不到這張詢問單"}
+        if task["stage"] != workflow.STAGE_POST_CLOSE:
+            return {"ok": False, "code": "task.stage_mismatch",
+                    "message": "這張單不是結案後詢問單（stage=%s）" % task["stage"]}
+        if task["status"] != "open":
+            return {"ok": False, "code": "TASK-STALE",
+                    "message": "這張詢問單已經用掉了（status=%s），不得重送" % task["status"]}
+        if task["assigned_session"] != session_id:
+            return {"ok": False, "code": "ROLE-DENIED", "message": "不是這張詢問單的受派者"}
+        if int(row["version"]) != int(expected_version):
+            return {"ok": False, "code": "TASK-STALE",
+                    "message": "版本不符（正本是 %d，你送的是 %d）"
+                               % (int(row["version"]), int(expected_version)),
+                    "current_version": int(row["version"])}
+
+        answers = answers if isinstance(answers, dict) else {}
+        # **只認已知的 key**——多送的不理會，避免塞垃圾進表。
+        picked = {k: answers.get(k) for k in workflow.PCR_ANSWERS
+                  if answers.get(k)}
+        with store.tx(self.conn):
+            saved_engine: List[int] = []
+            for item in _dict_list(picked.get(workflow.PCR_MCP)):
+                suggestion = str(item.get("suggestion") or "").strip()
+                if not suggestion:
+                    continue
+                cur = self.conn.execute(
+                    "INSERT INTO engine_improvements(review_id, target, suggestion, reason,"
+                    " status, created_at) VALUES (?,?,?,?, 'open', ?)",
+                    (project.post_close_id(self.conn), str(item.get("target") or ""), suggestion,
+                     str(item.get("reason") or ""), store.now()))
+                saved_engine.append(int(cur.lastrowid))
+            saved_skill: List[int] = []
+            for item in _dict_list(picked.get(workflow.PCR_SKILL)):
+                suggestion = str(item.get("suggestion") or "").strip()
+                if not suggestion:
+                    continue
+                cur = self.conn.execute(
+                    "INSERT INTO skill_improvements(review_id, skill, target, suggestion,"
+                    " reason, status, created_at) VALUES (?,?,?,?,?, 'open', ?)",
+                    (project.post_close_id(self.conn), str(item.get("skill") or ""),
+                     str(item.get("target") or ""), suggestion,
+                     str(item.get("reason") or ""), store.now()))
+                saved_skill.append(int(cur.lastrowid))
+            saved_new: List[int] = []
+            new_skill = picked.get(workflow.PCR_NEW_SKILL)
+            if isinstance(new_skill, dict):
+                name = str(new_skill.get("name") or "").strip()
+                if name:
+                    cur = self.conn.execute(
+                        "INSERT INTO new_skill_requests(review_id, name, purpose, source,"
+                        " status, created_at) VALUES (?,?,?,?, 'open', ?)",
+                        (project.post_close_id(self.conn), name,
+                         str(new_skill.get("purpose") or ""),
+                         str(new_skill.get("source") or ""), store.now()))
+                    saved_new.append(int(cur.lastrowid))
+
+            self.conn.execute(
+                "UPDATE post_close_reviews SET state = ?, answers = ?,"
+                " updated_at = ? WHERE id = ?",
+                (workflow.PCR_ANSWERED, json.dumps(picked, ensure_ascii=False),
+                 store.now(), project.post_close_id(self.conn)))
+            self.conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
+                              (store.now(), task_id))
+            store.record_decision(self.conn, uuid.uuid4().hex[:12], "post_close.answered",
+                                  target_id=project.post_close_id(self.conn),
+                                  detail={"answers": list(picked.keys())})
+            store.journal(self.conn, "post_close.answered", project.post_close_id(self.conn),
+                          session_id=session_id,
+                          detail={"engine": saved_engine, "skill": saved_skill,
+                                  "new_skill": saved_new})
+        return {"ok": True, "data": {"review_id": project.post_close_id(self.conn),
+                                     "state": workflow.PCR_ANSWERED,
+                                     "answers": sorted(picked.keys()),
+                                     "engine_improvements": saved_engine,
+                                     "skill_improvements": saved_skill,
+                                     "new_skill_requests": saved_new}}
 
     # ------------------------------------------------------------ 里程碑
 
@@ -3519,7 +5246,8 @@ class Coordinator:
                     "SELECT COUNT(*) AS n FROM tasks WHERE stage = 'milestone_review'"
                     " AND status = 'open'").fetchone()["n"]:
                 return
-            assigned = self._pick_session("PLANNER")
+            # **PLANNER 正在忙就不派**（2026-11-27 使用者裁決）。
+            assigned = self._pick_free_session("PLANNER")
             if assigned is None:
                 return
             summary = self._milestone_summary(milestone["id"])
@@ -3642,6 +5370,12 @@ class Coordinator:
             if action == workflow.MS_AWAIT_HUMAN:
                 new_state, bump_review = workflow.MS_REVIEWING, False
             elif action == workflow.MS_CONTINUE:
+                for work in self.conn.execute(
+                    "SELECT id,state FROM works WHERE milestone_id=? AND COALESCE(superseded_by,'')=''",
+                    (milestone_id,)):
+                    if work["state"] != workflow.CLOSED or workflow.compute_verdict(self.conn, work["id"]) != "pass":
+                        return {"ok": False, "code": "traceability.incomplete",
+                                "message": "工單尚未結案或缺少通過證據：" + work["id"]}
                 new_state, bump_review = workflow.MS_DONE, True
             else:
                 # add_work：最多兩次補工檢視，之後只能 await_human
@@ -3663,7 +5397,7 @@ class Coordinator:
                 for item in new_works or []:
                     self.create_work(item.get("title", ""), item.get("requirement_id", ""),
                                      item.get("content", ""), item.get("expected_outputs") or [],
-                                     milestone_id)
+                                     milestone_id, depends_on=item.get("depends_on"))
             self.conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
                               (store.now(), task_id))
             store.record_decision(self.conn, uuid.uuid4().hex[:12], "milestone.%s" % action,
@@ -3672,6 +5406,98 @@ class Coordinator:
                                          "state": new_state}}
 
     # ------------------------------------------------------------ outbox
+
+    @staticmethod
+    def _payload_digest(payload: str) -> str:
+        """送出內文的雜湊。**重播前要比對**（見 `_observe_outbox`）。"""
+        return hashlib.sha256((payload or "").encode("utf-8")).hexdigest()
+
+    def _predecessor_close_times(self, depends_on: Any) -> List[str]:
+        """各前置工單**結案的時間**（它們的 `updated_at`）。
+
+        用在哪：健康巡檢的「停滯」起算點——**等前置的那段時間不該計時**
+        （2026-12-01 live 實測：W-009 結案的那一秒，下游單被誤報成
+        「停了 296 分鐘」，其實它才剛解除封鎖）。
+        """
+        raw = depends_on or "[]"
+        if isinstance(raw, str):
+            try:
+                ids = json.loads(raw)
+            except ValueError:
+                ids = []
+        else:
+            ids = list(raw)
+        stamps: List[str] = []
+        for dep in ids:
+            row = self.conn.execute(
+                "SELECT updated_at FROM works WHERE id = ?", (dep,)).fetchone()
+            if row is not None and row["updated_at"]:
+                stamps.append(str(row["updated_at"]))
+        return stamps
+
+    def _observe_outbox(self, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """**問宿主本人：剛才那一筆到底送達沒有**（冪等重播，不會再送一次）。
+
+        為什麼需要這條（2026-12-01）：
+
+        「送達狀態不明」以前**永遠收斂不了**——引擎只能靠讀 transcript 猜，
+        讀不到就是 `unknown` → 每一輪 tick 都重查一次 → 一個死 handle 可以
+        累積幾十筆 `dispatch.verify unknown`，而且**永遠不會變成「沒送達」**。
+
+        宿主 CLI 給了更好的辦法：送出時會回一個 durable `requestId`，
+        **同一個 id 重播只回放結果、不會再送一次**
+        （`--retry-request <id>`）→ 一次重播就能問出確定答案。
+
+        重播有兩個前提，缺一不可：
+
+        1. **有 request id**（舊宿主沒有 durable receipt → 觀察不了）；
+        2. **內容一模一樣**（id 綁在提示詞內容上）
+           → 用送出時記下的 `payload_sha256` 比對。
+
+        回傳 `{"state": …}`（delivered／not-delivered／unknown）或
+        `None`（這筆觀察不了 → 交回原來的 transcript 比對路徑）。
+        """
+        request_id = str(item.get("request_id") or "").strip()
+        if not request_id:
+            return None
+        handle = item.get("recipient_session") or ""
+        if not platform.is_host_handle(handle):
+            # OpenCode 原生通道沒有 durable receipt → 沒有這條路。
+            return None
+        digest = item.get("payload_sha256") or ""
+        payload = item.get("payload") or ""
+        if digest and digest != self._payload_digest(payload):
+            # **內容變了 → 不是同一筆** → 不敢重播（宿主也會拒）。
+            return None
+        try:
+            result = platform.observe_hostterm(
+                self.root, {"session_id": handle, "delivery_handle": handle},
+                payload, request_id, wait_submit=5)
+        except platform.DispatchError as exc:
+            if "terminal_handle_stale" in str(exc):
+                # **這個終端已經沒了** → 確定沒送達 → 可以重送。
+                return {"state": receipts.NOT_DELIVERED, "detail": str(exc)}
+            return None
+        observation = str(result.get("observation") or "")
+        stages = result.get("stages") or []
+        # 把觀察結果寫回 outbox（下次就不用再猜）。
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE outbox SET delivery_observation = ?, delivery_stages = ?,"
+                " process_incarnation = COALESCE(NULLIF(?, ''), process_incarnation),"
+                " updated_at = ? WHERE id = ?",
+                (observation, json.dumps(stages, ensure_ascii=False),
+                 str(result.get("process_incarnation") or ""),
+                 store.now(), item["id"]))
+        state = result.get("state")
+        if state == "delivered":
+            return {"state": receipts.DELIVERED, "detail": result.get("detail", "")}
+        if state == "failed":
+            # 行程被換掉 → 那一則已經不在了 → **確定沒送達**。
+            return {"state": receipts.NOT_DELIVERED, "detail": result.get("detail", "")}
+        # 輸入被接受但還沒觀察到回合（代理卡在權限提示等）→ 還是不明，
+        # **但下一次可以再重播一次問**（冪等，不會重複送）。
+        return {"state": receipts.DELIVERY_UNKNOWN, "detail": result.get("detail", "")}
 
     def _flush_outbox(self, report: Dict[str, Any]) -> None:
         """送出 outbox。**平台呼叫在交易外**。
@@ -3696,8 +5522,23 @@ class Coordinator:
         if presence_error:
             # 查不到**不影響派工**（照送），但要讓人知道為什麼查不到。
             report["errors"].append("presence 查不到（不影響派送）：%s" % presence_error)
+        # **終態的失敗不再被撿**（2026-12-01 修的餓死 bug）。
+        #
+        # 背景：`failed` 這一欄有兩種意思——「還排著重試」（`next_attempt_at`
+        # 有值）和「**終態**、再也不重試了」（`next_attempt_at = NULL`；
+        # 遺留派工／收件人已死／重試到上限…寫 NULL 的都是這一種）。
+        # 舊的撿取條件是 `(next_attempt_at IS NULL OR next_attempt_at <= ?)`，
+        # 把 NULL 當成「現在就送」→ **終態的失敗每輪 tick 都被重新撿起**，
+        # 重新標一次就 `continue`。
+        #
+        # 為什麼那是致命的：`ORDER BY id LIMIT 50` —— 那些終態列的 id 小，
+        # 于是每一輪 tick 都把那 50 個名額占滿，**id 更大的活派工永遠輪不到**
+        # （實測 2026-12-01：56 筆終態死列把 outbox 101/102 餓死，
+        # W-009 的 design 派工在佇列裡躺了 13 分鐘、THINKER 完全沒收到）。
+        # 所以 `failed` 只有「**排了重試時間**」才該被撿；NULL = 終態 → 跳過。
         rows = self.conn.execute(
-            "SELECT * FROM outbox WHERE (status IN (?,?,?)"
+            "SELECT * FROM outbox WHERE (status IN (?,?)"
+            "   OR (status = ? AND next_attempt_at IS NOT NULL)"
             "   OR (status = ? AND updated_at < ?)"
             "   OR (status = ? AND updated_at < ?))"
             " AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
@@ -3759,6 +5600,12 @@ class Coordinator:
             # 送達狀態不明的三條路徑：`unknown`、逾時的 `sending`、逾時的 `submitted`
             needs_delivery_check = previous_status in (OUT_UNKNOWN, OUT_SENDING,
                                                       OUT_SUBMITTED)
+            if item["kind"] == "compact":
+                # **斜線指令沒有 agent 回覆** → 回執核對查不到東西，
+                # 查不到就會一直重送（每 30 秒再壓縮一次）。
+                # 所以 compact 類**不做回執核對**，送出即視為送達；
+                # 「收合有沒有真的發生」交給 compact ledger／宿主紀錄判定。
+                needs_delivery_check = False
             # 先標 sending（避免重複送）
             with store.tx(self.conn):
                 self.conn.execute(
@@ -3768,12 +5615,20 @@ class Coordinator:
                      OUT_FAILED, OUT_SENDING, OUT_SUBMITTED))
             try:
                 if needs_delivery_check:
-                    # **狀態不明 → 先查收件方到底收沒收到，不得盲目重送**
-                    # （規格第 6 節）
-                    state = receipts.delivery_state(
-                        self.endpoint, item["recipient_session"] or "",
-                        item["task_id"] or "",
-                        receipts.to_epoch(item["created_at"]), self.binary)
+                    # **先問宿主本人**（2026-12-01）：送出時若拿到了 durable
+                    # request id，就用 `--retry-request` **重播那一筆**
+                    # （冪等——宿主只回放結果，不會再送一次）
+                    # → 「送達狀態不明」終於能收斂成送達／沒送達。
+                    observed = self._observe_outbox(item)
+                    if observed is not None:
+                        state = observed["state"]
+                    else:
+                        # **狀態不明 → 先查收件方到底收沒收到，不得盲目重送**
+                        # （規格第 6 節）
+                        state = receipts.delivery_state(
+                            self.endpoint, item["recipient_session"] or "",
+                            item["task_id"] or "",
+                            receipts.to_epoch(item["created_at"]), self.binary)
                     with store.tx(self.conn):
                         store.journal(self.conn, "dispatch.verify", item.get("target_id") or "",
                                       session_id=item["recipient_session"] or "",
@@ -3792,12 +5647,43 @@ class Coordinator:
                         continue
                     if state == receipts.DELIVERY_UNKNOWN:
                         # 證明不了沒送達 → 不重送，等下一輪再查
+                        #
+                        # **但不能無限查下去**（2026-12-01）：以前這一列會
+                        # 每 30 秒敲一次宿主 CLI、永遠停在 unknown（實測：一個
+                        # 死 handle 累積 27 筆 `dispatch.verify unknown`）。
+                        # 現在有 durable request id → 每輪是**冪等重播**
+                        # （不會重複送），但敲宿主 CLI 仍要有上限
+                        # → 超過 `max_deferrals`（預設 240 次 ≈ 2 小時）
+                        # → 標待人處理，讓人看到。
+                        deferrals = int(item["deferrals"] or 0) + 1
+                        max_deferrals = store.limit_of(self.conn, "max_deferrals",
+                                                       MAX_DEFERRALS)
+                        if deferrals > max_deferrals:
+                            with store.tx(self.conn):
+                                self.conn.execute(
+                                    "UPDATE outbox SET status = ?, deferrals = ?,"
+                                    " last_error = ?, next_attempt_at = NULL,"
+                                    " updated_at = ? WHERE id = ?",
+                                    (OUT_FAILED, deferrals,
+                                     "delivery:unknown 查詢超過上限，已標待人處理",
+                                     store.now(), item["id"]))
+                                if item["kind"] == "dispatch" and item.get("target_id"):
+                                    self.conn.execute(
+                                        "UPDATE works SET awaiting_human = 1,"
+                                        " awaiting_reason = ?, updated_at = ? WHERE id = ?",
+                                        ("dispatch_unverified", store.now(),
+                                         item["target_id"]))
+                            report["errors"].append(
+                                "outbox %s: 送達狀態不明查詢超過上限，已標待人處理"
+                                % item["id"])
+                            continue
                         with store.tx(self.conn):
                             self.conn.execute(
-                                "UPDATE outbox SET status = ?, deferrals = deferrals + 1,"
+                                "UPDATE outbox SET status = ?, deferrals = ?,"
                                 " next_attempt_at = ?, last_error = ?, updated_at = ?"
                                 " WHERE id = ?",
-                                (OUT_UNKNOWN, store.now(time.time() + 30),
+                                (OUT_UNKNOWN, deferrals,
+                                 store.now(time.time() + 30),
                                  "delivery:unknown", store.now(), item["id"]))
                         report["deferred"].append({"outbox": item["id"],
                                                    "presence": "delivery-unknown"})
@@ -3891,19 +5777,56 @@ class Coordinator:
                     self.root, {"session_id": item["recipient_session"],
                                 "workdir": self._workdir_of(item["recipient_session"])},
                     item["payload"], notif_id=str(item["id"]),
-                    endpoint=self.endpoint)
+                    endpoint=self.endpoint,
+                    # **收合走逐字輸入**：斜線指令只有這樣才會被宿主當指令執行
+                    # （bracketed paste 會把它變成普通訊息）。
+                    verbatim=item["kind"] == "compact")
                 if recipient:
                     sent_sessions.add(recipient)
-                status = OUT_DELIVERED if result.get("state") == "submitted" else OUT_SUBMITTED
+                # **送達狀態映射（2026-12-01 修）**
+                #
+                # 舊寫法：`status = DELIVERED if state == "submitted" else SUBMITTED`
+                # → 那是照 **OpenCode 原生通道**寫的（它的 `submitted`＝同步送出成功）。
+                # 宿主終端通道的語義**相反**：
+                #   `delivered` ＝宿主**看到回合開始**（確定送達）
+                #   `submitted` ＝輸入被接受但**看不到回合**（**還不確定**）
+                # 舊寫法把「還不確定」當成確定 → **不確定被洗成已送達**
+                # → 從此再也沒有人去核對它 → 這就是「送達狀態不明永不收斂」的真因。
+                channel = str(result.get("channel") or "")
+                if channel == "host_terminal":
+                    status = (OUT_DELIVERED if result.get("state") == "delivered"
+                              else OUT_SUBMITTED)
+                else:
+                    status = (OUT_DELIVERED if result.get("state") == "submitted"
+                              else OUT_SUBMITTED)
+                if item["kind"] == "compact":
+                    # 指令送出去了就算送達（沒有回覆可等）→ 不會被重送。
+                    status = OUT_DELIVERED
+                # **durable receipt 一起落地** → 之後可以用它重播觀察，
+                # 「送達狀態不明」才收斂得了。
+                receipt_id = str(result.get("request_id") or "")
                 with store.tx(self.conn):
                     self.conn.execute(
                         "UPDATE outbox SET status = ?, attempts = attempts + 1,"
-                        " last_error = NULL, next_attempt_at = NULL, updated_at = ? WHERE id = ?",
-                        (status, store.now(), item["id"]))
+                        " last_error = NULL, next_attempt_at = NULL, updated_at = ?,"
+                        " request_id = COALESCE(NULLIF(?, ''), request_id),"
+                        " process_incarnation = COALESCE(NULLIF(?, ''), process_incarnation),"
+                        " delivery_observation = COALESCE(NULLIF(?, ''), delivery_observation),"
+                        " delivery_stages = COALESCE(NULLIF(?, ''), delivery_stages),"
+                        " payload_sha256 = COALESCE(NULLIF(?, ''), payload_sha256)"
+                        " WHERE id = ?",
+                        (status, store.now(), receipt_id,
+                         str(result.get("process_incarnation") or ""),
+                         str(result.get("observation") or ""),
+                         json.dumps(result.get("stages") or [], ensure_ascii=False),
+                         self._payload_digest(item.get("payload") or ""),
+                         item["id"]))
                     store.journal(self.conn, "dispatch.send", item.get("target_id") or "",
                                   session_id=item["recipient_session"] or "",
                                   detail={"outbox_id": item["id"], "task_id": item["task_id"],
-                                          "previous_status": previous_status, "result": status})
+                                          "previous_status": previous_status, "result": status,
+                                          "request_id": receipt_id,
+                                          "observation": str(result.get("observation") or "")})
                 report["dispatched"].append({"outbox": item["id"], "state": status})
             except platform.DispatchError as exc:
                 attempts = int(item["attempts"] or 0) + 1
@@ -3912,14 +5835,23 @@ class Coordinator:
                 with store.tx(self.conn):
                     self.conn.execute(
                         "UPDATE outbox SET status = ?, attempts = ?, next_attempt_at = ?,"
-                        " last_error = ?, updated_at = ? WHERE id = ?",
+                        " last_error = ?, updated_at = ?,"
+                        # **失敗也要留下 request id**：宿主說「送出後回錯」時
+                        # 會給一個可重播的 id → 下一輪可以重播觀察，
+                        # 確定這筆到底送達沒有（而不是永遠卡在 unknown）。
+                        " request_id = COALESCE(NULLIF(?, ''), request_id),"
+                        " payload_sha256 = COALESCE(NULLIF(?, ''), payload_sha256)"
+                        " WHERE id = ?",
                         (state, attempts, store.now(time.time() + delay), str(exc),
-                         store.now(), item["id"]))
+                         store.now(), str(getattr(exc, "request_id", "") or ""),
+                         self._payload_digest(item.get("payload") or ""),
+                         item["id"]))
                     store.journal(self.conn, "dispatch.send", item.get("target_id") or "",
                                   session_id=item["recipient_session"] or "",
                                   detail={"outbox_id": item["id"], "task_id": item["task_id"],
                                           "previous_status": previous_status, "result": state,
-                                          "reason": exc.state})
+                                          "reason": exc.state,
+                                          "request_id": str(getattr(exc, "request_id", "") or "")})
                 if item["kind"] == "dispatch":
                     self._bump_dispatch_attempt(item["target_id"])
                 report["errors"].append("outbox %s: %s" % (item["id"], exc))
@@ -4009,21 +5941,13 @@ class Coordinator:
                     stale_works.append(row["id"])
                 continue
             works = self.conn.execute(
-                "SELECT * FROM works WHERE requirement_id = ? AND state = ?",
-                (requirement["id"], workflow.CLOSED)).fetchall()
+                "SELECT * FROM works WHERE requirement_id = ? AND COALESCE(superseded_by,'')=''",
+                (requirement["id"],)).fetchall()
             if not works:
                 missing_works.append(requirement["id"])
                 continue
             for work in works:
-                passed = self.conn.execute(
-                    "SELECT COUNT(*) AS n FROM results r JOIN checks c"
-                    " ON c.work_id = r.work_id AND c.id = r.check_id"
-                    " WHERE r.work_id = ? AND c.required = 1 AND r.status = ?",
-                    (work["id"], workflow.PASS)).fetchone()["n"]
-                required = self.conn.execute(
-                    "SELECT COUNT(*) AS n FROM checks WHERE work_id = ? AND required = 1",
-                    (work["id"],)).fetchone()["n"]
-                if required and passed < required:
+                if work["state"] != workflow.CLOSED or workflow.compute_verdict(self.conn, work["id"]) != "pass":
                     missing_works.append("%s(%s)" % (requirement["id"], work["id"]))
                     break
 
@@ -4039,6 +5963,18 @@ class Coordinator:
                             "superseded_requirements": superseded_requirements,
                             "works_of_superseded_requirement": stale_works}}
 
+    def _save_closure_stats(self, review_id: str) -> None:
+        row = project.code_row(self.conn, project.current_code(self.conn))
+        since = row["created_at"] if row else ""
+        stats = {
+            "rejections": self.conn.execute(
+                "SELECT COUNT(*) FROM rejection_log WHERE created_at>=?", (since,)).fetchone()[0],
+            "redispatches": self.conn.execute(
+                "SELECT COUNT(*) FROM journal WHERE ts>=? AND op='task.stalled'", (since,)).fetchone()[0],
+        }
+        self.conn.execute("UPDATE project_reviews SET closure_stats=? WHERE id=?",
+                          (json.dumps(stats), review_id))
+
     def project_close(self, confirmed_by: str) -> Dict[str, Any]:
         """專案結案前的**雙向追溯檢查**（規格第 8 節）。
 
@@ -4050,8 +5986,14 @@ class Coordinator:
             return {"ok": False, "code": "traceability.incomplete",
                     "message": "雙向追溯未通過",
                     "details": trace["details"]}
-        store.set_setting(self.conn, "closed_at", store.now())
-        store.set_setting(self.conn, "closed_by", confirmed_by)
+        with store.tx(self.conn):
+            review_id = project.review_id(self.conn)
+            self.conn.execute(
+                "UPDATE project_reviews SET state=?, updated_at=? WHERE id=?",
+                (workflow.PR_CLOSED, store.now(), review_id))
+            self._save_closure_stats(review_id)
+            store.set_setting(self.conn, "closed_at", store.now())
+            store.set_setting(self.conn, "closed_by", confirmed_by)
         return {"ok": True, "data": {"closed_at": store.now(), "closed_by": confirmed_by}}
 
     # ------------------------------------------------------------ 待人處理
@@ -4141,3 +6083,59 @@ class Coordinator:
                                               "awaiting_reason": issue_reason})
                 return {"ok": True, "data": {"target_id": target_id, "action": action}}
         return {"ok": False, "code": "target.missing", "message": "找不到 %s" % target_id}
+
+    # ------------------------------------------------------------ 門檻修訂
+
+    def approve_threshold_revision(self, work_id: str, check_ids: List[str],
+                                   reason: str, actor: str = "human") -> Dict[str, Any]:
+        """**人核准**某一張單的驗收方式修訂（門檻放寬／required 改 false）。
+
+        **這是「門檻不得降低」唯一的出路**（2026-11-30，補引擎缺口②）。
+        規則本身是對的（防止 agent 自己把驗收標準放水），
+        但有些門檻**結構性不可達**——實例：macOS TCC 擋掉 launchd agent 讀
+        `~/Documents`，「launchd 常駐」這條門檻在這台機器**永遠過不了**。
+        沒有這條路 → agent 不能改（規則擋）、不改又過不了（門檻擋）→ 單子僵住。
+
+        **只有人走這條路**（CLI `fbf.py threshold approve`）：
+        agent 不能自己核准自己要的放寬，否則規則形同虛設。
+
+        **一次核准只對一次修訂有效**（用掉就記 `used_at`）
+        → 下一次再放寬同一條門檻，還要人再核准一次。
+        """
+        work = workflow.load_work(self.conn, work_id)
+        if work is None:
+            return {"ok": False, "code": "work.missing",
+                    "message": "找不到工單 %s" % work_id}
+        if not (reason or "").strip():
+            return {"ok": False, "code": "reason.missing",
+                    "message": "要寫原因：這條門檻為什麼在這個環境結構上不可達"}
+        checks = workflow.current_checks(self.conn, work_id)
+        wanted = [str(c).strip() for c in (check_ids or []) if str(c).strip()]
+        if not wanted:
+            return {"ok": False, "code": "check.missing",
+                    "message": "要指定核准哪幾條 check（--check AC-01）"}
+        unknown = [c for c in wanted if c not in checks]
+        if unknown:
+            return {"ok": False, "code": "check.missing",
+                    "message": "這張單沒有這些 check：%s（現有：%s）"
+                               % ("、".join(unknown),
+                                  "、".join(sorted(checks)) or "無")}
+        with store.tx(self.conn):
+            existing = workflow.threshold_approvals(self.conn, work_id)
+            approved: List[str] = []
+            for check_id in wanted:
+                if check_id in existing:
+                    approved.append(check_id)      # 已有未用掉的核准 → 不疊加
+                    continue
+                approval_id = store.next_id(self.conn, "threshold_approvals", "TA", 3)
+                self.conn.execute(
+                    "INSERT INTO threshold_approvals(id, work_id, check_id, reason,"
+                    " approved_by, created_at) VALUES (?,?,?,?,?,?)",
+                    (approval_id, work_id, check_id, reason.strip(), actor, store.now()))
+                store.journal(self.conn, "threshold.approve", work_id, actor=actor,
+                              detail={"check_id": check_id, "reason": reason.strip(),
+                                      "approval_id": approval_id})
+                approved.append(check_id)
+        return {"ok": True,
+                "data": {"work_id": work_id, "approved": approved,
+                         "note": "核准只對**下一次**修訂有效；用掉就要再核准。"}}

@@ -13,7 +13,238 @@
 """
 from __future__ import annotations
 
-SESSION_IDLE_RULE = "交件收到確認（含 RECEIPT-PENDING）或目前沒有任務時，立即結束本輪回覆。禁止用 sleep、定時工具、背景迴圈或反覆呼叫 fbflow_status／fbflow_read 等待派工。由 MCP 定期檢查，透過 CLI 向本 session 傳送下一張工單或 ISSUE 的提示詞。"
+#: 送進 session 的收尾規則（提示詞長度有 1,500 字硬上限 → 措要緊湊）。
+SESSION_IDLE_RULE = "交件收到確認（含 RECEIPT-PENDING）或目前沒任務時，結束本輪回覆。禁止 sleep、定時工具、背景迴圈或輪詢 fbflow_status／fbflow_read 等派工；MCP 會定期送下一張工單或 ISSUE 的提示詞。"
+
+#: **送進 session 的提示詞字元數硬上限**。
+#:
+#: 實測（2026-11-25）：派工 payload 中位 1,843 字元，八成是欄位的標準與範例。
+#: 貼太多會擠爆對話上下文（WORKER 的 context 被壓縮 5 次），
+#: 也讓「模型端內容被安全篩選擋下」更容易發生。
+#:
+#: **為什麼從 1,500 放寬到 2,200**（2026-11-26 使用者裁決：
+#: 「1500 指的是字元數，那相當少，稍微放大一點也無所謂」）：
+#: 1,500 是**中文字元**數——1,500 個中文字大約只有 2–3 個手機螢幕，
+#: 要塞下「要交什麼＋怎麼交＋先前踩過的坑＋收尾規則」其實很緊，
+#: 結果是每次加規則都得砍掉別人的內容（2026-11-26 為了塞進
+#: 「引擎版本落後」提醒，連 adjudicate 棒的核心規則都被壓到不可讀）。
+#: 2,200 字元仍是「一段對話裡的小段」量級，但留得下真正需要的資訊。
+#:
+#: **這個數字是預算，不是 aspiration**：`platform.build_dispatch_text`
+#: 依它分配空間——核心段（這一棒要交什麼）優先，剩下的才分給
+#: 先前經驗（WI）；**寧可少帶一條經驗，不可讓提示詞爆掉**。
+PROMPT_LIMIT = 2200
+
+#: **大檔加權估時表**（2026-12-02 live 實測回饋，PRJ-8BW3EJ）。
+#:
+#: **為什麼要有這張表**：在 MB 級、內容內聯的大檔裡加一小段程式，
+#: 實際耗時會**遠超**「加幾行」的直覺。實測 W-013：
+#: 估 10–15 分鐘（SOL-00039）→ 實際 build **544 分鐘**（36 倍），
+#: 引擎以 `work_too_big` 報出來。
+#:
+#: → PLANNER 估時**看要動的檔案大小**，不是看要加幾行。
+#: 這張表就是「大小 → 估時」的依據（**估時下限，不是上限**）。
+#:
+#: 欄位：`檔案大小上限（含）` → `估時下限（分鐘）`。
+#: 實測依據：4MB 級檔案加 ~25 行 JS → 544 分鐘（取 1 小時級的下限保守值）。
+FILE_SIZE_ESTIMATE_FLOOR: List[Tuple[str, int]] = [
+    ("< 100 KB", 10),
+    ("100 KB – 1 MB", 30),
+    ("1 – 5 MB", 120),
+    ("> 5 MB", 240),
+]
+
+#: **大檔估時提示**——寫進 PLANNER 的規則正本與派工提示詞。
+#:
+#: 這是**規則**（不是引擎算的數）：引擎不會替 PLANNER 決定怎麼拆，
+#: 但它必須把「大小會放大估時」這件事講清楚，否則 PLANNER 會一直低估。
+BIG_FILE_ESTIMATE_NOTE = (
+    "**估時按大檔加權**（2026-12-02 live 實測）：在 MB 級、內容內聯的大檔裡加一小段程式，"
+    "實際耗時會遠超「加幾行」的直覺——實測 4MB 級檔加 ~25 行 JS："
+    "估 10–15 分鐘、實際 544 分鐘（36 倍）。"
+    "→ 估時看**要動的檔案大小**（%s），不是看要加幾行；碰到大檔就把估時乘上去。"
+) % "／".join("%s→%d 分" % (size, minutes)
+              for size, minutes in FILE_SIZE_ESTIMATE_FLOOR)
+
+# ------------------------------------------------------ 驗證邊界切三層
+
+#: **驗證邊界的三層**（2026-12-02 DEC-022）。
+#:
+#: **為什麼要有這三層**：實測 W-010（3D 送件）——驗收條款寫
+#: 「history 122.inputs.image 逐字一致」（**鏈路層**措辭），卻因為
+#: 「不打 API 省時」用 mock 取證 → 實際只驗到「比對邏輯存在」，
+#: 而**鏈路層沒有人負責** → 整單 8.5 小時、上線即壞。
+#:
+#: → 層級**不寫清楚**，就會出現「驗收 PASS 但上線即壞」的**責任真空**。
+#:
+#: **層級屬於需求（success_criterion 的一部分）**——
+#: 在 GRILL 訪談時跟 USER 問清楚、隨需求凍結；
+#: PLANNER 切單時**不得自行決定**（那是需求的，不是切單的細節）。
+VALIDATION_LAYERS: Tuple[str, ...] = ("logic", "chain", "output")
+
+#: 每層的人話名稱（寫進訊息與提示詞）。
+LAYER_LABELS: Dict[str, str] = {
+    "logic": "邏輯",
+    "chain": "鏈路",
+    "output": "產出",
+}
+
+#: 每層**該用什麼方式取證**（寫進提示詞與欄位說明）。
+LAYER_EVIDENCE: Dict[str, str] = {
+    "logic": "mock／monkeypatch／單元測試",
+    "chain": "真打（端到端）",
+    "output": "真打＋人工看",
+}
+
+
+def layer_names(layers: List[str]) -> str:
+    """把層級清單寫成「邏輯（logic）／鏈路（chain）」。
+
+    **中英都要給**：模型看到的是英文值（`logic`／`chain`／`output`），
+    只給中文它不知道該填哪個字串 → 錯誤訊息要能直接照著改。
+    """
+    return "／".join("%s（%s）" % (LAYER_LABELS.get(l, l), l) for l in layers)
+
+#: **鏈路層的措辭特徵**——成功條件裡含這些字樣的，**一定是鏈路層**。
+#:
+#: **為什麼要程式檢查字樣**：W-010 就是「條款是鏈路層、卻用 mock 取證」，
+#: 而且是**人**看條款看不出來、靠事後才發現。→ 讓引擎在 GRILL 階段就擋。
+#:
+#: **字樣來源**：spec 的「history 真的回 X」「API 真的收到」「隊列真的有」
+#: ＋ W-010 實際栽跟頭的措辭「history 122.inputs.image 逐字一致」。
+#:
+#: **誤判方向是安全的**：寧可多問一次，也不要放行一條沒人負責的鏈路條款。
+CHAIN_MARKERS: Tuple[str, ...] = (
+    "history 真的回", "history 真的", "history 122", "history",
+    "inputs.image", "逐字一致",
+    "API 真的收到", "API 真的", "隊列真的有", "隊列真的",
+    "上游真的收", "下游真的執行", "真的送達", "真的跑到",
+)
+
+#: **mock 取證的措辭特徵**——鏈路層的條款**不得**用這些取證。
+MOCK_MARKERS: Tuple[str, ...] = (
+    "mock", "monkeypatch", "fake", "stub", "假資料", "模擬", "改寫回傳",
+)
+
+#: 層級欄位的缺口代碼（新增於 DEC-022）。
+GAP_LAYER_MISSING = "layer.missing"
+GAP_LAYER_INVALID = "layer.invalid"
+GAP_LAYER_NOT_DECLARED = "layer.not_declared"
+GAP_LAYER_CONFLICT = "layer.conflict"
+GAP_LAYER_UNCOVERED = "layer.uncovered"
+GAP_LAYER_OWNERSHIP_MISSING = "layer.ownership_missing"
+GAP_CHECK_LAYER_MISSING = "check.layer_missing"
+GAP_CHECK_LAYER_NOT_IN_WORK = "check.layer_not_in_work"
+GAP_CHECK_CHAIN_MOCKED = "check.chain_mocked"
+
+
+def normalize_layers(value: Any) -> List[str]:
+    """把層級輸入整理成**合法、去重、穩定順序**的清單。
+
+    **只保留 `VALIDATION_LAYERS` 裡的合法值**——非法值直接丟掉，
+    但呼叫端要判斷「有沒有被丟掉」→ 用 `layer_input_problem()` 報錯。
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = [part.strip() for part in re.split(r"[,，、\s]+", value) if part.strip()]
+    elif isinstance(value, (list, tuple, set)):
+        raw = [str(part).strip() for part in value if str(part).strip()]
+    else:
+        raw = [str(value).strip()]
+    valid = [layer for layer in VALIDATION_LAYERS if layer in raw]
+    return valid
+
+
+def layer_input_problem(value: Any) -> Optional[str]:
+    """層級輸入有沒有非法值／是否為空 → 回一句人話的問題（沒有問題回 None）。"""
+    if value is None:
+        return ("沒宣告驗證層級——需求要驗到哪一層（%s）必須寫清楚。"
+                % layer_names(list(VALIDATION_LAYERS)))
+    if isinstance(value, str):
+        raw = [part.strip() for part in re.split(r"[,，、\s]+", value) if part.strip()]
+    elif isinstance(value, (list, tuple, set)):
+        raw = [str(part).strip() for part in value if str(part).strip()]
+    else:
+        raw = [str(value).strip()]
+    if not raw:
+        return ("沒宣告驗證層級——需求要驗到哪一層（%s）必須寫清楚。"
+                % layer_names(list(VALIDATION_LAYERS)))
+    bad = [item for item in raw if item not in VALIDATION_LAYERS]
+    if bad:
+        return ("驗證層級 %s 不合法——只有 %s 三層（值：%s）。"
+                % ("、".join(bad),
+                   layer_names(list(VALIDATION_LAYERS)),
+                   "／".join(VALIDATION_LAYERS)))
+    return None
+
+
+def criterion_layer_conflict(criterion: str, layers: List[str]) -> Optional[str]:
+    """**成功條件的措辭跟宣告的層級打架嗎** → 有就打回。
+
+    **這是 W-010 的裂縫的程式版**：條款寫「history 真的回 X」（鏈路層），
+    卻只宣告邏輯層 → 這條需求**根本不可能被真實驗收**。
+
+    回 None 表示沒衝突。
+    """
+    text = (criterion or "").lower()
+    if not text:
+        return None
+    hit = [marker for marker in CHAIN_MARKERS if marker.lower() in text]
+    if hit and "chain" not in layers:
+        return ("成功條件含鏈路層字樣（%s）→ 必須宣告 **chain（鏈路）** 層；"
+                "mock 驗不了鏈路，宣告邏輯層等於宣告「這條沒人負責」。"
+                % "、".join(hit))
+    return None
+
+
+def check_layer_problem(check_layer: str, work_layers: List[str],
+                        method: str) -> Optional[Tuple[str, str]]:
+    """**一條 check 的層級有沒有問題** → 有就回 `(缺口代碼, 訊息)`（沒有回 None）。
+
+    三種問題：
+    1. 沒標層級 → 不知道這條驗哪一層。
+    2. 標的層不在這張單宣告的層裡 → 這條驗了不歸屬的東西。
+    3. 標了鏈路層卻用 mock 取證 → **正是 W-010 的裂縫**。
+    """
+    layer = (check_layer or "").strip()
+    if not layer:
+        return (GAP_CHECK_LAYER_MISSING,
+                "這條 check 沒標驗證層級——要標 %s 哪一層。"
+                % layer_names(list(VALIDATION_LAYERS)))
+    if layer not in VALIDATION_LAYERS:
+        return (GAP_LAYER_INVALID,
+                "驗證層級 %s 不合法——只有 %s 三層。"
+                % (layer, layer_names(list(VALIDATION_LAYERS))))
+    if work_layers and layer not in work_layers:
+        return (GAP_CHECK_LAYER_NOT_IN_WORK,
+                "這條 check 標 %s（%s）層，但這張單只宣告驗 %s 層——"
+                "驗了不歸屬的東西，等於沒人負責。"
+                % (layer, LAYER_LABELS.get(layer, layer),
+                   layer_names(work_layers)))
+    if layer == "chain":
+        low = (method or "").lower()
+        hit = [marker for marker in MOCK_MARKERS if marker.lower() in low]
+        if hit:
+            return (GAP_CHECK_CHAIN_MOCKED,
+                    "這條 check 是**鏈路層**（%s）卻用 mock 取證（%s）——"
+                    "mock 只能驗「比對程式碼存在」，驗不了鏈路。"
+                    "（這就是 W-010 栽的坑：鏈路層沒人負責、驗收 PASS 但上線即壞。）"
+                    % ("、".join(hit), method))
+    return None
+
+
+#: **三層規則的提示詞版本**（寫進 PLANNER 的規則正本與派工提示詞）。
+#:
+#: **程式能擋的，程式就擋**（見 `check_layer_problem`／`criterion_layer_conflict`）；
+#: 這段提示詞負責的是**程式擋不住的部分**——問清楚、分派乾淨。
+VALIDATION_LAYER_NOTE = (
+    "**驗證邊界三層**：邏輯（分支與防護正確，mock 可驗）／"
+    "鏈路（上下游真的動，必須真打）／產出（真產出＋人工看）。"
+    "含「history 真的回 X」「API 真的收到」的是鏈路層，mock 驗不了。"
+    "層級**屬於需求**（GRILL 問清楚、隨需求凍結）；"
+    "切單時逐條標層級＋取證方式，不自己猜。"
+)
 
 import json
 import os
@@ -127,6 +358,26 @@ PR_AWAITING = "awaiting_human"
 #: 補了工單 → 這一輪結束，等新工單完成後**再觸發一次**檢視。
 PR_REOPENED = "reopened"
 
+#: **結案後的改善詢問**（2026-11-26 使用者裁決）。
+#:
+#: 專案結案（`PR_CLOSED`）之後，引擎主動問一次要不要做這三件事：
+#: ①MCP 改善意見 ②搭配 SKILL 的改善意見 ③從這次工作生成新 SKILL。
+#:
+#: **由 PLANNER 去問 USER**——引擎的通道只有 session，不能直接對人說話。
+STAGE_POST_CLOSE = "post_close"
+
+#: USER 可以回的三種結果（可複選，也可以都不選）。
+PCR_MCP = "mcp_improvements"
+PCR_SKILL = "skill_improvements"
+PCR_NEW_SKILL = "new_skill"
+#: 三種結果的全集——`answers` 裡的 key 只可能落在這裡。
+PCR_ANSWERS = (PCR_MCP, PCR_SKILL, PCR_NEW_SKILL)
+
+#: 詢問的狀態。
+PCR_ASKED = "asked"
+PCR_ANSWERED = "answered"
+
+
 
 #: 缺口代碼。全部是小寫、點分隔，與規格第 5 節的守衛一一對應。
 GAP_REQUIREMENT_UNCONFIRMED = "requirement.unconfirmed"
@@ -159,6 +410,7 @@ GAP_DESIGN_NOTE_MISSING = "design_note.missing"
 GAP_SELFCHECK_MISSING = "selfcheck.missing"
 GAP_UNFINISHED_INVALID = "unfinished.invalid"
 GAP_OUTPUTS_MISSING = "outputs.missing"
+GAP_DONE_MISSING = "done.missing"
 GAP_REWORK_LIMIT = "rework.limit_reached"
 GAP_REVISION_LIMIT = "revision.limit_reached"
 GAP_REVIEW_REQUIRED = "review.required"
@@ -197,10 +449,14 @@ GAP_HINTS: Dict[str, str] = {
     GAP_REQUIREMENT_UNKNOWN: "指向的需求不存在。",
     GAP_CHECK_REQUIREMENT_UNKNOWN: "這條 check 指到的需求不存在；每條 check 必須指向一條已確認需求。",
     GAP_SOLUTIONS_COUNT: "solutions 至少要 2 案。",
+    "solution.priority_invalid": "請交最快達到驗收（fastest）與限制內整體最佳（best）各一案。",
     GAP_SOLUTION_TOO_SIMILAR: "兩案實質相同（成本與修改範圍都一樣）；至少要有一處不同。",
     GAP_SOLUTION_FIELD_MISSING: "有案子缺欄位；每案都要有 approach、cost、change_scope、effort、risk、verifiable_by。",
     GAP_SELECTION_MISSING: "缺 selection（選了哪一案、為什麼、為什麼不要其他案）。",
     GAP_SELECTION_UNKNOWN_SOLUTION: "selection.solution_id 指向不存在的方案。",
+    "check.duplicate_id": "同一工單內的驗收項目 ID 必須唯一。",
+    "output.expected_path_missing": "本工單 expected_outputs 中指定的 path 缺少對應產物。",
+    "check.requirement_mismatch": "驗收項目必須連到本工單的需求。",
     GAP_CHECKS_MISSING: "缺 checks（至少一條）。",
     GAP_ACCEPTANCE_NOT_DESIGNED: (
         "這張工單的答案卷（checks 表）是空的：「定驗收方式」那一關的欄位還沒人填過"
@@ -211,6 +467,21 @@ GAP_HINTS: Dict[str, str] = {
         "結果的 id 必須就是 checks 表的題號（整張單不該有空白欄位）。"
     ),
     GAP_CHECK_FIELD_MISSING: "有 check 缺欄位；每條要有 id、requirement_id、method、scope、threshold、evidence、required、execution_kind。",
+    GAP_CHECK_LAYER_MISSING: (
+        "有 check 沒標驗證層級——每條要標 logic（邏輯）／chain（鏈路）／output（產出）"
+        "哪一層，以及用什麼方式取證（mock／真打／人工看）。"),
+    GAP_CHECK_LAYER_NOT_IN_WORK: (
+        "有 check 的層級不在這張工單宣告的層裡——這張單只宣告驗它宣告的層；"
+        "驗了不歸屬的東西等於沒人負責。"),
+    GAP_CHECK_CHAIN_MOCKED: (
+        "有鏈路層的 check 用 mock 取證——mock 只能驗「比對程式碼存在」，驗不了鏈路"
+        "（實例 W-010：鏈路層沒人負責、驗收 PASS 但上線即壞）。鏈路層必須真打。"),
+    GAP_LAYER_INVALID: "驗證層級不合法——只有 logic（邏輯）／chain（鏈路）／output（產出）三層。",
+    GAP_LAYER_MISSING: "沒宣告驗證層級——要驗到哪一層必須寫清楚。",
+    GAP_LAYER_NOT_DECLARED: "這張單的層級不在需求宣告的層裡——層級屬於需求，不在切單時自決。",
+    GAP_LAYER_CONFLICT: "成功條件的措辭跟宣告的層級打架（鏈路字樣卻只宣告邏輯層）。",
+    GAP_LAYER_UNCOVERED: "需求宣告的某一層沒有任何工單負責——沒有歸屬＝責任真空。",
+    GAP_LAYER_OWNERSHIP_MISSING: "需求宣告但這張單不驗的層，必須指明歸屬哪張工單。",
     GAP_CHECK_THRESHOLD_LOWERED: "門檻被降低了——不得降低門檻。",
     GAP_CHECK_REQUIRED_DOWNGRADED: "required 被改成 false——不得把必驗項目拿掉。",
     GAP_CHECK_RESULT_DELETED: "已存在的驗收結果被刪了。",
@@ -231,6 +502,7 @@ GAP_HINTS: Dict[str, str] = {
     GAP_SELFCHECK_MISSING: "缺 selfcheck（自檢結果）。",
     GAP_UNFINISHED_INVALID: "unfinished 必須是清單（沒做完的事；空清單也要交）。",
     GAP_OUTPUTS_MISSING: "缺 outputs（產物指紋：路徑／大小／SHA-256）。",
+    GAP_DONE_MISSING: "缺 done（已完成的事項清單）。",
     GAP_REWORK_LIMIT: "重工次數已達上限，要人裁決。",
     GAP_REVISION_LIMIT: "修訂次數已達上限，要人裁決。",
     GAP_REVIEW_REQUIRED: "要先做里程碑檢視。",
@@ -308,11 +580,14 @@ WORK_STATES: Dict[str, Dict[str, Any]] = {
         # THINKER 第一次只交 1 案 → 被 `solutions.count` 退件。
         # 退件訊息有說「至少要 2 案」，但**事前沒講** → 浪費一輪。
         # 重工設計那一關本來就有這句，這裡補上第一輪的。）
-        "required_note": "**solutions 至少兩案**（THINKER 一棒直接產出，兩案要有實質差異——"
+        "required_note": "**solutions 至少兩案**（兩案要有實質差異——"
                          "成本與修改範圍不能都一樣）；design_note 用三句話講清楚"
-                         "這件事要做什麼、為什麼這樣做、交件方式；"
-                         "如果這件工作沒辦法用三句話描述完（標題、目標、交件方式），"
-                         "就要嘗試分拆成多份工單。",
+                         "要做什麼、為什麼這樣做、怎麼交件；"
+                         "**要估施工時間**（單張原則上不超過 30 分鐘），"
+                         "估超過就說明預估時間與拆不動的原因。"
+                         "**實測依據**：988 頁那張單獨燒掉全案 81.9% 的 token、"
+                         "跑了 182 分鐘；12 頁的試點單只要 15 分鐘"
+                         "（量差 13 倍，工單數只差 1 張）。",
     },
     ACCEPTANCE_DESIGN: {
         "role": "PLANNER",
@@ -346,13 +621,13 @@ WORK_STATES: Dict[str, Dict[str, Any]] = {
         # **提示詞要列全守衛會看的欄位**（與 `_guard_adjudicate` 同一份定義）。
         # 只列 `action` 時 agent 照提示詞交 → 守衛要 close_reason／rework_* 卻沒有
         # → 退件三次 → 標待人處理（與 ISSUE `answer_or_work` 同型的漂移）。
-        "required_note": "**依 action 只交需要的那組**（其餘欄位交空字串即可）："
-                         "close → close_reason；rework → rework_reason + rework_type"
-                         "（施工錯／驗收錯／解法錯；英文 build／acceptance／solution 也接受）；"
-                         "rework 達上限 → review → diagnosis + remedy"
-                         "（halt／revise，與 close/rework 二選一）"
-                         "——revise 只適用於 diagnosis=acceptance／solution／scope，"
-                         "diagnosis=work／resource 只能 halt",
+        "required_note": "**依 action 只交那組**（其餘交空字串）："
+                         "close→close_reason；rework→rework_reason+rework_type；"
+                         "review→diagnosis+remedy（revise 只限 "
+                         "acceptance／solution／scope，work／resource 只能 halt）。"
+                         "**close 時可交 instructions**"
+                         "（[{problem, solution, tags}]，tags 用專案 SKILL 名或需求 id）："
+                         "這張單的坑與解法，後面同類工單會帶著；沒值得留就不要交。",
         # **偵測是否應該重新分解工單**：
         # 若 solutions 超過 2 件、或者成本/修改範圍都一樣（兩案其實同一案），
         # 就標記為重新分解。
@@ -368,7 +643,9 @@ WORK_STATES: Dict[str, Dict[str, Any]] = {
         "required": ["solutions", "rework_plan"],
         "handoff_required": True,
         "required_note": "solutions 至少兩案（THINKER 一棒直接產出，兩案要有實質差異）；"
-                         "rework_plan 要引用退回原因。",
+                         "rework_plan 要引用退回原因；"
+                         "**rework_plan 要估施工時間**（單張原則上不超過 30 分鐘）；"
+                         "估超過就說明預估時間與拆不動的原因。",
     },
     REWORK_ACCEPTANCE_DESIGN: {
         "role": "PLANNER",
@@ -548,7 +825,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
             "min_items": 2,
             "note": "至少兩案，THINKER 一棒直接產出；兩案不得實質相同"
                     "（成本與修改範圍不能都一樣）",
-            "item_fields": (list(SOLUTION_REQUIRED_FIELDS)
+            "item_fields": (["priority"] + list(SOLUTION_REQUIRED_FIELDS)
                             + list(SOLUTION_OPTIONAL_FIELDS)),
         },
         "design_note": {"kind": "text", "note": "設計說明：做了什麼、為什麼這樣做"},
@@ -564,7 +841,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
             "min_items": 1,
             "note": "每條 check 必須指向一條已確認需求",
             "item_fields": ["id", "requirement_id", "method", "scope", "threshold",
-                            "evidence", "required", "execution_kind"],
+                            "evidence", "required", "execution_kind", "layer"],
         },
     },
     BUILD: {
@@ -600,6 +877,12 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
                    "note": "action=review 必填：halt／revise"
                            "（revise 只適用於 diagnosis=acceptance／solution／scope；"
                            "work／resource 只能 halt）"},
+        "instructions": {
+            "kind": "list",
+            "note": "可選（action=close）：這張單踩過的坑與當時怎麼解的，"
+                    "後面同類工單開工時會帶著它。**沒有值得留的就不要交**",
+            "item_fields": ["problem", "solution", "tags"],
+        },
     },
     REWORK_DESIGN: {
         "solutions": {
@@ -622,7 +905,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
             "min_items": 1,
             "note": "每條 check 必須指向一條已確認需求",
             "item_fields": ["id", "requirement_id", "method", "scope", "threshold",
-                            "evidence", "required", "execution_kind"],
+                            "evidence", "required", "execution_kind", "layer"],
         },
     },
     REWORK_BUILD: {
@@ -711,6 +994,29 @@ def load_issue(conn: sqlite3.Connection, issue_id: str) -> Optional[Dict[str, An
 def current_checks(conn: sqlite3.Connection, work_id: str) -> Dict[str, Dict[str, Any]]:
     rows = conn.execute("SELECT * FROM checks WHERE work_id = ?", (work_id,)).fetchall()
     return {r["id"]: dict(r) for r in rows}
+
+
+def threshold_approvals(conn: sqlite3.Connection,
+                         work_id: str) -> Dict[str, Dict[str, Any]]:
+    """這張單「**人已核准的門檻修訂**」→ `{check_id: 那一筆核准}`（**還沒用掉的**）。
+
+    **為什麼要有這張表**（2026-11-30，補引擎缺口②）：
+    「門檻不得降低」是為了**防止 agent 自己把驗收標準放寬**。
+    但有些門檻是**結構性不可達**的——實例：macOS TCC 擋掉 launchd agent 讀
+    `~/Documents`，「launchd 常駐」這條門檻在這台機器**永遠過不了**。
+    規則沒有出路 → agent 不能改（規則擋）、不改就過不了（門檻擋）→ 雙方僵住。
+
+    → 出路是**由人核准**：人記一次核准，引擎才放行**那一次**修訂。
+    **一次核准只對一次修訂有效**（用到就把 `used_at` 記上）
+    → 不會變成「核准一次就永久開放」。
+
+    **只有人走這條路**（`fbf.py threshold approve`）——
+    agent 不能自己核准自己要的放寬，否則這條規則形同虛設。
+    """
+    rows = conn.execute(
+        "SELECT * FROM threshold_approvals WHERE work_id = ? AND used_at IS NULL",
+        (work_id,)).fetchall()
+    return {r["check_id"]: dict(r) for r in rows}
 
 
 def current_solutions(conn: sqlite3.Connection, work_id: str,
@@ -847,6 +1153,14 @@ def register_evidence(conn: sqlite3.Connection, project_root: str,
         except OSError:
             gaps.append(GAP_EVIDENCE_MISSING)
             continue
+        submitted_size = data.get("size")
+        submitted_sha256 = _text(data.get("sha256")).lower()
+        if (isinstance(submitted_size, bool)
+                or not isinstance(submitted_size, (int, float))
+                or submitted_size != size
+                or submitted_sha256 != digest):
+            gaps.append(GAP_EVIDENCE_HASH_MISMATCH)
+            continue
         evidence_id = store.next_id(conn, "evidence", "E", 6)
         conn.execute(
             "INSERT INTO evidence(id, project_relative_path, size, sha256, created_at)"
@@ -891,11 +1205,9 @@ def _collect_solutions(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], L
         gaps.append(GAP_SOLUTIONS_COUNT)
 
     # 內容取捨不同：不得兩案在 approach／cost／change_scope 全部相同
-    if len(solutions) >= 2:
-        a, b = solutions[0], solutions[1]
-        if (a["approach"] == b["approach"] and a["cost"] == b["cost"]
-                and a["change_scope"] == b["change_scope"]):
-            gaps.append(GAP_SOLUTION_TOO_SIMILAR)
+    distinct = {(s["approach"], s["cost"], s["change_scope"]) for s in solutions}
+    if len(distinct) < len(solutions):
+        gaps.append(GAP_SOLUTION_TOO_SIMILAR)
     return solutions, gaps
 
 
@@ -916,9 +1228,14 @@ def _guard_design(conn: sqlite3.Connection, work: Dict[str, Any],
     SUBAGENT 已取消（2026-11-23）→ 不再要求 context id、不再回平台核對。
     """
     solutions, gaps = _collect_solutions(payload)
+    priorities = [_text(_as_dict(item).get("priority")) for item in _as_list(payload.get("solutions"))]
+    if sorted(priorities) != ["best", "fastest"]:
+        gaps.append("solution.priority_invalid")
+    for solution, priority in zip(solutions, priorities):
+        solution["priority"] = priority
     if not _text(payload.get("design_note")):
         gaps.append(GAP_DESIGN_NOTE_MISSING)
-    return gaps, {"solutions": solutions}
+    return gaps, {"solutions": solutions, "design_note": _text(payload.get("design_note"))}
 
 
 def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
@@ -933,7 +1250,7 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
     selected = _text(selection.get("solution_id"))
     if not selected or not _text(selection.get("reason")):
         gaps.append(GAP_SELECTION_MISSING)
-    if selected and selectors and selected not in selectors:
+    if selected and selected not in selectors:
         gaps.append(GAP_SELECTION_UNKNOWN_SOLUTION)
     # 重工驗收方式設計：這一輪的解法必須已經在（重工解法設計中交上來了）。
     if work.get("state") == REWORK_ACCEPTANCE_DESIGN and not selectors:
@@ -942,10 +1259,20 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
     requirements = {r["id"]: dict(r) for r in conn.execute(
         "SELECT * FROM requirements").fetchall()}
 
+    # **這張單宣告驗哪幾層**（2026-12-02 DEC-022）。
+    # **舊工單沒有層級 → 空清單 → 不驗層級**（升版不影響既有流程）。
+    try:
+        work_layers = normalize_layers(json.loads(work.get("validation_layers") or "[]"))
+    except (TypeError, ValueError):
+        work_layers = []
+
     # 修改驗收方式的邊界（規格第 5 節）。**在守衛層判定**，
     # 這樣回報的是穩定缺口代碼，而不是一句例外訊息。
     old_checks = current_checks(conn, work["id"])
     old_results = results_for(conn, work["id"])
+    # **人已核准的門檻修訂**（2026-11-30，補引擎缺口②）——
+    # 核准過的那幾條 check，放寬門檻／required 不再被擋。
+    approvals = threshold_approvals(conn, work["id"])
 
     prepared: List[Dict[str, Any]] = []
     seen_ids = set()
@@ -963,6 +1290,10 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
             gaps.append(GAP_CHECK_REQUIREMENT_UNKNOWN)
         elif not requirement.get("confirmed_at"):
             gaps.append(GAP_REQUIREMENT_UNCONFIRMED)
+        elif requirement_id != work["requirement_id"]:
+            gaps.append("check.requirement_mismatch")
+        if check_id in seen_ids:
+            gaps.append("check.duplicate_id")
         kind = _text(data.get("execution_kind")) or EXEC_TEST
         if kind not in EXEC_KINDS:
             kind = EXEC_TEST
@@ -970,11 +1301,27 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
         threshold = _text(data.get("threshold"))
         seen_ids.add(check_id)
 
+        # **驗證層級守衛**（2026-12-02 DEC-022）。
+        # 這是 W-010 的裂縫的程式版：條款是鏈路層卻用 mock 取證 →
+        # 驗收 PASS 但上線即壞，**沒有人負責**。
+        # **只有這張單宣告了層級才驗**（舊工單沒有層級 → 不擋）。
+        check_layer = _text(data.get("layer"))
+        if work_layers:
+            layer_problem = check_layer_problem(check_layer, work_layers, method)
+            if layer_problem:
+                gaps.append(layer_problem[0])
+        else:
+            check_layer = ""
+
         previous = old_checks.get(check_id)
         if previous is not None:
-            if int(previous.get("required") or 0) == 1 and required == 0:
+            # **有人的核准 → 這條 check 允許被修訂**（門檻可放寬、required 可改 false）。
+            # 沒有核准 → 照舊擋（規則照舊有效）。
+            approved = approvals.get(check_id)
+            if int(previous.get("required") or 0) == 1 and required == 0 and not approved:
                 gaps.append(GAP_CHECK_REQUIRED_DOWNGRADED)
-            if not _threshold_not_lowered(previous.get("threshold"), threshold):
+            if (not _threshold_not_lowered(previous.get("threshold"), threshold)
+                    and not approved):
                 gaps.append(GAP_CHECK_THRESHOLD_LOWERED)
 
         prepared.append({
@@ -986,6 +1333,7 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
             "evidence": _text(data.get("evidence")),
             "required": required,
             "execution_kind": kind,
+            "layer": check_layer,
         })
 
     # 已有驗收結果的 check 不可刪
@@ -1015,6 +1363,8 @@ def _guard_build(conn: sqlite3.Connection, work: Dict[str, Any],
         gaps.append(GAP_UNFINISHED_INVALID)
     if not _as_list(payload.get("outputs")):
         gaps.append(GAP_OUTPUTS_MISSING)
+    if not _as_list(payload.get("done")):
+        gaps.append(GAP_DONE_MISSING)
 
     cases = _num(payload.get("cases_ran"))
     if cases is None or cases < 1:
@@ -1025,7 +1375,8 @@ def _guard_build(conn: sqlite3.Connection, work: Dict[str, Any],
                   "done": _as_list(payload.get("done")),
                   "unfinished": _as_list(payload.get("unfinished")),
                   "selfcheck": _text(payload.get("selfcheck")),
-                  "cases_ran": int(cases) if cases is not None else 0}
+                  "cases_ran": int(cases) if cases is not None else 0,
+                  "execution_kind": _text(payload.get("execution_kind")) or EXEC_TEST}
 
 
 def _guard_verify(conn: sqlite3.Connection, work: Dict[str, Any],
@@ -1049,11 +1400,17 @@ def _guard_verify(conn: sqlite3.Connection, work: Dict[str, Any],
         if check_id not in checks:
             gaps.append(GAP_RESULT_MISSING)
             continue
+        reason = _text(data.get("reason"))
+        evidence = _as_dict(data.get("evidence"))
+        if not reason:
+            gaps.append(GAP_RESULT_MISSING)
+        if not _text(evidence.get("path")):
+            gaps.append(GAP_RESULT_EVIDENCE_MISSING)
         prepared.append({
             "id": check_id,
             "status": status,
-            "reason": _text(data.get("reason")),
-            "evidence": _as_dict(data.get("evidence")),
+            "reason": reason,
+            "evidence": evidence,
         })
 
     for check_id in checks:
@@ -1127,7 +1484,173 @@ def _guard_adjudicate(conn: sqlite3.Connection, work: Dict[str, Any],
         "rework_type": _normalize_rework_type(payload.get("rework_type")),
         "diagnosis": _text(payload.get("diagnosis")),
         "remedy": _text(payload.get("remedy")),
+        "instructions": normalize_instructions(payload.get("instructions")),
     }
+
+
+# ------------------------------------------------------------ 工作指示（WI）
+
+#: 一條 WI 的必填欄位。
+WI_REQUIRED_FIELDS = ("problem", "solution")
+
+#: WI 最多帶幾條到派工提示詞——**多了提示詞就肥了**。
+#:
+#: 提示詞有 1,500 字的硬上限（`tests/test_prompt_thin.py` 守著）。
+#: 帶 3 條是取捨：夠用（同一類工作通常就那幾個坑）又塞得下。
+WI_MAX_IN_PROMPT = 3
+
+#: 一條 WI 的 problem／solution 各自最多帶幾個字進提示詞。
+#:
+#: **為什麼要蒸餾**：WI 是 PLANNER 自由文字，沒人保證它短。
+#: 3 條各 500 字的 WI 就把提示詞炸到 3,000 字——**上限形同虛設**。
+#: 經驗的價值在「一句話講清楚坑與解法」，長敘述留在正本（`fbflow_read`）。
+WI_MAX_ITEM_CHARS = 120
+
+#: 蒸餾時要拿掉的**開頭贅語**——WI 常見的敘述性開頭。
+#:
+#: 「我在做 988 頁 PDF 的時候發現記憶體爆掉」→
+#: 「988 頁 PDF 的時候發現記憶體爆掉」→ 蒸餾後取第一句。
+WI_LEAD_NOISE = (
+    "我在這個專案裡", "我在這個專案", "我在", "我們", "這個專案", "本專案",
+    "這次", "上次", "之前", "當時", "基本上", "其實", "然後", "所以",
+    "因為", "結果", "發現", "注意到", "順帶一提", "總之",
+)
+
+
+def distill_instruction_text(text: Any, limit: int = WI_MAX_ITEM_CHARS) -> str:
+    """把 WI 的一段文字**蒸餾成一句話摘要**。
+
+    **為什麼是蒸餾而不是截斷**（2026-11-26 使用者裁決
+    「WI 應該先蒸餾成摘要」）：
+    直接截斷會把句子砍在半截（「988 頁的 PDF 裁切時發現記憶體爆掉，
+    改成…」→ 讀的人看不到解法）；**蒸餾保留的是「第一個完整的意思」**，
+    剩下的敘述留在正本（`fbflow_read` 查得到）。
+
+    三步：
+    1. **收空白**——換行與連續空白折成一個空格。
+    2. **去開頭贅語**——「我在…」「基本上」「所以」這類開場白不帶資訊。
+    3. **取第一個完整句**——到句號為止；還太長就退到第一個逗號/頓號，
+       並加「…」表示後面還有（完整版在正本）。
+    """
+    value = _text(text)
+    if not value:
+        return ""
+    # 1. 收空白
+    value = re.sub(r"\s+", " ", value).strip()
+    # 2. 去開頭贅語（可能連續疊幾層：「我在這個專案裡基本上…」）
+    changed = True
+    while changed:
+        changed = False
+        for noise in WI_LEAD_NOISE:
+            if value.startswith(noise):
+                value = value[len(noise):].lstrip(" 　，,、")
+                changed = True
+    # 3. 取第一個完整句
+    if len(value) > limit:
+        cut = value[:limit]
+        sentence = re.search(r"[。！？!?]", cut)
+        if sentence and sentence.end() >= limit // 2:
+            value = cut[:sentence.end()]
+        else:
+            clause = max(cut.rfind("，"), cut.rfind("、"), cut.rfind(";"))
+            if clause >= limit // 2:
+                value = cut[:clause]
+            else:
+                value = cut[:max(0, limit - 1)].rstrip()
+        value = value.rstrip() + "…"
+    return value
+
+
+def normalize_instructions(raw: Any) -> List[Dict[str, str]]:
+    """把 PLANNER 交的 WI 整理成**乾淨的結構**。
+
+    **只留有 problem 與 solution 的**：空的（只有標籤、只有敘述）寫進表
+    等於污染——後面每一張分身工單都會帶著這條垃圾。
+
+    **一次 WI 可以有多個標籤**（`tags` 是陣列）——配對時任一個標籤
+    對上就算相關。
+
+    **在這裡就蒸餾成摘要**（2026-11-26 使用者裁決
+    「WI 應該在每次寫入後，先把已經寫入 SQLite 的，蒸餾成摘要」）：
+    正本存的、派工時帶的，都是同一份摘要——
+    **只有一個真相**，不會出現「表裡是長文、提示詞裡是短文」兩套說法。
+    """
+    out: List[Dict[str, str]] = []
+    for item in _as_list(raw):
+        data = _as_dict(item)
+        problem = distill_instruction_text(data.get("problem"))
+        solution = distill_instruction_text(data.get("solution"))
+        if not problem or not solution:
+            continue
+        tags: List[str] = []
+        for tag in _as_list(data.get("tags")):
+            text = _text(tag)
+            if text and text not in tags:
+                tags.append(text)
+        out.append({"problem": problem, "solution": solution, "tags": tags})
+    return out
+
+
+def store_instructions(conn: sqlite3.Connection, work_id: str,
+                       instructions: List[Dict[str, str]]) -> int:
+    """把 WI 寫進正本（`work_instructions` 表）。
+
+    **結案時才寫**（2026-11-26 使用者裁決）：PLANNER 判斷這張單有沒有
+    值得留給後面的經驗——沒有就完全不寫，**不製造噪音**。
+
+    **寫進去的是蒸餾後的摘要**（2026-11-26 使用者裁決）：
+    `normalize_instructions` 已經蒸餾過，這裡再蒸餾一次是
+    **保險**——萬一有別的呼叫路徑繞過它（測試直接呼叫本函數），
+    表裡也不會出現長敘述。
+    """
+    count = 0
+    for item in instructions or []:
+        problem = distill_instruction_text(item.get("problem"))
+        solution = distill_instruction_text(item.get("solution"))
+        if not problem or not solution:
+            continue
+        conn.execute(
+            "INSERT INTO work_instructions(work_id, tags, problem, solution, created_at)"
+            " VALUES (?,?,?,?,?)",
+            (work_id, json.dumps(item.get("tags") or [], ensure_ascii=False),
+             problem, solution, store.now()))
+        count += 1
+    return count
+
+
+def instructions_for(conn: sqlite3.Connection, work: Dict[str, Any],
+                     limit: int = WI_MAX_IN_PROMPT) -> List[Dict[str, Any]]:
+    """找出**這張工單開工前應該看的** WI。
+
+    **配對方式＝標籤**（2026-11-26 裁決：同專案、按標籤對應）。
+
+    工單的標籤從哪來？`works` 表沒有標籤欄位——用**搭配的專案 SKILL**
+    當主標籤（同一個專案 SKILL 的工單＝同一類工作），再用
+    **需求 id** 當次級標籤（同一條需求底下的工單＝同一批工作）。
+
+    **排除自己這張單寫的**——正在結案的單不該把自己的經驗當成「先前的經驗」。
+    """
+    skill = _text(work.get("skill"))
+    requirement_id = _text(work.get("requirement_id"))
+    wanted = {t for t in (skill, requirement_id) if t}
+
+    rows = conn.execute(
+        "SELECT id, work_id, tags, problem, solution, created_at"
+        " FROM work_instructions ORDER BY id DESC").fetchall()
+    matched: List[Dict[str, Any]] = []
+    for row in rows:
+        if row["work_id"] == work["id"]:
+            continue
+        tags = json.loads(row["tags"] or "[]")
+        if not wanted.intersection(set(tags)):
+            continue
+        matched.append({"id": row["id"], "work_id": row["work_id"],
+                        "tags": tags, "problem": row["problem"],
+                        "solution": row["solution"]})
+        if len(matched) >= limit:
+            break
+    return matched
+
 
 
 def _guard_rework_design(conn: sqlite3.Connection, work: Dict[str, Any],
@@ -1184,10 +1707,25 @@ def check_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
         outputs, evidence_gaps = register_evidence(conn, project_root, payload.get("outputs"))
         gaps = [g for g in gaps if g != GAP_EVIDENCE_MISSING] + evidence_gaps
         data["outputs"] = outputs
+        submitted_paths = {os.path.normcase(os.path.normpath(item["path"])) for item in outputs}
+        for expected in json.loads(work.get("expected_outputs") or "[]"):
+            if isinstance(expected, dict) and expected.get("path"):
+                path = _normalize_evidence_path(project_root, expected["path"])
+                if not path or os.path.normcase(os.path.normpath(path)) not in submitted_paths:
+                    gaps.append("output.expected_path_missing")
+
+    if stage == VERIFY and project_root:
+        for item in data.get("results", []):
+            registered, evidence_gaps = register_evidence(
+                conn, project_root, [item.get("evidence") or {}])
+            gaps.extend(GAP_RESULT_EVIDENCE_MISSING if gap == GAP_EVIDENCE_MISSING else gap
+                        for gap in evidence_gaps)
+            item["evidence"] = registered[0] if registered else {}
 
     # 交接檔必備（規格第 9 節：狀態變更時未提供 handoff，守衛退件）
     if WORK_STATES.get(stage, {}).get("handoff_required"):
-        if not _as_dict(payload.get("handoff")):
+        handoff = _as_dict(payload.get("handoff"))
+        if not handoff or any(field not in handoff for field in HANDOFF_FIELDS):
             gaps.append(GAP_HANDOFF_MISSING)
 
     return sorted(set(gaps)), data
@@ -1236,11 +1774,12 @@ FIELD_STANDARDS: Dict[str, Dict[str, str]] = {
     "countermeasure": {"type": "字串", "rule": "對策：要怎麼修、做完怎麼算解決",
                        "example": "改用方案甲重跑，並以 out.txt 的雜湊對上為準"},
     "checks": {"type": "清單（至少 1 條）",
-               "rule": "每條 check 必須指向一條**已確認**需求",
+               "rule": "每條 check 必須指向一條**已確認**需求，"
+                       "並標明它驗的是哪一層（layer）",
                "example": '[{"id": "AC-01", "requirement_id": "R-001",'
                           ' "method": "跑測試", "scope": "全部", "threshold": "100%",'
                           ' "evidence": "out.txt", "required": true,'
-                          ' "execution_kind": "test"}]'},
+                          ' "execution_kind": "test", "layer": "logic"}]'},
     "id": {"type": "字串", "rule": "這一條的編號（驗收結果要用同一個 id）",
            "example": "AC-01"},
     "requirement_id": {"type": "字串", "rule": "指向哪一條已確認需求",
@@ -1256,6 +1795,12 @@ FIELD_STANDARDS: Dict[str, Dict[str, str]] = {
     "execution_kind": {"type": "test 或 review",
                        "rule": "執行的種類；純文件／人工檢視填 review",
                        "example": "test"},
+    "layer": {"type": "logic／chain／output",
+              "rule": "這條 check 驗的是哪一層：logic（邏輯，mock 可驗）／"
+                      "chain（鏈路，上下游真的動，**必須真打**）／"
+                      "output（產出，真產出＋人工看）。"
+                      "必須是這張工單宣告的層；**鏈路層不得用 mock 取證**。",
+              "example": "logic"},
     "outputs": {"type": "清單（至少 1 項）",
                 "rule": "產物指紋：path／size／sha256 要跟現檔一致",
                 "example": '[{"path": "out.txt", "size": 1024, "sha256": "3b1f…"}]'},
@@ -1322,6 +1867,7 @@ FORM_GAP_CODES: Dict[str, str] = {
     "selection": GAP_SELECTION_MISSING,
     "checks": GAP_CHECKS_MISSING,
     "outputs": GAP_OUTPUTS_MISSING,
+    "done": GAP_DONE_MISSING,
     "selfcheck": GAP_SELFCHECK_MISSING,
     "unfinished": GAP_UNFINISHED_INVALID,
     "results": GAP_RESULT_MISSING,
@@ -1401,6 +1947,36 @@ def example_of(field: str) -> str:
     return (FIELD_STANDARDS.get(field) or {}).get("example", "")
 
 
+#: 某些欄位的合法值是**有限集合**——角色猜不到、必須寫在提示詞裡。
+#:
+#: 實測（2026-11-26）：`action` 只寫「這一棒要怎麼裁決」，
+#: 角色填了 `approve` → 被 `action.invalid` 退件。
+#: **合法值很短**（十來個字），比貼整段規格便宜 → 直接帶進精簡提示詞。
+ALLOWED_VALUES: Dict[str, str] = {
+    "action": "close／rework／review",
+    "rework_type": "施工錯／驗收錯／解法錯",
+    "diagnosis": "work／acceptance／solution／scope／resource",
+    "remedy": "halt／revise",
+    "status": "PASS／FAIL／PARTIAL／NOT_RUN",
+    "execution_kind": "test／review",
+}
+
+
+def allowed_values_of(field: str, spec: Optional[Dict[str, Any]] = None) -> str:
+    """這個欄位可以填哪些值（空字串＝不限）。
+
+    **看 `FIELD_STANDARDS` 的 type**——那裡本來就寫著合法值
+    （例如 `action` 的 type 是 `close／rework／review`），
+    只是精簡版提示詞以前只印 rule、沒印 type，合法值就掉了。
+    """
+    known = FIELD_STANDARDS.get(field) or {}
+    kind = str(known.get("type") or "")
+    # type 若是描述性文字（清單／字串／物件）就不是合法值集合。
+    if kind in ("清單", "字串", "物件", "數字", "true／false"):
+        return ""
+    return kind
+
+
 def _field_applies(stage: str, field: str, payload: Dict[str, Any]) -> bool:
     """這個必交欄位在這一筆 payload 裡**該不該出現**。
 
@@ -1424,6 +2000,50 @@ def _explain_detail(code: str, field: str, problem: str,
                     standard: str, example: str) -> Dict[str, str]:
     return {"code": code, "field": field, "problem": problem,
             "standard": standard, "example": example}
+
+
+def explain_threshold_revision(conn: sqlite3.Connection, work: Dict[str, Any],
+                               payload: Dict[str, Any]) -> List[Dict[str, str]]:
+    """門檻／required 被放寬時的**逐條**解說（含人可執行的下一步）。
+
+    **為什麼要逐條**（2026-11-30，補引擎缺口②）：
+    規則「門檻不得降低」本身是對的（防止 agent 自己放水），
+    但**結構性不可達**的門檻沒有出路 → agent 只能回報、單子就僵在那裡。
+    光丟一個 `check.threshold_lowered` 不足以讓它知道「接下來該怎麼辦」——
+    所以這裡把**人要走的那一步**直接寫成可複製的命令。
+
+    **只在沒有人的核准時才出現**；核准過的門檻不會被擋，也不會出現在這裡。
+    """
+    old = current_checks(conn, work["id"])
+    approvals = threshold_approvals(conn, work["id"])
+    details: List[Dict[str, str]] = []
+    for item in _as_list(payload.get("checks")):
+        data = _as_dict(item)
+        check_id = _text(data.get("id"))
+        previous = old.get(check_id)
+        if previous is None or check_id in approvals:
+            continue
+        threshold = _text(data.get("threshold"))
+        required = 1 if data.get("required", True) else 0
+        lowered = not _threshold_not_lowered(previous.get("threshold"), threshold)
+        downgraded = int(previous.get("required") or 0) == 1 and required == 0
+        if not lowered and not downgraded:
+            continue
+        command = ("fbf.py threshold approve --work %s --check %s "
+                   "--reason \"<為什麼這條門檻在這個環境不可達>\""
+                   % (work["id"], check_id))
+        details.append(_explain_detail(
+            GAP_CHECK_THRESHOLD_LOWERED if lowered else GAP_CHECK_REQUIRED_DOWNGRADED,
+            check_id,
+            "這一條的驗收標準被放寬了（舊門檻：%s → 新門檻：%s）"
+            % (previous.get("threshold") or "", threshold or ""),
+            "門檻不得降低、required 不得從 true 改成 false。"
+            "**除非這條門檻在這個環境結構上不可達**"
+            "（例：macOS TCC 擋掉 launchd 讀 ~/Documents），"
+            "那要由**人**核准一次修訂。",
+            "請人執行：%s（核准一次只對一次修訂有效；只影響這一張單的這一條 check）"
+            % command))
+    return details
 
 
 def explain_verdict(gap: str) -> Optional[Dict[str, str]]:
@@ -1555,12 +2175,12 @@ def _store_solutions(conn: sqlite3.Connection, work_id: str,
         try:
             conn.execute(
                 "INSERT INTO solutions(id, work_id, subagent_context_id, approach, cost,"
-                " change_scope, effort, risk, verifiable_by, reuses, design_note, round,"
-                " created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " change_scope, effort, risk, verifiable_by, reuses, design_note, round, priority,"
+                " created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (store.next_id(conn, "solutions", "SOL", 5), work_id,
                  sol["subagent_context_id"] or None, sol["approach"], sol["cost"],
                  sol["change_scope"], sol["effort"], sol["risk"], sol["verifiable_by"],
-                 sol["reuses"], _text(design_note) or None, int(round_no), store.now()))
+                 sol["reuses"], _text(design_note) or None, int(round_no), sol["priority"], store.now()))
         except sqlite3.IntegrityError as exc:
             # **不要讓它炸掉整趟 tick**——退回要求重交就好。
             raise ValueError(
@@ -1597,22 +2217,50 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
             if check_id in old_results and check_id not in new_ids:
                 raise ValueError("check %s 已有驗收結果，不可刪除" % check_id)
         # 邊界：門檻只能更嚴或等嚴；required 不可由 true 改 false
+        # **例外：人已核准的修訂**（2026-11-30，補引擎缺口②）。
+        approvals = threshold_approvals(conn, work_id)
+        revised: List[str] = []
         for check in new_checks:
             previous = old.get(check["id"])
             if previous is None:
                 continue
+            approved = approvals.get(check["id"])
             if int(previous.get("required") or 0) == 1 and check["required"] == 0:
-                raise ValueError("check %s 的 required 不可從 true 改成 false" % check["id"])
+                if not approved:
+                    raise ValueError("check %s 的 required 不可從 true 改成 false" % check["id"])
+                revised.append(check["id"])
             if not _threshold_not_lowered(previous.get("threshold"), check["threshold"]):
-                raise ValueError("check %s 的門檻不可放寬" % check["id"])
+                if not approved:
+                    raise ValueError("check %s 的門檻不可放寬" % check["id"])
+                if check["id"] not in revised:
+                    revised.append(check["id"])
         conn.execute("DELETE FROM checks WHERE work_id = ?", (work_id,))
         for check in new_checks:
             conn.execute(
                 "INSERT INTO checks(work_id, id, requirement_id, method, scope, threshold,"
-                " evidence, required, execution_kind, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " evidence, required, execution_kind, layer, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (work_id, check["id"], check["requirement_id"], check["method"],
                  check["scope"], check["threshold"], check["evidence"], check["required"],
-                 check["execution_kind"], store.now()))
+                 check["execution_kind"], check.get("layer") or None, store.now()))
+        # **人已核准的修訂：用掉就失效**（一次核准只對一次修訂有效）。
+        # → 下一次再放寬同一條門檻，還要人再核准一次。
+        for check_id in revised:
+            approval = approvals.get(check_id) or {}
+            conn.execute("UPDATE threshold_approvals SET used_at = ? WHERE id = ?",
+                         (store.now(), approval.get("id")))
+            new_threshold = ""
+            for item in new_checks:
+                if item["id"] == check_id:
+                    new_threshold = item["threshold"]
+                    break
+            store.journal(conn, "threshold.revised", work_id,
+                          actor=approval.get("approved_by") or "human",
+                          detail={"check_id": check_id,
+                                  "reason": approval.get("reason") or "",
+                                  "approved_by": approval.get("approved_by") or "",
+                                  "old_threshold": (old.get(check_id) or {}).get("threshold"),
+                                  "new_threshold": new_threshold})
         selection = data.get("selection", {})
         conn.execute(
             "UPDATE works SET selection = ?, updated_at = ? WHERE id = ?",
@@ -1631,15 +2279,8 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
     elif stage == VERIFY:
         round_no = current_round(work)
         for item in data.get("results", []):
-            evidence_id = None
             ev = item.get("evidence") or {}
-            if ev.get("path"):
-                evidence_id = store.next_id(conn, "evidence", "E", 6)
-                conn.execute(
-                    "INSERT INTO evidence(id, project_relative_path, size, sha256, created_at)"
-                    " VALUES (?,?,?,?,?)",
-                    (evidence_id, ev.get("path"), int(ev.get("size") or 0),
-                     ev.get("sha256") or "", store.now()))
+            evidence_id = ev.get("id") or None
             conn.execute(
                 "INSERT OR REPLACE INTO results(work_id, check_id, round, status, reason,"
                 " evidence_id, created_at) VALUES (?,?,?,?,?,?,?)",
@@ -1650,6 +2291,9 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
         if data.get("action") == "close":
             conn.execute("UPDATE works SET verdict = ?, updated_at = ? WHERE id = ?",
                          (compute_verdict(conn, work_id), store.now(), work_id))
+            # **結案時把可重用的經驗寫進 WI 表**（2026-11-26 使用者裁決）。
+            # 沒有就完全不寫——不製造噪音是這張表能被信任的前提。
+            store_instructions(conn, work_id, data.get("instructions") or [])
         else:
             # **寫 payload 的值**（不是讀 work 裡的舊值）。
             # 原本是 `(_text(work.get("rework_reason")) or None, work.get("rework_type"), ...)`

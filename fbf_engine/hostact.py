@@ -52,6 +52,121 @@ STATE_COMPACTING = "compacting"
 STATE_IDLE = "idle"
 STATE_UNKNOWN = "unknown"
 
+# ---------------------------------------------------------------- 叫不醒的成因
+
+#: **叫不醒的原因**（2026-12-02）。
+#:
+#: **為什麼要分辨成因**：引擎的紅線是「不得靜靜卡住」，
+#: 但「問人」之前**先要說清楚是為什麼叫不醒**——
+#: 否則人只會看到「又卡了」，不知道該看哪裡。
+#:
+#: 這些成因**全部可從既有證據推導**（宿主回執的 stage／observation、
+#: transcript 的事件、宿主 session 清單），不是猜的。
+CAUSE_TURN_STARTED = "turn_started"        # 正常：回合有起來
+CAUSE_NO_TURN = "input_not_turned"         # 文字進了輸入框，但回合沒起來
+CAUSE_PERMISSION_BLOCKED = "permission_blocked"   # 代理卡在權限提示
+CAUSE_WAITING_MODEL = "waiting_model"      # 正在等模型回應
+CAUSE_RUNNING_TOOL = "running_tool"        # 工具還在跑
+CAUSE_COMPACTING = "compacting"            # 正在收合
+CAUSE_SESSION_GONE = "session_gone"        # 終端行程沒了／換了
+CAUSE_TERMINAL_STALE = "terminal_stale"    # 宿主說終端 handle 已失效
+CAUSE_NO_SESSION = "no_session"            # 根本沒有這個 session
+CAUSE_UNKNOWN = "unknown"                  # 真的查不出來
+
+#: 成因 → **人看得懂的說明＋可行下一步**。
+#:
+#: 這是「問人」時要附帶的東西：**光說「卡了」沒用，要說清楚看哪裡**。
+CAUSE_EXPLANATIONS: Dict[str, str] = {
+    CAUSE_TURN_STARTED: "回合有正常起來（不該到這裡）。",
+    CAUSE_NO_TURN: (
+        "提示詞的文字**送進了輸入框，但回合沒有起來**"
+        "（宿主回執只有 input_accepted、沒有 turn_started）"
+        "→ 常見原因：代理正卡在權限提示或更新提示那類**需要人按鍵**的畫面上。"
+        "下一步：看那個終端機的畫面，有沒有停在下拉選單／權限提示；"
+        "按下去讓它回到輸入框，引擎就會自動續推。"),
+    CAUSE_PERMISSION_BLOCKED: (
+        "代理**卡在權限提示**上，等人按鍵才會繼續 → "
+        "下一步：在那個終端機把權限提示處理掉（允許或拒絕）。"),
+    CAUSE_WAITING_MODEL: (
+        "正在**等模型回應**（不是卡住）→ 這是增值等待，不要催。"
+        "但若超過模型回應門檻仍沒動，引擎會另報 `model_stalled`。"),
+    CAUSE_RUNNING_TOOL: (
+        "**工具還在跑**（不是卡住）→ 不要催，等它跑完。"),
+    CAUSE_COMPACTING: "正在**收合上下文** → 短暫的，不要催。",
+    CAUSE_SESSION_GONE: (
+        "宿主回報**終端行程被換掉了** → 這一筆提示詞確定沒送達。"
+        "下一步：確認新的終端 handle，重新綁定席位後重派。"),
+    CAUSE_TERMINAL_STALE: (
+        "宿主說**終端 handle 已失效**（那個終端沒了）→ 提示詞確定沒送達。"
+        "下一步：開新的 session 綁席位，或把席位指到現存的 session。"),
+    CAUSE_NO_SESSION: (
+        "**根本找不到這個 session** → 席位綁了一個不存在的 session。"
+        "下一步：重新登錄／綁定席位（`fbflow_register`）。"),
+    CAUSE_UNKNOWN: (
+        "查不出原因（宿主沒回、transcript 讀不到、session 不在清單裡）"
+        "→ 這是唯一該直接問人的情況。"),
+}
+
+
+def classify_wakeup_failure(evidence: Dict[str, Any]) -> str:
+    """**從既有證據推導「叫不醒的原因」**（純函式，好測試）。
+
+    **為什麼要有這條**（2026-12-02 live 實測）：
+    `PRJ-8BW3EJ` 的 W-013 那棒（task T-000150）被喚醒 **3 次**，
+    宿主三次都回 `input_accepted`（**文字送進去了**）但**沒有 `turn_started`**
+    （回合沒起來）→ 引擎把它當「送達狀態不明」，重播查詢 241 次 ≈ 2 小時，
+    之後標待人處理。而**人看到的是「又卡了」**，完全不知道真正原因是
+    「代理卡在權限提示／更新提示的畫面上，等人按鍵」。
+
+    → 引擎該先講清楚原因，人才能對症。
+
+    **證據欄位**（全部可從既有系統取得）：
+    - `stages`：宿主回執的 stage 清單（`input_accepted`／`turn_started`…）
+    - `observation`：宿主回報的觀察（`incarnation_replaced`…）
+    - `host_state`：宿主側判出的 agent 狀態（`hostact` 的 STATE_*）
+    - `error_code`：宿主錯誤代碼（`terminal_handle_stale`…）
+    - `session_found`：宿主清單裡找不找得到這個 session
+    """
+    stages = [str(s) for s in (evidence.get("stages") or [])]
+    observation = str(evidence.get("observation") or "")
+    host_state = str(evidence.get("host_state") or "")
+    error_code = str(evidence.get("error_code") or "")
+
+    # 1) 宿主明說終端沒了 → 這是**確定沒送達**，不是「不明」。
+    if error_code == "terminal_handle_stale" or observation == "incarnation_replaced":
+        return CAUSE_TERMINAL_STALE if error_code == "terminal_handle_stale" \
+            else CAUSE_SESSION_GONE
+    # 2) 根本沒有這個 session。
+    if evidence.get("session_found") is False:
+        return CAUSE_NO_SESSION
+    # 3) 回合起來了 → 其實沒叫不醒（不該到這裡，但要分得清楚）。
+    if "turn_started" in stages:
+        return CAUSE_TURN_STARTED
+    # 4) 文字進了輸入框但回合沒起來 → **最常見、也最容易被誤判成「不明」**。
+    if "input_accepted" in stages:
+        # 4a) 宿主判它正在等模型 → 其實是在跑，不要催。
+        if host_state == STATE_WAITING_MODEL:
+            return CAUSE_WAITING_MODEL
+        # 4b) 宿主判它正在跑工具 → 同上。
+        if host_state == STATE_RUNNING_TOOL:
+            return CAUSE_RUNNING_TOOL
+        # 4c) 正在收合 → 短暫的。
+        if host_state == STATE_COMPACTING:
+            return CAUSE_COMPACTING
+        # 4d) 剩下最可能的一種：卡在等人按鍵的畫面（權限提示／更新提示）。
+        return CAUSE_PERMISSION_BLOCKED
+    # 5) 連輸入都沒被接受 → 傳輸層失敗或 session 不存在。
+    if not stages:
+        return CAUSE_NO_SESSION if evidence.get("session_found") is False \
+            else CAUSE_UNKNOWN
+    return CAUSE_UNKNOWN
+
+
+def explain_wakeup_failure(cause: str) -> str:
+    """把成因翻成**人看得懂的說明＋下一步**。"""
+    return CAUSE_EXPLANATIONS.get(cause, CAUSE_EXPLANATIONS[CAUSE_UNKNOWN])
+
+
 #: **算「有意義」的事件型態**（其餘是雜訊：附件、檔案歷史快照、標題…）。
 _NOISE = {
     "attachment", "file-history-snapshot", "file-history-delta",

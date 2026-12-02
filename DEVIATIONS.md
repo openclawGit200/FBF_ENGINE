@@ -1605,3 +1605,676 @@ CLI 那條路（`compact status`／`compact mode`）。全套測試 **378 項全
 
 **影響**：套件檔案減少 7 項，測試 **406 → 408 項全綠**。
 `ENGINE_VERSION` `20261125h` → `20261125i`。
+
+---
+
+## D51. 工單大小要看**失敗成本**：原則上單張不超過 30 分鐘（判斷依據，不是硬門檻）
+
+**問題**（使用者 2026-11-26 實測回報）：一份 **900 多頁 PDF** 的工作被包成
+**一張工單**，跑了一兩個小時。「**產出不如所料時，那一兩個小時就整筆白費**」。
+
+**量測（實測證據見 `research/2026-11-26-work-size-cost.md`）**：
+對齊 FBF 正本的 `submissions` 表與 Claude Code transcript 的 `usage`：
+
+| 工單 | 內容 | 施工時間 | token 合計 |
+|---|---|---|---|
+| W-001 | 12 頁試點 | 15.1 分 | 12.1M |
+| W-003 | 6 份型錄 | 49.8 分 | 86.4M |
+| W-004 | 172 頁 | 121.8 分 | 134.3M |
+| **W-008** | **988 頁** | **181.9 分** | **161.3M**（佔全案 **81.9%**） |
+
+988 頁那張的量約是 12 頁試點的 **13 倍**，但**工單數只差 1 張**——
+量級落差完全沒反映在拆解上。
+
+**決定（使用者裁決 2026-11-26）**：
+- **不設強制門檻**（引擎不擋單）——由 **PLANNER 與 THINKER 兩關判斷**。
+- **原則上單張工單不超過 30 分鐘的施工時間**。
+- **不設 TOKEN 門檻**；token 只作為判斷時的參考量級。
+- **不給換算公式**（如「1 頁 0.15 分鐘」）——公式會被無腦套用，
+  不同專案的頁數、複雜度、模型差異太大。估算靠**同型態工單的實績**與
+  「**做壞了能不能承受重做一次**」。
+
+**落地**：
+- `SKILL.md` 分解維度：加「工單大小」段（原則、理由、實測數字、拆不動怎麼辦）。
+- `spec/FBF ENGINE工作流.md`：第 1 步（分解）與第 2 步（解法設計）同步。
+- `fbf_engine/workflow.py`：`DESIGN` 與 `REWORK_DESIGN` 的 `required_note`
+  加施工時間估算要求。
+- `fbf_engine/prompts.py`：分解棒提示詞帶規則＋實測數字（**分解棒跟 design 棒
+  是兩個不同的提示詞，兩邊都要帶**）。
+- `tests/test_work_size.py`（8 項）：守「兩份正本都有」「兩個關都看得到」
+  「提示詞帶得到」，並**明確守住「沒有硬門檻」**（`works` 表不得有耗時欄位）。
+
+**副作用**：派工提示詞因此變長，**觸發了既有的提示詞瘦身守門**
+（`tests/test_prompt_thin.py`，1,500 字上限）→ 把 `required_note` 精簡到
+1,488 字。**這是守門在做事，不是它在礙事**——沒有它，提示詞會無限制膨脹。
+
+---
+
+## D52. 工作指示（WI）：跨工單的經驗庫
+
+**問題**（使用者 2026-11-26）：一張 3 小時的工作拆成 6 張半小時的工單，
+**內容幾乎一樣**——「**前面工單遇到的已經解決的問題的經驗，
+怎麼累積到後面工單使用**」？
+
+**現況的缺口**：`handoffs` 表**按 `work_id` 存**，每張工單各自一份，
+**沒有任何跨工單的查詢路徑**。拆成六張單，經驗就斷在第一張。
+
+**決定（使用者裁決 2026-11-26）**：
+- **誰記**：PLANNER 在**結案時**記（`action=close` 隨 `instructions` 欄位交）。
+- **怎麼給**：**派工提示詞直接帶**（不是讓 WORKER 自己去查）。
+- **範圍**：**只限同專案**，按**標籤**配對。
+
+**落地**：
+- 新表 `work_instructions`（`work_id`／`tags`／`problem`／`solution`）。
+- `fbf_engine/workflow.py`：`normalize_instructions`（丟掉不完整的）、
+  `store_instructions`（結案時寫）、`instructions_for`（**按標籤配對、
+  排除自己這張單**）。
+- `fbf_engine/platform.py`：派工提示詞加「先前同類工作的經驗（別重蹈）」段。
+- `fbf_engine/engine.py`：**WORKER 棒**與 **PLANNER 的驗收方式設計棒**帶；
+  **THINKER 棒刻意不帶**（見下）。
+- `fbf_engine/mcp_server.py`：`fbflow_read` 可讀（`target_kind=instruction`），
+  讀 work 時也附上匹配的 WI。
+- CLI `fbf.py review instructions`。
+- `tests/test_work_instructions.py`（9 項）：端到端（前一張單記的 →
+  下一張分身工單的派工提示詞真的帶得到）。
+
+**兩個刻意的限制**：
+- **WI 最多帶 3 條**（`WI_MAX_IN_PROMPT`）——提示詞有 1,500 字硬上限，
+  帶太多會把方法段擠掉（那比沒有 WI 更糟）。
+- **空的 WI 不進表**——只有 problem 沒有 solution 的是半句話，
+  寫進去會污染後面每一張分身工單。
+
+**標籤從哪來**：`works` 表沒有標籤欄位——用**搭配的專案 SKILL** 當主標籤
+（同一個專案 SKILL 的工單＝同一類工作），**需求 id** 當次級標籤
+（同一條需求底下的工單＝同一批工作）。
+
+**誰拿 WI（2026-11-26 使用者追加裁決）**：
+
+| 棒 | 拿 WI？ | 理由 |
+|---|---|---|
+| WORKER（施工） | ✅ | 開工的人要知道前面同類工單踩過什麼坑、怎麼解 |
+| PLANNER（驗收方式設計＝挑選解法） | ✅ | 選案時多一分參考：哪些做法已被驗證可行 |
+| **THINKER（解法設計）** | ❌ | **提示詞污染**：他要在設計時不受既有做法的框限，帶了 WI 只會往既有解法裡想 |
+
+**「設計要獨立，選擇才需要參考」**——這是這條規則的判準。
+（THINKER 一棒直接產兩案是 2026-11-23 取消 SUBAGENT 後的設計；
+若設計時就被既有做法框限，那「兩案」會變成同一案。）
+
+**分解關結構上不可能有 WI**（2026-11-26 使用者指出，曾經誤以為可以加）：
+分解關是「三段啟動的第 3 段」——**第一張工單建立前**派一次，
+派發之後就**不會再派**（守衛：已有任何工單 → 收掉 decompose task）。
+而 WI 的每一筆都掛在一張**已存在且已結案**的工單上。
+**分解時 `works` 表是空的 → WI 必然是空的。**
+所以分解關**不帶** WI 段——加了只會讓提示詞多一段永遠空的內容。
+
+其餘所有「開新工單」的路徑（需求變了 → 開新工單、專案結案檢視 → 補工單、
+里程碑 → 補工單）都會走到 `acceptance_design` 棒，**那裡有帶 WI** ✓。
+
+---
+
+## D53. 專案結案後主動問一次：要不要產生改善意見或新 SKILL
+
+**問題**（使用者 2026-11-26）：「最後所有工單結束，PLANNER 跑結案判斷，
+判斷要結案時，要**主動詢問**要不要產生 ①MCP 改善意見
+②搭配使用的 SKILL 的改善意見 ③從這一次的工作分析生成新 SKILL」。
+
+**為什麼值得做**：一個專案跑完，最有價值的產出往往**不在工單裡**——
+是「這次踩的坑」「這個專案 SKILL 哪裡寫得不好」
+「這個工作型態值得變成一個新的 SKILL」。沒有這一步，這些東西隨專案一起消失。
+
+**決定（使用者裁決 2026-11-26）**：
+- **時機**：專案結案檢視判定 `complete`（雙向追溯通過）**之後**。
+- **由誰問**：**PLANNER 去問 USER**——引擎的通道只有 session，
+  不能直接對人說話。引擎只負責「發問」與「收答案」。
+- **產出**：①→ `engine_improvements`（既有表）②→ `skill_improvements`（新表）
+  ③→ `new_skill_requests`（新表，**只記需求**）。
+- **新 SKILL 不在引擎裡生成**——它要用 **Claude Code 的 skill 建立工具**做，
+  那是另一個工具鏈的事。引擎只收「需求」。
+
+**落地**：
+- 新表 `post_close_reviews`／`skill_improvements`／`new_skill_requests`。
+- `tasks` 加 `post_close_id` 欄位（**不要塞進 `project_review_id`**——
+  那是「判定有沒有達成」那一關，外鍵會擋；兩者是不同層級的東西）。
+- `fbf_engine/workflow.py`：`STAGE_POST_CLOSE` ＋ `PCR_*` 常數。
+- `fbf_engine/engine.py`：`_maybe_ask_post_close`（**只問一次**，
+  專案沒結案不問）、`_post_close_prompt`、`apply_post_close`。
+- 新 MCP 工具 `fbflow_report_post_close`（第 13 個工具）。
+- CLI `fbf.py review post-close`。
+- `tests/test_post_close_review.py`（14 項）。
+
+**護欄**：
+- **三個都可以不要**——USER 說不要就不要，**不能為了交差硬做**。
+- **多送的 key 不理會**——避免塞垃圾進表。
+- **全部不要就交 `{}`**——這是完全合法的答案。
+
+**影響**：新增 3 張表、1 個 MCP 工具、2 條 CLI 子指令、2 個 tasks 欄位。
+`ENGINE_VERSION` `20261125i` → `20261126a`。測試 **408 → 441 項全綠**。
+
+---
+
+## D54. 專案結案後又有了新工作 → 結案機制要能重新啟動
+
+**問題（2026-11-26 實測發現）**：
+`project_reviews.state = closed` 與 `settings.closed_at` 都是**上一輪**的
+結案狀態，它們**不會因為後來又開了新需求／新工單而改回去**。
+`_maybe_review_project` 一進門就有兩道門：
+
+```python
+if row["state"] in (PR_CLOSED, PR_AWAITING): return
+if store.get_setting(self.conn, "closed_at", ""): return
+```
+
+結果是：**新增的工作永遠等不到專案級結案判定**，
+結案後的改善詢問（D53）也就跟著不發生。
+
+**實測**：專案 11-25 結案（8 張工單、R-001），11-26 又確認新需求 R-002、
+開了 W-009／W-010 與 MS-003，全部做完 → **專案層級完全沒有結案判定**，
+`project_reviews.review_count` 停在 1。
+
+**決定**：
+1. **人確認新需求＝專案有新工作** → **自動重開**結案機制。
+   語意：那個「已結案」不再代表「這個專案結束了」。
+2. 另給**手動**指令 `fbf.py project reopen`（需求是在引擎外加的時候）。
+3. **重開不動歷史**：已結案的工單、`project_reviews.reason`（上一輪的
+   結案理由）都留著——那是歷史，不是錯了要清掉。
+
+**落地**：
+- `fbf_engine/engine.py`：`reopen_project_review(conn, actor, reason)`
+  （**模組層函式**，不用 Coordinator 方法——「人確認需求」走 CLI，
+  拿不到 Coordinator）。
+  清 `closed_at`／`closed_by`、`project_reviews.state` → `reviewing`、
+  `post_close_reviews.state` → `asked`（**不能刪那一列**：
+  `tasks.post_close_id` 外鍵參照它 → 刪會被擋）。
+- **收掉上一輪還開著的 post_close task**：它問的是「上一輪的工作」，
+  專案有新工作後那個時機就不對了；不收的話它會**擋住新的結案檢視**
+  （`_maybe_review_project` 看到「還有開著的 task」就停）——實測就卡在這裡。
+- `fbf.py`：`requirement confirm` 自動重開（回應含 `project_reopened`）；
+  新增 `project reopen` 子命令。
+- `tests/test_project_reopen.py`（6 項）。
+
+**連帶修掉兩個自己踩到的坑**：
+- `post_close_reviews` **不能刪**（外鍵）→ 改成重置狀態。
+- 測試裡用 `--text` 建立需求會撞 `UNIQUE constraint failed: requirements.id`
+  ——那是**測試環境**的問題（測試直接 INSERT 需求、沒走 `store.next_id`
+  → `counters` 表不同步），不是產品的。改用 `--id` 確認既有需求。
+
+**驗證（實機）**：重開 → tick → `project_review.dispatch` → PLANNER 33 秒內回報
+`project_review.complete` → 再一輪 tick → `post_close: [{review: PCR-001,
+task: T-000077}]`，提示詞 1,475 字已送達。
+
+**影響**：新增 `fbf.py project reopen`；`requirement confirm` 多回一個欄位。
+`ENGINE_VERSION` `20261126b` → `20261126c`。測試 **445 → 451 項全綠**。
+
+---
+
+## D55. 引擎版本落後 → 提醒人重連；提示詞上限從 1,500 放寬到 2,200，WI 改為**寫入時蒸餾**
+
+**問題（2026-11-26 實測發現）**：改了引擎之後，**還活著的 session 仍是舊版**
+——它的 MCP server 是啟動時那一版的程式碼 → **新增的 MCP 工具它看不到、用不了**。
+
+實測：改了引擎（新增 `fbflow_report_post_close`），session 是前天開的 →
+工具根本不存在 → 結案後的改善詢問提示詞送到了，PLANNER 卻回報不了。
+
+**重連只能由人做**（實測過）：把 `/mcp reconnect fbf-engine` 送進宿主終端
+→ 那是 bracketed paste → **斜線指令不會被當指令執行**（PID 不變）；
+宿主 CLI 也沒有「重連 MCP」的子指令。
+→ 所以引擎的責任是**把這件事講清楚**，讓 session 裡的 agent 轉告人。
+
+**決定**：
+1. **由「正在服務的 MCP server」在每次被呼叫時回報自己的引擎版本**
+   （`roles.engine_version` 記「最近一次聽到這個 session 說話時」的版本）。
+2. **引擎升級後舊 session 被判為落後** → 兩個管道提醒：
+   派工提示詞尾端 ＋ `fbflow_status` 回應（**每輪都會呼叫的工具**——
+   有些 session 是被喚醒的、不會看到派工提示詞）。
+3. **提示詞上限從 1,500 放寬到 2,200**（使用者裁決：
+   「1500 指的是字元數，那相當少，稍微放大一點也無所謂」）。
+4. **WI 改成寫入時蒸餾成摘要**（使用者裁決：
+   「WI 應該要在每次寫入後，先把已經寫入 SQLite 的，蒸餾成摘要」）。
+
+**為什麼放寬上限**：1,500 個中文字大約只有 2–3 個手機螢幕，
+要塞下「要交什麼＋怎麼交＋先前踩過的坑＋收尾規則」其實很緊——
+結果是**每加一個規則就得砍掉別人的內容**（這次為了塞進版本提醒，
+連 adjudicate 棒的核心規則都被壓到不可讀）。
+
+**為什麼 WI 要蒸餾而不是截斷**：硬截斷會把句子砍在半截
+（「988 頁的 PDF 裁切時發現記憶體爆掉，改成…」→ 讀的人看不到解法）；
+**蒸餾保留的是「第一個完整的意思」**：去開頭贅語（「我在…」「基本上」）、
+取第一個完整句、還太長才退到第一個分句並加「…」。
+**蒸餾在寫入時就做掉**（`normalize_instructions` ＋ `store_instructions` 兩道）→
+表裡存的、派工時帶的，是**同一份摘要**（只有一個真相）。
+
+**上限從來沒有真的守著**：舊的守門測試只檢查**第一張派工**（design 棒）→
+**adjudicate 棒動手前就已經 1,650 字**，超標卻沒有任何測試發現。
+現在改成**預算制**（`workflow.PROMPT_LIMIT` 單一真相來源）：
+核心段（要交什麼、怎麼交）優先佔位 → 剩下的空間才分給 WI；
+**寧可少帶一條經驗，不可讓提示詞爆掉**（爆掉＝整段被安全篩選擋下，
+角色什麼都收不到）。
+
+**實機驗證後改掉的一個設計錯誤**：原本設計是「**認領席位時**記版本」，
+實機跑 `fbf.py engine status` 才發現**兩個致命問題**：
+
+1. **重連後不會更新**——session 重連（MCP server 換成新程式碼）**不會
+   重新認領席位** → 席位上留的還是舊版號 → 引擎會**永遠**誤判它落後
+   → 一直催重連，而它早就重連完了。
+2. **放過最該提醒的那批**——版本欄位是這一版才加的 → **之前綁定的 session
+   記的是空值** → 判成「不落後」→ live 環境三個 session 的
+   `engine_version` 全是 `NULL` → **正好漏掉最舊、最需要重連的那三個**。
+
+→ 改成**由正在服務的 MCP server 每次被呼叫時回報自己這份程式碼的版本**
+（`engine.note_session_engine_version`，由 `mcp_server.call_tool` 呼叫）：
+**舊 server 報舊版號 → 判落後 → 提醒重連；
+重連後新 server 報新版號 → 不再提醒。自我修正，不需要人介入。**
+寫入要輕：先讀後寫、**只在版本不一樣時才寫**（每個工具呼叫都會走這裡）。
+
+**落地**：
+- `store.py`：`MIGRATIONS` 加 `roles.engine_version`。
+- `engine.py`：`bind_role` 記版本；`session_engine_status` 判落後；
+  **`note_session_engine_version`**（說話時回報版本）；
+  派工時接上 `engine_hint`。
+- `mcp_server.py`：`call_tool` 每次呼叫都回報版本；
+  `fbflow_status` 回應加 `engine` 欄位。
+- `platform.py`：`build_dispatch_text` 加 `engine_hint` 參數；
+  **WI 改成核心組完再回填**（原本預算是用「還沒加完的核心」算的 → 會超支）。
+- `prompts.py`：`contract_lines` 的精簡版**用合法值取代型別**
+  （`action` 原本只寫「text」，角色根本不知道能填 close／rework／review）。
+- `workflow.py`：`PROMPT_LIMIT` ＝ 2,200；`distill_instruction_text`；
+  `allowed_values_of`；`SESSION_IDLE_RULE` 精簡（148 → 118 字）。
+- 測試：`tests/test_engine_version.py`（11 項）、`tests/test_prompt_budget.py`
+  （14 項＋16 個 subtest，每一棒在最壞情境下都不超上限）、
+  `tests/test_mcp_server.py` 新增 `TestEngineVersionReporting`（5 項，
+  含「版本回報不造成寫入負擔」）。
+
+**影響**：`ENGINE_VERSION` `20261126c` → `20261126d`。
+測試 **451 → 482 項全綠**。派工提示詞組成改變（瘦身＋合法值＋WI 蒸餾），
+**所有 session 都要重連**才吃得到新格式。
+
+**實機狀況（2026-11-26 14:00）**：
+- live 專案「客戶目錄分析」三個 session 的 `engine_version` 都是 `NULL`
+  → 正是上面第 2 點講的「放過最該提醒的那批」。改完後實測：
+  填入舊版號 → **三個全部判成落後**、提醒正確出現。
+- 兩個 Nov 25 啟動的舊 MCP server（pid 25039、24954）仍活著 →
+  它們的 session 需要人重連才吃得到新工具。
+- resident coordinator 持有租約 `fbf-935-…-20261126c` → **新版進程啟動時
+  會依既有的租約接管機制（`_holder_is_older`）強制搶回**，
+  所以新版一上線就會接手派工，不必手動停舊行程。
+
+---
+
+## D56. 收合提醒改走**官方斜線指令**（逐字輸入），不再貼提示詞
+
+**決策**（使用者裁決 2026-11-26）：收合派工在**宿主終端**那一路送
+**斜線指令本體**（`reset` → `/clear`、`compact` → `/compact`），
+走**逐字輸入**（不帶 `--enter` → 文字逐字寫進 PTY → 補一個 Enter）。
+
+**為什麼**（實機查證，不是推論）：
+
+1. 宿主 CLI 的 `terminal send` **帶 `--enter`** → 對認得的 agent 走
+   **bracketed paste** → 斜線指令**不會被當指令執行**，只是訊息第一行；
+   agent 也會回「`/compact` 是 CLI 內建指令，我無法代為執行」。
+   → 引擎每半小時問一次、session 回一句「我做不到」，**上下文完全沒收掉**。
+2. **不帶 `--enter`** → 文字**逐字寫進 PTY**（等於人在打字）→ 補 Enter →
+   **宿主真的執行那條指令**（實測：輸入框出現 `/compact`、補完選單開著、
+   Enter 後命令被送出；agent 忙的時候命令會**排隊**）。
+3. 官方文件：命令**只在訊息開頭被識別** → payload 必須是**單獨一行、
+   只有指令**。
+
+**中間走過的彎（已否決）**：先把提示詞改成「觸發 auto compact 自動壓縮上下文」
+讓 agent 自己觸發。使用者實測：**auto compact 行**、**「觸發 clear」不行**
+（agent 回「可以清」但**實際沒清**）。→ 最終走官方指令本體。
+
+**連帶的改動**：
+
+- `hostterm.send()`：新增 `verbatim` 參數 → **兩段式**（逐字寫文字、
+  再逐字送 `\r`）；送出後沒有 agent 回合 → 一律回 `submitted`。
+- `platform.send_hostterm()`／`send_to_session()`：往下一層傳 `verbatim`。
+- `engine._nudge_compact()`：**宿主終端**的 payload 改成**指令本體**；
+  沒有逐字輸入能力的通道（OpenCode 原生）仍送提示詞。
+- `engine._flush_outbox()`：`kind == 'compact'` → **逐字送出**，
+  且**不做回執核對**（指令沒有 agent 回覆，查不到回執會被一直重送
+  → 每 30 秒重壓一次）。送出即視為送達。
+- `engine._enqueue_outbox()`：`compact` 類**不加收尾規則**
+  （多一行說明，斜線指令就失效了）。
+- `compact.prompt_text()`：降為「沒有逐字輸入能力時」才用的提示詞。
+
+**影響**：`ENGINE_VERSION` `20261126e` → `20261126f`。
+測試 **483 → 485 項全綠**（新增守門：宿主 handle 的 payload 就是指令本體、
+且走逐字輸入）。
+
+---
+
+## D57. 派工閘門：**一張一張派，要接單的 session 閒置了才能派**
+
+**決策**（使用者裁決 2026-11-27）：「修改原來 MCP 派工的機制，
+一張一張派，要接單的 SESSION 狀態 閒置了才能派。」
+
+**理由（使用者原話）**：「要不然一張三個小時的工單拆成六張，你一次派下去，
+SESSION 也是一次做完，**拆單變成沒有意義**。」
+
+**原本的行為**：閘門只擋在**送出層**（一趟 tick 只插一則提示詞，
+其餘排在 outbox 等著）→ 單子還是會**積在 session 手上**。
+live 實測：PLANNER 同一個 session 上同時掛著
+「專案結案審」＋「W-014 驗收方式設計」兩張單。
+
+**現在的行為**：閘門前移到**建單層**——
+`engine._seat_is_free(role, session_id)` 問兩件事：
+
+1. **正本**：這個 session 手上沒有開著的 task（有一張在做 → 不是閒置）。
+2. **宿主**：宿主說它現在不是在忙（`hostterm.presence_of_handle`）。
+
+**閒置怎麼判**：宿主 CLI 的 `agent list --json` 直接說這個 agent
+`working`（正在跑回合）／`done`（收工了）→ 那是**最準**的訊號。
+**查不到就不擋**（`unknown`）：沒有證據說它忙，擋了只會卡死。
+
+**連帶的改動**：
+
+- `hostterm.presence_of_handle()`：**修好**——它原本呼叫 `_BUSY_STATES` 等
+  常數，但那些常數**從來沒定義過**（一呼叫就 `NameError`），
+  所以這個函式一直是壞的、從來沒被用到。
+- `engine._pick_session()` → 拆成 `_seat_candidates()`／`_pick_session()`
+  （有沒有席位）＋ **`_pick_free_session()`**（能不能接單）。
+- **所有派工出口**改走 `_pick_free_session()`：工單各棒、ISSUE、
+  分解、需求拷問、專案結案審、里程碑檢視、結案後復盤。
+- **延後 ≠ 丟掉**：沒派出去的那張單**不建 task**，留在正本裡等下一趟 tick；
+  journal 記 `dispatch.deferred`（同一張單同一個狀態只記一次），
+  tick 報告多一個 `deferred_dispatch` 欄位。
+- **席位忙 ≠ 沒人接手**：忙的時候**不**報 `dispatch.no_seat`
+  （那會叫不該叫的人去開 session）。
+- **過期的結案審單不能佔死席位**：開新工單時收掉還開著的
+  「專案結案檢視」單（它的前提「都結案了」已不成立），
+  否則 PLANNER 的席位被佔住 → 後面所有該 PLANNER 做的棒都派不出去。
+- **延後派工的說明要留得住**：逾時重派被延後時，說明先存進
+  `settings`（`pending_note:work:W-xxx`），補派那一棒要帶上——
+  資訊不因為延後而遺失。
+
+**影響**：`ENGINE_VERSION` `20261126f` → `20261127a`。
+測試 **485 → 499 項全綠**（新增 `tests/test_dispatch_idle.py` 14 項）。
+另有 9 項既有測試改成新規則的語意（舊斷言允許「同一個 session
+同時接工單單＋ISSUE 單」），並修正測試裡一個**存錯符號**的 bug
+（存 `presence_of` 卻還原到 `presence_detail` → 無限遞迴）。
+
+---
+
+## D58. 收合提醒不再無效重複；席位的 agent 由宿主說了算（`20261127b`）
+
+**使用者回報（2026-11-27）**：「我看到你還在送 /compact」，
+並補充：「一定是要 session 閒置**同時**沒有任何待派給他的工作，才能 clear 或是 compact」。
+
+**查到三件事**：
+
+1. **無效重複**：live 實測 W1 在 05:47／06:17／06:47／07:17／07:48 被問了**五次**，
+   而它自 11-26 16:46 之後**根本沒交過件** → session 回
+   「Not enough messages to compact」→ 引擎 30 分鐘後又問一次。
+   **原因**：引擎只認得「上次要求收合」的時間，不知道「它收合之後有沒有再做事」。
+2. **席位 agent 認錯**：W1 的 `roles.agent` 記成 **`opencode`**，
+   但它是宿主終端裡的 **Claude Code**（宿主說 `claude`）→
+   引擎拿錯的通道去查它的對話紀錄 → **收合紀錄讀不到** → 更加確定「沒收過」。
+   PLANNER 的 `claude-code` 也沒被 `compact.inspect_session` 認（它只認 `claude`）。
+3. **閒置條件本來就對**：`engine._seat_is_idle` 已經同時擋「手上還有單」
+   與「還有單等這個角色、還沒有人做」→ **待派給他的工作也擋**。
+   （live 12:03 那次收合是合法的：W1 11:52 交完件、沒有待派的工作。）
+
+**改法**：
+
+- `engine._nudge_compact()`：新增條件——**自上次收合之後，這個 session 交過件嗎**。
+  交過、而且交件**早於**上次收合 → 自那次之後它就沒累積任何對話 → **不再問**
+  （這就是那五次無效重複的根因）。
+  ⚠️ **從沒交過件的 session 不跳過**：那種可能只是在跟人閒聊（閒聊也會撐大上下文）。
+- `engine.bind_role()`：**席位是宿主終端 → agent 由宿主說了算**
+  （新增 `_host_agent_of()`）→ session 自報錯了也不會記錯。
+- `compact.inspect_session()`：`claude-code` 與 `claude` 視為同一種 agent。
+- live DB：三個席位的 `agent` 修正為宿主說的值（PLANNER／WORKER → `claude`）。
+
+**影響**：`ENGINE_VERSION` `20261127a` → `20261127b`。
+測試 **499 → 508 項全綠**（`tests/test_compact_nudge.py` ＋6 項、
+`tests/test_dispatch_idle.py` ＋3 項）。
+
+**live 驗證**（live DB 副本＋只讀不送的假宿主 CLI）：同一趟 tick
+**沒有送出任何 /compact**（修正前會再送一次）。
+
+---
+
+## D59. 巡檢補上「連續重派卻沒交件」→ 直接說出該呼叫哪個工具、哪裡看 deny（`20261127c`）
+
+**起因**：使用者回報 PLANNER 的 `fbflow_report_project_review` 被 deny 規則擋住。
+把 deny 拿掉之後（本輪另一項修改）還剩一個問題：
+**引擎自己看不出來「交不回去」這件事**——它只會寫一句「逾時重派」。
+
+**live 實測（正本副本）**：`PRJ-001`（專案結案檢視）**被連續收掉重派 18 次**，
+`T-000079`～`T-000116` 一連串 `cancelled`，
+從 11-26 15:56 到 11-27 10:10 每小時準時被收一次——
+**一次都沒交件**。人看到的是「逾時重派」，看不到真正的原因。
+
+**新巡檢題**（`health_check()` 第 4 段，code=`redispatch_no_submit`）：
+**自這張單上一次真的交件之後，被收掉重派 ≥ 3 次** → 報一個問題，
+訊息裡直接給出：
+
+1. **該呼叫哪個 MCP 工具**（含簽名）——`REPORT_TOOL_BY_KIND` 對照表
+   （照 `mcp_server.py` 的工具定義寫，兩邊不一致就會教錯人）；
+2. **task_id**（角色才知道要回報哪一張單）；
+3. **去哪裡看 deny**：專案層 `.claude/settings.local.json` 的 `permissions.deny`
+   與 `~/.claude/settings.json` 的 allow 清單（**deny 永遠蓋過 allow**）；
+   也提醒「可能是這個 session 根本沒收到提示詞」。
+
+**關鍵判準：「交件」以 journal／submissions 的紀錄為準**。
+
+- `project_reviews.review_count` 是在**派工**時累加的（`engine._maybe_review_project`），
+  **不是交件次數**——實測 `review_count=21` 代表「派了 21 輪」。
+  拿它當依據會**整個誤判**（以為交過 21 次 → 不報問題）。
+- 真正對應「交件」的紀錄：`submission.create`（工單／ISSUE）、
+  `milestone.review`、`project_review.{complete,add_work,await_human}`、
+  `post_close.answered`。
+  ⚠️ `project_review.dispatch`（引擎派的）與 `project_review.reopen`（引擎重開的）
+  **不算交件**。
+
+**影響**：`ENGINE_VERSION` `20261127b` → `20261127c`。
+測試 **508 → 516 項全綠**（新增 `tests/test_health_redispatch.py` 8 項）。
+
+**live 驗證**（正本副本）：正確抓到 `PRJ-001`（18 次連續重派、零交件），
+訊息指名 `fbflow_report_project_review` 與 `task_id=T-000117`。
+
+---
+
+## D60. 喚醒（提示下一步）延到閒置 30 分鐘；逾時收掉重派跟著延到 60 分鐘（`20261128a`）
+
+**使用者裁決（2026-11-28）**：「SESSION 呆滯 提示下一步的時間 延長到30分鐘」。
+
+「提示下一步」＝**喚醒**（不是收合）：喚醒的訊息會告訴角色
+「現在輪到誰做、這張單、這一棒要交什麼」。
+
+**live 實測（改之前）**：`wakeup.send` 累積 **120 筆**，
+同一棒最多被喚醒 3 次、**間隔 10 分鐘**（例：`T-000115` 09:30／09:40／09:51，
+`T-000116` 10:31／10:41／10:51，`T-000117` 11:31／11:41／12:02）。
+第一個門檻只有 10 分鐘 → 閒置中的 session 被很快吵到。
+
+**改法**：
+
+- `WAKE_UP_SECONDS`：10 分 → **30 分**（使用者要求）。
+- `ROLE_STALL_SECONDS`：30 分 → **60 分**（**連帶的必要改動**，見下）。
+
+**為什麼逾時收掉也要跟著延**：兩者**共用同一個計時基準**
+（`_activity_baseline`＝正本的最後活動時間與宿主的最後活動時間取較晚者），
+而且 `tick()` 裡**喚醒排在收掉之前**（`engine.py:1503-1504`）。
+門檻若一樣 → 兩件事在**同一分鐘**發生：
+引擎一邊喊「現在輪到你了」，一邊把那棒收掉重派 →
+角色同時收到**催促＋全新派工**兩則訊息（更吵），
+而且「喚醒」的存在意義（**在放棄之前先推一把**）直接消失。
+現在留 **30 分鐘的差距**：閒置 30 分鐘先推一把，60 分鐘才真的放棄。
+
+**重複催促的間隔沒動**（`WAKE_UP_REPEAT_SECONDS` 仍是 10 分鐘）——
+那是「**已經開始催之後**」的間隔，不是「閒置多久才開始催」。
+所以現在的節奏是：**閒置 30 分鐘 → 第 1 次；之後每 10 分鐘再推一次，最多 3 次；
+60 分鐘時引擎放棄那一棒、收掉重派。**
+
+**影響**：`ENGINE_VERSION` `20261127c` → `20261128a`。
+測試 **516 → 521 項全綠**（新增 `tests/test_wakeup_timing.py` 5 項）。
+
+**連帶修正 4 項既有測試**：它們把舊門檻寫死成「20／40／45／80 分鐘」，
+門檻一改就紅。**改成引用引擎常數**（`engine.WAKE_UP_SECONDS`／`engine.ROLE_STALL_SECONDS`）
+→ 日後再調門檻不會莫名其妙紅掉。
+順手把 `test_idle_is_still_woken_up_and_cancelled` 補成**同時斷言**
+「喚醒了但還沒到收掉門檻 → 那一棒必須留著」——這正是新門檻要守住的不變條件。
+
+---
+
+## D61. 專案代碼成為生命週期的錨點：每一輪專案一個代碼（`20261128b`）
+
+**使用者裁決（2026-11-28）**：
+「每一次新專案或專案重啟，要給一個新專案代碼，以專案代碼來控管這個專案的生命週期，
+而不是以專案名稱。」
+
+追問「哪些動作算專案重啟」後，裁決是：
+1. **走目前專案建立流程** → 一個新專案代碼。
+2. **專案已結案**（不管是不是復盤完了）→ **只要開新工單，就視為新專案** → 新代碼。
+
+**為什麼要改**（這是上一輪查出來的問題的根因）：
+「這個專案是誰」當時有**三套並存的識別**——
+
+| 識別 | 位置 | live 值 | 生命週期 |
+|---|---|---|---|
+| 專案名稱 | `settings.name` | 客戶目錄分析 | join 時寫一次，永不變 |
+| 專案代碼 | `settings.project_code` | `PRJ-HG53U6` | join 時產生一次，**之後永不變** |
+| 結案審 ID | `PROJECT_REVIEW_ID`（寫死） | `PRJ-001` | 永不變，用 `version` 當輪次（已累積到 24） |
+| 結案後詢問 ID | `POST_CLOSE_REVIEW_ID`（寫死） | `PCR-001` | 同上 |
+
+**專案代碼早就存在**（`project.py:generate_code()` 產生 `PRJ-XXXXXX`），
+但它**只被拿來顯示**，從不參與任何生命週期判斷；真正控管生命週期的是**寫死的 ID**。
+結果（2026-11-27 live 實測）：
+
+- **復盤產出跨輪累積、從不清空**：`engine_improvements` 9 筆，
+  同一件事（message_id／handoff／solutions）記了 **3 次**。
+- **復盤的輸入也不分輪**：`rejection_log` 取用是 `ORDER BY id DESC LIMIT 30`
+  （**歷史上全部**退件）→ PLANNER 每一輪都在重講上一輪的故事，
+  還漏掉那一輪真正該反思的退件（11-27 那輪的 4 筆 `selection.missing` 一筆沒提）。
+
+**改法**：
+
+1. **新增 `project_codes` 表**（正本）：`code`／`seq`／`state`／`reason`／
+   `created_at`／`closed_at` → 這個專案開過幾輪查得到。
+2. **專案代碼升級成生命週期的錨點**：
+   - `project_reviews.id` ＝**當前專案代碼**（取代寫死的 `PRJ-001`）；
+   - `post_close_reviews.id` ＝`PCR-<同一碼>`；
+   - → 復盤產出（`engine_improvements`／`skill_improvements`／
+     `new_skill_requests`）**自動分輪**，不會再累積重複。
+3. **發新代碼的時機**：`engine.start_new_project()`。
+   - `create_work()`：**所有**開單路徑的收口 → 專案已結案就發新代碼
+     （**在建立這張工單之前**換 → 那張工單記新代碼）。
+   - `fbf.py project reopen`：手動開新專案。
+   - `fbf.py requirement confirm`：**不發**（觸發點是開新工單，不是確認需求）
+     → 只記 `project.work_pending`，回應新增 `new_project_on_next_work` 欄位。
+4. **復盤的輸入分輪**：`_project_review_summary()` 的退件只取
+   「當前代碼建立時間之後」的。
+5. **工單也掛代碼**（`works.project_code`）：可查「哪一輪開了哪些工單」，
+   **不清舊的**（使用者裁決）。
+6. **舊正本遷移**：`project.ensure_rows()` 把寫死那個 `PRJ-001` 那一列的
+   **狀態補登**到第一代專案代碼上（否則舊專案會看起來「從來沒結案過」），
+   **舊的那一列留著**當歷史。
+7. **查得到**：`fbf.py project codes`（列出歷代代碼＋每代幾張工單）、
+   `fbf.py review improvements` 帶 `project_codes`、
+   儀表板顯示當前代碼。
+
+**影響**：`ENGINE_VERSION` `20261128a` → `20261128b`。
+測試 **525 → 527 項全綠**（`tests/test_project_reopen.py` 重寫為 12 項：
+每輪新代碼、工單記新代碼、舊代碼封存、歷史保留、復盤產出分輪、
+復盤輸入分輪、確認需求不換碼、手動 reopen 換碼、舊正本遷移）。
+
+**live 清理**（使用者裁決「清掉舊的復盤紀錄重來」）：
+備份後清掉 `engine_improvements`（9 筆）／`skill_improvements`（3 筆）／
+`new_skill_requests`（1 筆）——那些是寫死 ID 時代的產出，已分不清是哪一輪的。
+
+---
+
+## D62. 「門檻不得降低」多了一條出路：`threshold approve`（人的通道）（`20261128d`）
+
+**規格怎麼說**：規格第 5 節要求「修改驗收方式時不得降低門檻」，
+第 11 節的人類 CLI 清單是 `init`／`requirement confirm`／`engine status`／
+`engine tick --once`／`awaiting list`／`awaiting resolve`／`project close`——
+**沒有任何核准門檻修訂的入口**。
+
+**為什麼必須改**：這條規則本身是對的（防止角色自己把驗收標準放水），
+但它對**結構性不可達**的門檻沒有出路。live 實例（11-28～11-30）：
+macOS TCC 擋掉 launchd agent 讀 `~/Documents` → W-004 的 AC-01／AC-05
+要求「三行證據必須來自同一個 launchd instance」→ **在這台機器永遠過不了**。
+角色不能改（規則擋）、不改又過不了（門檻擋）→ 這張單在
+`adjudicate` ＋`awaiting_human` 掛了 14 個小時。
+
+**怎麼改**：新增人類 CLI `fbf.py threshold approve --work W-00X --check AC-01
+--reason "<為什麼不可達>"`，寫進新表 `threshold_approvals`；
+守衛與寫入層（`workflow._guard_acceptance`／`apply_stage`）遇到
+「有人的核准」的 check 就放行那一次修訂。四個邊界：
+**用掉就失效**（一次核准只放行一次）、只影響**那張單的那幾條 check**、
+要有原因並寫 journal、**角色不能自己核准**。
+退件說明（`check.threshold_lowered`）另外附上**可複製的命令**
+（含工單 ID 與 check id）——以前只丟缺口代碼，角色只會一直回報「做不到」。
+
+**為什麼走人的通道而不是 MCP 工具**：角色的動作不能自己核准自己要的放寬，
+否則這條規則形同虛設。跟 `requirement confirm` 是同一個理由。
+
+**影響**：`ENGINE_VERSION` `20261128c` → `20261128d`；
+新增 CLI 子命令一組（§11 清單已同步記錄於 `fbf.py` 檔頭）；
+新增守門測試 `tests/test_threshold_approval.py`（12 項）；
+spec 補一節「門檻不得降低：唯一的出路是『人已核准的修訂』」＋ 守門測試釘住。
+
+---
+
+## D63. 延後派工時的退件理由要存進正本；巡檢要判斷 `depends_on`（`20261128d`）
+
+**規格怎麼說**：規格沒有明文寫「席位忙時這一棒要帶的說明怎麼處理」，
+也沒有寫「健康巡檢怎麼判斷停滯」。實作原本是這樣：
+`_stash_pending_note` 只用在**逾時重派**那一路，
+**退件重派**那一路沒有存 → 資訊在延後中遺失。
+
+**為什麼必須改**（兩處都是 live 實測）：
+
+1. **退件理由消失**：席位正忙 → `_create_task_for_state` 建不出 task →
+   退件理由（當場傳進去的參數）跟著那一棒消失 → 角色下一次拿到的是
+   一句沒頭沒尾的提示詞 → 它交出同樣的東西再被退一次 → 白繞一圈。
+   （live 11-28：PLANNER 為此花 7 分鐘讀引擎原始碼 debug。）
+2. **巡檢說謊**：健康巡檢把「在等前置工單」報成「停滯、可能 session 關了」
+   → 人會照著錯的方向去查。（live 11-30：W-008 停在 backlog 被誤報 45 分鐘，
+   真相只是它等 W-007 結案。）
+   順帶「這一棒輪到 ?」——backlog 的單 `assigned_role` 是 NULL，
+   要**從狀態算出來**（下一棒＝解法設計＝THINKER）。
+
+**怎麼改**：退件重派派不出去時把理由存進正本（補上與逾時重派同一套機制）；
+健康巡檢新增 `depends_on` 判斷（前置沒結案 → 不是停滯 → 不報，
+前置自己的問題由它自己那一筆回報），並改用 `_role_of_work(state)` 取角色。
+
+**影響**：`ENGINE_VERSION` `20261128c` → `20261128d`；
+新增守門測試 `tests/test_deferred_dispatch.py`（4 項）；
+spec 補一節「延後派工時，資訊不能遺失；巡檢不能說謊」＋ 守門測試釘住。
+
+---
+
+## D64. 派工提示詞要指路「驗收條件在哪」，不然自檢等於沒有目標（`20261128e`）
+
+**規格怎麼說**：規格要求角色「照 PLANNER 設計好的驗收方式自檢」，
+也要求派工提示詞帶交件清單；但**沒有寫「驗收方式在哪」**，
+派工提示詞只指路了 `contract`→`field_specs`（交件欄位的規格）。
+
+**為什麼必須改**（2026-11-30 live 實測）：
+
+WORKER 照 **W-005**（已被取代）的驗收條件施工了一個多小時——
+它的實作完全符合 W-005 的門檻（狀態詞彙 `pending/running/done/error`、
+`POST /api/lamp-designs` 回 200、欄位名 `id`/`index`/`asset_url`、單數 `model`）。
+但需求澄清後 PLANNER 開了 **W-007**，驗收條件改照 SPEC §6
+（`queued/running/ready/failed`、回 202、欄位名 `conceptId`/`slot`/`imageUrl`、
+`models` 清單、`modelJobId`＋`glbUrl`、multipart 收圖）→ **差十幾處**。
+
+**根因不是角色不認真，是它沒有對照的對象**：
+派工提示詞叫它「照驗收方式自檢」，卻沒說驗收方式在 `fbflow_read` 的哪裡；
+角色手上的舊契約（W-005 的）已經是一份完整、自洽、它也通過的規格。
+→ 它照舊契約交件，**差異要等到驗收（PLANNER 那棒）才會爆**，一整輪施工要重做。
+
+**怎麼改**：
+1. 派工提示詞的指路行補上兩個鍵：`work`→`content`（這張單的施工契約）、
+   `checks`（PLANNER 設計的驗收條件）。
+2. 施工棒的方法提醒改成「照 `checks` 的門檻逐條對」——自檢要有對象。
+
+**為什麼不改守衛**：驗收條件本來就在正本裡（`checks` 表），
+缺的是**指路**，不是規則；門檻一個字沒動。
+**為什麼不改取代流程**：取代本身是對的（需求變了 → 開新單），
+要補的是角色換單後能立刻知道「契約換了，照新的對」。
+
+**影響**：`ENGINE_VERSION` `20261128d` → `20261128e`；
+守門測試釘在 `tests/test_prompt_thin.py`（2 項）；
+spec 第 1 節補一句「派工提示詞要指路驗收條件在哪」。

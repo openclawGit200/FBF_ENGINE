@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -125,9 +126,10 @@ class TestInstallerConfig(unittest.TestCase):
         self.assertIn("fbflow_register", initialize["result"]["instructions"])
         tools = json.loads(lines[1])
         names = [t["name"] for t in tools["result"]["tools"]]
-        # 12 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
-        # ＋ `fbflow_work_supersede`（需求變了 → 開新工單、舊單標成已取代）。
-        self.assertEqual(len(names), 12, "工具數不對：%s" % names)
+        # 13 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
+        # ＋ `fbflow_work_supersede`（需求變了 → 開新工單、舊單標成已取代）
+        # ＋ `fbflow_report_post_close`（結案後問要不要產生改善意見或新 SKILL）。
+        self.assertEqual(len(names), 15, "工具數不對：%s" % names)
         self.assertIn("fbflow_status", names)
 
     def test_cross_host_install_requires_the_target_python(self):
@@ -410,15 +412,17 @@ class TestCliEndToEnd(unittest.TestCase):
             "session_uuid": uuids[THINKER],
             "payload": {
                 "solutions": [
-                    {"subagent_context_id": "c1", "approach": "甲", "cost": "低",
-                     "change_scope": "小", "effort": "少", "risk": "低",
+                    {"priority": "fastest", "subagent_context_id": "c1", "approach": "甲",
+                     "cost": "低", "change_scope": "小", "effort": "少", "risk": "低",
                      "verifiable_by": "跑測試", "reuses": "無"},
-                    {"subagent_context_id": "c2", "approach": "乙", "cost": "高",
-                     "change_scope": "大", "effort": "多", "risk": "中",
+                    {"priority": "best", "subagent_context_id": "c2", "approach": "乙",
+                     "cost": "高", "change_scope": "大", "effort": "多", "risk": "中",
                      "verifiable_by": "跑測試", "reuses": "無"},
                 ],
                 "design_note": "兩案比較",
-                "handoff": {"ROLE": "THINKER"},
+                "handoff": dict({"ROLE": "THINKER"},
+                                **{field: "none" for field in workflow.HANDOFF_FIELDS
+                                   if field != "ROLE"}),
             }}, THINKER)
         self.assertTrue(result["ok"], result)
         coordinator.tick()
@@ -547,6 +551,49 @@ class TestCliEndToEnd(unittest.TestCase):
         self.assertTrue(out["ok"], out)
         self.assertIn("opencode_endpoint", out)
         self.assertTrue(out["warnings"], "應該有關於派工的提示")
+
+    def test_engine_status_shows_which_sessions_are_outdated(self):
+        """**人要知道哪個 session 還在用舊版引擎**——才知道要重連誰。
+
+        這是 `engine status` 存在的理由之一：
+        引擎改了，session 還是舊版 → 新工具用不了 → **要人重連**。
+        光看「派工有沒有卡住」看不出這件事。
+        """
+        self.cli("init")
+        self.cli("role", "add", "--role", "PLANNER", "--short-name", "P9")
+        self.cli("session", "bind", "--session-id", "ses_old",
+                 "--role", "PLANNER", "--short-name", "P9")
+        code, out = self.cli("engine", "status")
+        self.assertTrue(out["ok"], out)
+        self.assertIn("engine", out, "engine status 沒帶引擎版本資訊")
+        self.assertEqual(out["engine"]["current_version"], engine.ENGINE_VERSION)
+        rows = out["engine"]["sessions"]
+        self.assertTrue(rows, "沒列出任何 session 的引擎版本")
+        target = [r for r in rows if r["session_id"] == "ses_old"]
+        self.assertTrue(target, "ses_old 不在清單裡")
+        self.assertFalse(target[0]["stale"],
+                         "剛綁定的 session 不該被判成落後")
+
+    def test_engine_status_flags_an_outdated_session(self):
+        """**引擎升級後** → 舊 session 被標成落後，並附上該怎麼辦。"""
+        self.cli("init")
+        self.cli("role", "add", "--role", "PLANNER", "--short-name", "P9")
+        self.cli("session", "bind", "--session-id", "ses_old",
+                 "--role", "PLANNER", "--short-name", "P9")
+        # 模擬「引擎升級了，但 session 還是舊的」。
+        conn = sqlite3.connect(os.path.join(self.project, "fbf_engine.db"))
+        try:
+            conn.execute("UPDATE roles SET engine_version = '20261101a'")
+            conn.commit()
+        finally:
+            conn.close()
+        code, out = self.cli("engine", "status")
+        self.assertTrue(out["ok"], out)
+        target = [r for r in out["engine"]["sessions"]
+                  if r["session_id"] == "ses_old"][0]
+        self.assertTrue(target["stale"], "舊 session 沒被判成落後")
+        self.assertIn("/mcp reconnect", target["hint"],
+                      "落後卻沒說怎麼辦 → 人會不知道要做什麼")
 
     def test_seat_can_be_released_so_a_new_session_takes_over(self):
         """席位被一個中斷的 session 占住 → 人能釋放 → 新的 session 接管。

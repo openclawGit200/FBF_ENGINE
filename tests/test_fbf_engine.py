@@ -155,6 +155,26 @@ class Harness(unittest.TestCase):
             args.append(stage)
         return self.conn.execute(sql + " ORDER BY created_at DESC LIMIT 1", args).fetchone()
 
+    def detach_mother_work(self, work_id="W-001"):
+        """**讓母單不要佔住席位**（ISSUE 測試用）。
+
+        ISSUE 的依附工單只是「讓 ISSUE 有個對象」用的，它不該跟 ISSUE
+        搶同一個 session 的席位。
+
+        為什麼需要這個（2026-11-27 使用者裁決「一張一張派」）：
+        派工閘門＝**席位上已有開著的單 → 不再派下一張給它**。
+        母單若照跑，它會先佔住 THINKER → ISSUE 的解法設計棒就派不出去
+        （以前的測試可以讓同一個 session 同時接「工單單＋ISSUE 單」，
+        現在不行了——要先把手上那張做完）。
+        """
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE tasks SET status = 'cancelled', updated_at = ?"
+                " WHERE work_id = ? AND status = 'open'", (store.now(), work_id))
+            self.conn.execute(
+                "UPDATE works SET awaiting_human = 1, awaiting_reason = 'test-detached'"
+                " WHERE id = ?", (work_id,))
+
     def submit(self, stage, payload, session_id, work_id="W-001", message_id=""):
         """提交 → 跑一趟 tick。回傳 (提交結果, tick 報告)。
 
@@ -178,10 +198,10 @@ class Harness(unittest.TestCase):
     def design_payload(self, contexts=("ctx-a", "ctx-b"), **over):
         payload = {
             "solutions": [
-                {"subagent_context_id": contexts[0], "approach": "做法甲",
+                {"priority": "fastest", "subagent_context_id": contexts[0], "approach": "做法甲",
                  "cost": "低", "change_scope": "小", "effort": "少",
                  "risk": "低", "verifiable_by": "跑測試", "reuses": "無"},
-                {"subagent_context_id": contexts[1], "approach": "做法乙",
+                {"priority": "best", "subagent_context_id": contexts[1], "approach": "做法乙",
                  "cost": "高", "change_scope": "大", "effort": "多",
                  "risk": "中", "verifiable_by": "跑測試", "reuses": "無"},
             ],
@@ -195,10 +215,10 @@ class Harness(unittest.TestCase):
         """重工解法設計中：兩個獨立 SUBAGENT 的案子 ＋ 重工方案。"""
         payload = {
             "solutions": [
-                {"subagent_context_id": contexts[0], "approach": "重工做法甲",
+                {"priority": "fastest", "subagent_context_id": contexts[0], "approach": "重工做法甲",
                  "cost": "低", "change_scope": "小", "effort": "少",
                  "risk": "低", "verifiable_by": "跑測試", "reuses": "無"},
-                {"subagent_context_id": contexts[1], "approach": "重工做法乙",
+                {"priority": "best", "subagent_context_id": contexts[1], "approach": "重工做法乙",
                  "cost": "高", "change_scope": "大", "effort": "多",
                  "risk": "中", "verifiable_by": "跑測試", "reuses": "無"},
             ],
@@ -265,9 +285,11 @@ class Harness(unittest.TestCase):
         return payload
 
     def verify_payload(self, status="PASS", **over):
+        path = os.path.join(self.tmp, "out.txt")
+        size, digest = store.file_fingerprint(path)
         payload = {
             "results": [{"id": "AC-01", "status": status, "reason": "符合",
-                         "evidence": {"path": "out.txt"}}],
+                         "evidence": {"path": "out.txt", "size": size, "sha256": digest}}],
             "cases_ran": 3,
             "handoff": HANDOFF,
         }
@@ -394,11 +416,12 @@ class TestStateMachine(Harness):
             (workflow.STAGE_GRILL,)).fetchone()["n"]
         self.assertEqual(n, 0, "已確認需求的專案不派 GRILL")
 
-    def test_decompose_closed_when_first_work_created(self):
-        """第 3 段守衛：工单一建出來，engine 自己收掉 decompose task。
+    def test_decompose_stays_open_until_planner_explicitly_completes(self):
+        """**裁決（2026-11-28）**：建出第一張工單**不**自動收掉 decompose。
 
-        這測的是引擎自動收尾（`_dispatch_decompose` 看到 works > 0），
-        不是人手關——同 `REWORK_BUILD` 那條教訓：兩邊照同一個錯寫，測試全綠。
+        拆單要等 **PLANNER 明確提交完成**（`fbflow_decompose_complete`），
+        引擎核對「每個已確認需求都有工單」才放行——
+        不是「看到有工單就算拆完」（那會漏掉別的需求沒拆）。
         """
         # setUp 已種 R-001 已確認 → tick 派 decompose（沒有 grill）
         self.coordinator.tick()
@@ -410,18 +433,51 @@ class TestStateMachine(Harness):
         # PLANNER 用 fbflow_work_create 建出第一張工單（走真的建單路徑）
         self.coordinator.create_work("測試工單", "R-001", "把東西做出來",
                                      [{"name": "out.txt"}])
-        # engine 下一趟 tick 自己收 decompose
+        # **不會自動收**：拆單棒要等 PLANNER 自己說「拆完了」
         self.coordinator.tick()
         row = self.conn.execute(
             "SELECT status FROM tasks WHERE id = ?", (dec["id"],)).fetchone()
+        self.assertEqual(row["status"], "open",
+                         "建了工單還不代表拆完 → decompose 應保持開著")
+        # PLANNER 明確提交完成 → 引擎核對覆蓋 → 收掉
+        self.coordinator.complete_decompose(dec["id"], dec["assigned_session"])
+        row = self.conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (dec["id"],)).fetchone()
         self.assertEqual(row["status"], "done",
-                         "第一張工單建出後 engine 應自己收 decompose")
+                         "PLANNER 明確提交完成後應收掉 decompose")
         # 不重派
         self.coordinator.tick()
         n = self.conn.execute(
             "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
             (workflow.STAGE_DECOMPOSE,)).fetchone()["n"]
-        self.assertEqual(n, 0, "已有工單 → 不得再派 decompose")
+        self.assertEqual(n, 0, "已完成 → 不得再派 decompose")
+
+    def test_decompose_complete_refuses_while_a_requirement_has_no_work(self):
+        """**覆蓋核對**：還有已確認需求沒建工單 → 拒絕收掉；補齊才放行。"""
+        self.coordinator.tick()
+        dec = self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_DECOMPOSE,)).fetchone()
+        self.assertIsNotNone(dec, "應派 decompose")
+        # 多一條已確認需求 R-002（還沒工單）
+        self.conn.execute(
+            "INSERT INTO requirements(id, text, success_criterion, confirmed_at,"
+            " created_at) VALUES ('R-002', ?, ?, ?, ?)",
+            ("做出第二個產物", "產物存在", store.now(), store.now()))
+        self.coordinator.create_work("測試工單", "R-001", "把東西做出來",
+                                     [{"name": "out.txt"}])
+        with self.assertRaises(ValueError):
+            self.coordinator.complete_decompose(dec["id"], dec["assigned_session"])
+        row = self.conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (dec["id"],)).fetchone()
+        self.assertEqual(row["status"], "open", "覆蓋不足 → 不得收掉")
+        # 補齊 R-002 的工單 → 放行
+        self.coordinator.create_work("第二張", "R-002", "做出第二個產物",
+                                     [{"name": "out2.txt"}])
+        self.coordinator.complete_decompose(dec["id"], dec["assigned_session"])
+        row = self.conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (dec["id"],)).fetchone()
+        self.assertEqual(row["status"], "done", "覆蓋齊了 → 應收掉")
 
     def test_resolve_cli_falls_back_to_macos_app(self):
         """宿主 CLI 不在 PATH 時，走應用程式內附路徑（FBF 啟動自己要找得到）。"""
@@ -542,6 +598,81 @@ class TestGuards(Harness):
         build["execution_kind"] = "review"
         _, report = self.submit(workflow.BUILD, build, "ses_worker")
         self.assertTrue(report["applied"], report)
+        row = self.conn.execute(
+            "SELECT execution_kind FROM works WHERE id='W-001'").fetchone()
+        self.assertEqual(row["execution_kind"], workflow.EXEC_REVIEW)
+
+    def _to_build(self):
+        self.make_work()
+        self.coordinator.tick()
+        self.submit(workflow.DESIGN, self.design_payload(), "ses_thinker")
+        self.submit(workflow.ACCEPTANCE_DESIGN, self.acceptance_payload(), "ses_planner")
+
+    def _to_verify(self):
+        self._to_build()
+        self.submit(workflow.BUILD, self.build_payload(), "ses_worker")
+
+    def test_evidence_hash_mismatch_rejected(self):
+        self._to_build()
+        payload = self.build_payload()
+        payload["outputs"][0]["size"] = 1
+        payload["outputs"][0]["sha256"] = "0" * 64
+        _, report = self.submit(workflow.BUILD, payload, "ses_worker")
+        self.assertIn("S-000003", report["rejected"])
+        row = self.conn.execute("SELECT gaps FROM submissions WHERE id='S-000003'").fetchone()
+        self.assertIn(workflow.GAP_EVIDENCE_HASH_MISMATCH, row["gaps"])
+
+    def test_build_requires_done_and_all_handoff_fields(self):
+        self._to_build()
+        payload = self.build_payload()
+        payload.pop("done")
+        payload["handoff"] = {"ROLE": "WORKER"}
+        _, report = self.submit(workflow.BUILD, payload, "ses_worker")
+        self.assertIn("S-000003", report["rejected"])
+        row = self.conn.execute("SELECT gaps FROM submissions WHERE id='S-000003'").fetchone()
+        self.assertIn(workflow.GAP_DONE_MISSING, row["gaps"])
+        self.assertIn(workflow.GAP_HANDOFF_MISSING, row["gaps"])
+
+    def test_verify_requires_a_reason(self):
+        self._to_verify()
+        payload = self.verify_payload()
+        payload["results"][0]["reason"] = ""
+        _, report = self.submit(workflow.VERIFY, payload, "ses_thinker")
+        self.assertIn("S-000004", report["rejected"])
+        row = self.conn.execute("SELECT gaps FROM submissions WHERE id='S-000004'").fetchone()
+        self.assertIn(workflow.GAP_RESULT_MISSING, row["gaps"])
+
+    def test_verify_rejects_missing_evidence_file(self):
+        self._to_verify()
+        payload = self.verify_payload()
+        payload["results"][0]["evidence"] = {
+            "path": "not-there.txt", "size": 0, "sha256": ""}
+        _, report = self.submit(workflow.VERIFY, payload, "ses_thinker")
+        self.assertIn("S-000004", report["rejected"])
+        row = self.conn.execute("SELECT gaps FROM submissions WHERE id='S-000004'").fetchone()
+        self.assertIn(workflow.GAP_RESULT_EVIDENCE_MISSING, row["gaps"])
+
+    def test_verify_rejects_evidence_hash_mismatch(self):
+        self._to_verify()
+        payload = self.verify_payload()
+        payload["results"][0]["evidence"]["sha256"] = "0" * 64
+        _, report = self.submit(workflow.VERIFY, payload, "ses_thinker")
+        self.assertIn("S-000004", report["rejected"])
+        row = self.conn.execute("SELECT gaps FROM submissions WHERE id='S-000004'").fetchone()
+        self.assertIn(workflow.GAP_EVIDENCE_HASH_MISMATCH, row["gaps"])
+
+    def test_verify_stores_the_registered_evidence_id(self):
+        self._to_verify()
+        _, report = self.submit(workflow.VERIFY, self.verify_payload(), "ses_thinker")
+        self.assertTrue(report["applied"], report)
+        row = self.conn.execute(
+            "SELECT r.evidence_id,e.project_relative_path,e.size,e.sha256"
+            " FROM results r JOIN evidence e ON e.id=r.evidence_id"
+            " WHERE r.work_id='W-001' AND r.check_id='AC-01'").fetchone()
+        self.assertTrue(row["evidence_id"])
+        self.assertEqual(row["project_relative_path"], "out.txt")
+        self.assertEqual(row["size"], 5)
+        self.assertEqual(len(row["sha256"]), 64)
 
     def test_evidence_file_missing_rejected(self):
         self.make_work()
@@ -1398,7 +1529,9 @@ class TestOutboxDeliverySafety(Harness):
         self._set_status(engine.OUT_SENDING, age_seconds=300)
         sent = []
         real_send = platform.send_to_session
-        real_presence = platform.presence_of
+        # ⚠️ 要存的是 `presence_detail` 本身——存成 `presence_of` 會在還原時
+        # 把 `presence_detail` 綁成 `presence_of` 自己 → 無限遞迴。
+        real_presence = platform.presence_detail
 
         def spy(root, row, text, **kwargs):
             sent.append(text)
@@ -1486,7 +1619,12 @@ class TestOutboxDeliverySafety(Harness):
         try:
             for _ in range(8):
                 with store.tx(self.conn):
-                    self.conn.execute("UPDATE outbox SET next_attempt_at = NULL")
+                    # **「立刻可以重試」＝退避時間已經過去**（`next_attempt_at` 在過去），
+                    # 不是 NULL：對 `failed` 而言 NULL 是**終態**（再也不重試）——
+                    # 2026-12-01 修掉派工餓死之後，NULL 的列不再被撿起來重送。
+                    self.conn.execute(
+                        "UPDATE outbox SET next_attempt_at = ?",
+                        (store.now(store.now_epoch() - 1),))
                 self.coordinator.tick()
         finally:
             platform.send_to_session = real_send
@@ -1818,6 +1956,7 @@ class TestEveryDispatchCarriesTaskId(Harness):
 
     def test_issue_dispatch_carries_task_id_and_read_hint(self):
         work_id = self.make_work()
+        self.detach_mother_work(work_id)     # 母單不要跟 ISSUE 搶席位
         issue_id = self.coordinator.create_issue(
             work_id, "ses_worker", "WORKER", "work_blocked",
             "卡住", "build", "試過三次", "停工", "怎麼辦")
@@ -2473,6 +2612,7 @@ class TestAuditFindings(Harness):
 
     def _make_issue(self):
         work_id = self.make_work()
+        self.detach_mother_work(work_id)     # 母單不要跟 ISSUE 搶席位
         issue_id = self.coordinator.create_issue(
             work_id, "ses_worker", "WORKER", "work_blocked",
             "卡住", "build", "試過三次", "停工", "怎麼辦", "能重跑一次就過")

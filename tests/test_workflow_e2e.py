@@ -31,6 +31,56 @@ from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
 class TestWorkLifecycleRunsToClosed(Harness):
     """一張工單從待派工走到完工，**每一步的派工提示詞都要跟得上**。"""
 
+    def test_decompose_requires_explicit_completion_and_coverage(self):
+        self._seed_requirement("R-002")
+        self.coordinator.tick()
+        task = self.conn.execute("SELECT id FROM tasks WHERE stage=?",
+                                 (workflow.STAGE_DECOMPOSE,)).fetchone()["id"]
+        first = self.make_work()
+        self.coordinator.tick()
+        self.assertEqual(self.state(first), workflow.BACKLOG)
+        with self.assertRaises(ValueError):
+            self.coordinator.complete_decompose(task, "ses_thinker")
+        with self.assertRaisesRegex(ValueError, "R-002"):
+            self.coordinator.complete_decompose(task, "ses_planner")
+        self.coordinator.create_work("補單", "R-002", "需求二", [])
+        self.coordinator.complete_decompose(task, "ses_planner")
+        self.coordinator.complete_decompose(task, "ses_planner")
+        self.coordinator.tick()
+        self.assertEqual(self.state(first), workflow.DESIGN)
+
+    def test_dependency_and_scoped_acceptance(self):
+        first = self.make_work()
+        with self.assertRaises(ValueError):
+            self.coordinator.create_work("無效", "R-001", "測試", [], depends_on=["W-404"])
+        second = self.coordinator.create_work("後續", "R-001", "測試", [], depends_on=[first])
+        self.coordinator.tick()
+        self.submit(workflow.DESIGN, self.design_payload(), "ses_thinker")
+        self.assertEqual(self.state(second), workflow.BACKLOG)
+        work = workflow.load_work(self.conn, first)
+        self.assertEqual(workflow.current_solutions(self.conn, first)[0]["design_note"],
+                         self.design_payload()["design_note"])
+        acceptance = self.acceptance_payload()
+        acceptance["checks"].append(dict(acceptance["checks"][0]))
+        gaps, _ = workflow.check_stage(self.conn, work, workflow.ACCEPTANCE_DESIGN, acceptance)
+        self.assertIn("check.duplicate_id", gaps)
+        self._seed_requirement("R-002")
+        acceptance["checks"][1]["requirement_id"] = "R-002"
+        gaps, _ = workflow.check_stage(self.conn, work, workflow.ACCEPTANCE_DESIGN, acceptance)
+        self.assertIn("check.requirement_mismatch", gaps)
+        self.conn.execute("UPDATE requirements SET superseded_by=? WHERE id=?", ("R-001", "R-002"))
+        self.submit(workflow.ACCEPTANCE_DESIGN, self.acceptance_payload(), "ses_planner")
+        work["expected_outputs"] = json.dumps([{"path": "missing.txt"}])
+        gaps, _ = workflow.check_stage(self.conn, work, workflow.BUILD, self.build_payload(), self.tmp)
+        self.assertIn("output.expected_path_missing", gaps)
+        self.submit(workflow.BUILD, self.build_payload(), "ses_worker")
+        self.submit(workflow.VERIFY, self.verify_payload(), "ses_thinker")
+        self.submit(workflow.ADJUDICATE, {"action": "close", "close_reason": "達標",
+                                         "handoff": HANDOFF}, "ses_planner")
+        self.coordinator.tick()
+        self.assertEqual(self.state(second), workflow.DESIGN)
+        self.assertFalse(self.coordinator.project_close("tester")["ok"])
+
     def test_rework_design_needs_two_different_solutions_no_subagent(self):
         """SUBAGENT 取消（2026-11-23）：重工解法**不帶 context id**，但兩案仍不得實質相同。
 
@@ -289,7 +339,14 @@ class TestWakeUpCallsTheRoleThatShouldWork(Harness):
     角色收到派工就結束回合 → 引擎只能靠再推一把把它叫回來。
     """
 
-    def _backdate_task(self, task_id, minutes=20):
+    def _backdate_task(self, task_id, minutes=None):
+        """把這一棒的時間往回推。
+
+        **不寫死分鐘數**：門檻是引擎常數（使用者會調），寫死會讓這些測試
+        在調門檻時莫名其妙紅掉。預設＝推過「喚醒門檻」→ 才會真的喚醒。
+        """
+        if minutes is None:
+            minutes = engine.WAKE_UP_SECONDS // 60 + 1
         old = (datetime.datetime.now() - datetime.timedelta(minutes=minutes)).isoformat(
             timespec="seconds")
         with store.tx(self.conn):
@@ -325,7 +382,7 @@ class TestWakeUpCallsTheRoleThatShouldWork(Harness):
         self.coordinator.tick()
         task = self.open_task("W-001", workflow.DESIGN)
         for _ in range(6):
-            self._backdate_task(task["id"], minutes=20)
+            self._backdate_task(task["id"])
             self.coordinator.tick()
         self.assertLessEqual(len(self._wakeup_rows()), engine.MAX_WAKE_UPS,
                              "一直叫不停")
@@ -467,7 +524,10 @@ class TestStalledRoleGetsRedispatched(Harness):
             (target_id,)).fetchone()
         return row["payload"] if row else ""
 
-    def _backdate(self, task_id, minutes=45):
+    def _backdate(self, task_id, minutes=None):
+        """把這一棒的時間往回推。預設＝推過「逾時收掉重派」門檻。"""
+        if minutes is None:
+            minutes = engine.ROLE_STALL_SECONDS // 60 + 1
         old = (datetime.datetime.now() - datetime.timedelta(minutes=minutes)).isoformat(
             timespec="seconds")
         with store.tx(self.conn):
@@ -570,6 +630,9 @@ class TestIssueLifecycleRunsToClosed(Harness):
 
     def _make_issue(self):
         work_id = self.make_work()
+        # 母單只是 ISSUE 的依附對象 → 別讓它跟 ISSUE 搶同一個席位
+        # （2026-11-27 使用者裁決「一張一張派」：席位上已有單就不派下一張）。
+        self.detach_mother_work(work_id)
         issue_id = self.coordinator.create_issue(
             work_id, "ses_worker", "WORKER", "work_blocked",
             "同一個問題撞了三次", "build", "換過兩種做法", "停工",

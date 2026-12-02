@@ -201,6 +201,10 @@ CREATE TABLE IF NOT EXISTS requirements (
     success_criterion TEXT NOT NULL,
     confirmed_at      TEXT,                     -- NULL = 尚未經人類確認
     superseded_by     TEXT,                     -- 需求變了 → 被哪條新需求取代
+    -- **驗證層級**（2026-12-02 DEC-022）：JSON 陣列，元素是 logic／chain／output。
+    -- 層級**屬於需求**（success_criterion 的一部分）→ GRILL 訪談時問清楚、
+    -- 隨需求**凍結**（已確認後不得改 → 見 mcp_server 的 WHERE confirmed_at IS NULL）。
+    validation_layers TEXT NOT NULL DEFAULT '[]',
     created_at        TEXT NOT NULL
 );
 
@@ -239,6 +243,30 @@ CREATE TABLE IF NOT EXISTS milestones (
     updated_at   TEXT NOT NULL
 );
 
+--- **專案代碼**（2026-11-28 使用者裁決）。
+---
+--- **為什麼需要這張表**：以前「這個專案是誰」有三套並存的識別——
+--- `settings.name`（專案名稱）、`settings.project_code`（專案代碼）、
+--- 還有寫死的 `PROJECT_REVIEW_ID = "PRJ-001"`（結案審 ID）。
+--- 真正控管生命週期的是**寫死的那一個**，專案代碼只是拿來顯示的。
+---
+--- 現在**專案代碼就是生命週期的錨點**：
+--- - 每一次**新專案**（走建立流程）或**專案重啟**（已結案的專案又開了新工單）
+---   → 發一個**新的代碼**。
+--- - 結案審、結案後詢問、復盤產出，全部掛在**當前代碼**上 →
+---   每一輪自然分開，不會跨輪累積、同一件事記 N 次。
+---
+--- `seq` 是第幾代；`state` 是這一輪現在是進行中還是已結案。
+CREATE TABLE IF NOT EXISTS project_codes (
+    code       TEXT PRIMARY KEY,             -- PRJ-XXXXXX：每一輪一個
+    seq        INTEGER NOT NULL,            -- 第幾代
+    state      TEXT NOT NULL DEFAULT 'active',  -- active / closed
+    reason     TEXT,                        -- 為什麼開這一輪
+    created_at TEXT NOT NULL,
+    closed_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_project_codes_seq ON project_codes(seq);
+
 CREATE TABLE IF NOT EXISTS project_reviews (
     id           TEXT PRIMARY KEY,              -- PRJ-001
     state        TEXT NOT NULL,                 -- reviewing/closed/awaiting_human
@@ -260,6 +288,52 @@ CREATE TABLE IF NOT EXISTS engine_improvements (
 );
 CREATE INDEX IF NOT EXISTS idx_engine_improvements_review ON engine_improvements(review_id);
 
+-- **結案後的改善詢問**（2026-11-26 使用者裁決）。
+--
+-- 專案結案（`project_reviews.state = closed`）之後，引擎主動問一次：
+-- 要不要產生 ①MCP 改善意見 ②搭配 SKILL 的改善意見
+-- ③從這次工作分析生成新 SKILL。
+--
+-- **由 PLANNER 去問 USER**，引擎不直接對人說話——引擎的通道只有 session。
+-- 所以這張表記的是「問過了、結果是什麼」。
+CREATE TABLE IF NOT EXISTS post_close_reviews (
+    id           TEXT PRIMARY KEY,          -- PCR-001
+    state        TEXT NOT NULL,             -- asked／answered
+    version      INTEGER NOT NULL DEFAULT 1,
+    answers      TEXT NOT NULL DEFAULT '{}',-- JSON：USER 選了哪些
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+-- **SKILL 改善建議**（不同於引擎改善：對象是專案 SKILL，不是引擎）。
+CREATE TABLE IF NOT EXISTS skill_improvements (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id  TEXT,                           -- 哪一次結案後詢問提出的
+    skill      TEXT,                           -- 哪個專案 SKILL
+    target     TEXT,                           -- 針對哪一段
+    suggestion TEXT NOT NULL,
+    reason     TEXT,
+    status     TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skill_improvements_review ON skill_improvements(review_id);
+
+-- **新 SKILL 需求**（③的產出）。
+--
+-- **只記需求，不生成檔案**：新 SKILL 是要用 Claude Code 的 skill 建立工具
+-- 做出來的（使用者裁決 2026-11-26），引擎不碰別的工具鏈。
+CREATE TABLE IF NOT EXISTS new_skill_requests (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id  TEXT,
+    name       TEXT,                           -- 建議的 SKILL 名
+    purpose    TEXT,                           -- 它要解決什麼
+    source     TEXT,                           -- 依據（哪些工單／哪些經驗）
+    status     TEXT NOT NULL DEFAULT 'open',   -- open／built／rejected
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_new_skill_requests_review ON new_skill_requests(review_id);
+
+
 CREATE TABLE IF NOT EXISTS works (
     id                TEXT PRIMARY KEY,          -- W-001
     title             TEXT NOT NULL,
@@ -271,6 +345,27 @@ CREATE TABLE IF NOT EXISTS works (
     assigned_session  TEXT,
     content           TEXT NOT NULL DEFAULT '',   -- 工單內容（自然語言）
     expected_outputs  TEXT NOT NULL DEFAULT '[]',
+    depends_on        TEXT NOT NULL DEFAULT '[]',
+    -- **契約先行（DUMMY）**：這張單「等前置**契約**」而不是「等前置**結案**」用的依賴。
+    -- JSON：`{"<前置工單ID>": "<契約摘要>"}`。
+    --
+    -- **為什麼要它**（2026-12-01，使用者构想）：
+    -- 相依的工單 A→B→C 若一律等前置結案，整條鏈只有一張單能進行，
+    -- 其餘席位空轉（live 實測：9.6 小時只有一張單在跑，PLANNER 利用率 15%）。
+    -- → PLANNER 切單時先「模擬」出 A 的假產出（介面／資料格式／DUMMY），
+    --   B 就能**照契約先開工**，不必等 A 真的做完。
+    -- → 最後補一張「一致性比對」工單（depends_on 全列出來）等真的產出來比。
+    --
+    -- **與 `depends_on` 的差別**：`depends_on` 是**硬依賴**（前置沒結案就不能派）；
+    -- `contract_on` 是**軟依賴**（前置沒結案，但契約已定 → 可以派）。
+    contract_on       TEXT NOT NULL DEFAULT '{}',
+    -- **這張單驗哪幾層**（2026-12-02 DEC-022）：JSON 陣列，元素是 logic／chain／output。
+    -- 必須是需求的 `validation_layers` 的子集（程式硬擋）。
+    validation_layers TEXT NOT NULL DEFAULT '[]',
+    -- **其他層歸屬到哪張單**（2026-12-02 DEC-022）：JSON，layer → work_id。
+    -- 需求宣告的每一層都必須有歸屬 → 沒歸屬就是**責任真空**
+    -- （「上游說成功、下游沒動作」，實例：W-010 的鏈路層沒人負責）。
+    layer_ownership   TEXT NOT NULL DEFAULT '{}',
     skill             TEXT,                       -- 搭配的專案 SKILL（spec：PLANNER 填寫）
     selection         TEXT,                       -- JSON：選案（設計驗收方式中）
     build_result      TEXT,                       -- JSON：施工結果（施工中／重工中）
@@ -286,6 +381,7 @@ CREATE TABLE IF NOT EXISTS works (
     rework_type       TEXT,                     -- 施工錯 / 驗收錯 / 解法錯
     superseded_by     TEXT,                     -- 被取代：取代它的新工單（JSON 陣列）
     supersede_reason  TEXT,                     -- 為什麼被取代（需求／做法變了）
+    project_code      TEXT,                     -- 這張工單是**哪一輪專案**開的（2026-11-28）
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -318,9 +414,35 @@ CREATE TABLE IF NOT EXISTS checks (
     evidence       TEXT,
     required       INTEGER NOT NULL DEFAULT 1,
     execution_kind TEXT NOT NULL DEFAULT 'test', -- test / review
+    -- **這條 check 驗哪一層**（2026-12-02 DEC-022）：logic／chain／output。
+    -- 必須是**這張單**宣告的層；鏈路層不得用 mock 取證（→ W-010 的裂縫）。
+    layer          TEXT,
     created_at     TEXT NOT NULL,
     PRIMARY KEY (work_id, id)
 );
+
+--: **人已核准的門檻修訂**（2026-11-30，補引擎缺口②）。
+--:
+--: 「門檻不得降低」這條規則是為了**防止 agent 自己把驗收標準放寬**。
+--: 但有些門檻是**結構性不可達**的（實例：macOS TCC 擋掉 launchd 讀 ~/Documents，
+--: 「launchd 常駐」這條門檻在這台機器永遠過不了）→ 規則沒有出路，雙方僵住。
+--:
+--: → 出路是**由人核准**：人用 CLI 記一次核准（`fbf.py threshold approve`），
+--: 引擎才放行**那一次**修訂。**一次核准只對一次修訂有效**（`used_at`）
+--: → 下一次再放寬還要再核准，不會變成「一勞永逸開放」。
+--:
+--: 只有人走這條路（agent 不能自己核准自己要的放寬）。
+CREATE TABLE IF NOT EXISTS threshold_approvals (
+    id          TEXT PRIMARY KEY,
+    work_id     TEXT NOT NULL REFERENCES works(id),
+    check_id    TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    used_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_threshold_approvals_work
+    ON threshold_approvals(work_id, check_id);
 
 CREATE TABLE IF NOT EXISTS results (
     work_id     TEXT NOT NULL REFERENCES works(id),
@@ -392,6 +514,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     issue_id         TEXT REFERENCES issues(id),
     milestone_id     TEXT REFERENCES milestones(id),
     project_review_id TEXT REFERENCES project_reviews(id),
+    -- **結案後的改善詢問**屬於專案層級，但不是 `project_reviews` 那一關
+    -- （那是「判定有沒有達成」）。所以另開一個欄位，不要硬塞進
+    -- `project_review_id`——外鍵會擋（兩張表是不同層級的東西）。
+    post_close_id    TEXT REFERENCES post_close_reviews(id),
     stage            TEXT NOT NULL,
     assigned_session TEXT,
     assigned_role    TEXT,
@@ -414,6 +540,19 @@ CREATE TABLE IF NOT EXISTS outbox (
     deferrals         INTEGER NOT NULL DEFAULT 0, -- presence 查不到／忙碌而暫緩的次數
     next_attempt_at   TEXT,
     last_error        TEXT,
+    -- **宿主 durable prompt receipt**（2026-12-01）。
+    --
+    -- 宿主 CLI 送提示詞時會回一個 `requestId`：**同一個 id 重播只會回放結果，
+    -- 不會再送一次**（`--retry-request <id>`）→ 「送達狀態不明」終於能收斂。
+    --
+    -- `request_id` 綁在「**提示詞內容 ＋ 該終端行程世代**」上
+    -- → 重播前必須確認內容一模一樣（`payload_sha256`），
+    --   行程被換掉時（`process_incarnation` 變了）則不可重播。
+    request_id        TEXT,
+    process_incarnation TEXT,                   -- 該 request id 綁定的終端行程世代
+    delivery_observation TEXT,                  -- 宿主回報的觀測結果（permission／incarnation_replaced…）
+    delivery_stages   TEXT,                     -- 宿主回報的階段（JSON 陣列）
+    payload_sha256    TEXT,                     -- 送出內文的雜湊（重播前要比對）
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -455,6 +594,27 @@ CREATE TABLE IF NOT EXISTS handoffs (
     payload    TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- **工作指示（WI）**：跨工單的經驗庫。
+--
+-- 為什麼要有這張表（2026-11-26 使用者裁決）：一張 3 小時的工作拆成
+-- 6 張半小時的工單，內容幾乎一樣——**前面那張踩過的坑、找到的做法，
+-- 後面 5 張必須拿得到**，否則等於從零開始做六次。
+--
+-- `handoffs` 解決不了這件事：它是**按 work_id 存的**，每張工單各自一份，
+-- 沒有任何跨工單的查詢路徑。
+--
+-- 範圍：**同專案**（存在專案正本裡，不外流）。
+-- 配對方式：**標籤**（`tags`）——派工時依工單的標籤找同類的 WI。
+CREATE TABLE IF NOT EXISTS work_instructions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_id    TEXT NOT NULL REFERENCES works(id),  -- 這條經驗出自哪張工單
+    tags       TEXT NOT NULL DEFAULT '[]',          -- JSON 陣列：配對用的標籤
+    problem    TEXT NOT NULL,                       -- 當時遇到什麼問題
+    solution   TEXT NOT NULL,                       -- 當時怎麼解的
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_work_instructions_work ON work_instructions(work_id);
 
 CREATE TABLE IF NOT EXISTS rejection_log (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -500,6 +660,9 @@ CREATE TABLE IF NOT EXISTS journal (
 MIGRATIONS = [
     ("roles", "uuid_sha256", "TEXT"),
     ("roles", "updated_at", "TEXT"),
+    # **結案後的改善詢問**（2026-11-26）：既有專案的資料庫是舊 schema 建的，
+    # `CREATE TABLE IF NOT EXISTS` 不會補欄位——第一次用到就會炸。
+    ("tasks", "post_close_id", "TEXT"),
     ("works", "title", "TEXT"),
     ("works", "expected_outputs", "TEXT NOT NULL DEFAULT '[]'"),
     ("works", "selection", "TEXT"),
@@ -511,10 +674,44 @@ MIGRATIONS = [
     ("works", "cases_ran", "INTEGER"),
     ("works", "execution_kind", "TEXT"),
     ("works", "superseded_by", "TEXT"),
+    ("works", "depends_on", "TEXT NOT NULL DEFAULT '[]'"),
+    # **契約先行（DUMMY）依賴**（2026-12-01）：見 works SCHEMA 的說明。
+    # 既有專案的資料庫是舊 schema 建的 → 第一次用到就會炸 → 必須有遷移。
+    ("works", "contract_on", "TEXT NOT NULL DEFAULT '{}'"),
     ("works", "supersede_reason", "TEXT"),
+    # **這張工單是哪一輪專案開的**（2026-11-28 使用者裁決）。
+    # 專案代碼成為生命週期的錨點 → 工單也要記下自己的那一輪，
+    # 才能分輪查（「哪一輪做了哪些工單」）。
+    ("works", "project_code", "TEXT"),
     ("requirements", "superseded_by", "TEXT"),
+    ("requirements", "draft_version", "INTEGER"),
+    # **驗證層級三層**（2026-12-02 DEC-022）：見 SCHEMA 的說明。
+    # 既有專案的資料庫是舊 schema 建的 → 第一次用到就會炸 → 必須有遷移。
+    # 舊資料一律空陣列 → 舊工單不受新 gate 影響（gate 只作用在**新交件**）。
+    ("requirements", "validation_layers", "TEXT NOT NULL DEFAULT '[]'"),
+    ("works", "validation_layers", "TEXT NOT NULL DEFAULT '[]'"),
+    ("works", "layer_ownership", "TEXT NOT NULL DEFAULT '{}'"),
+    ("checks", "layer", "TEXT"),
+    ("solutions", "priority", "TEXT"),
+    ("project_reviews", "closure_stats", "TEXT"),
+    ("project_reviews", "human_feedback", "TEXT"),
+    # **這個 session 認領席位時，引擎是哪一版**（2026-11-26）。
+    #
+    # 用途：**判斷這個 session 會不會缺工具**。
+    # session 的 MCP server 是它啟動時那一版；改了引擎程式碼之後，
+    # 還活著的 session 仍是舊版 → 新的 MCP 工具它看不到、也用不了
+    # （實測 2026-11-26：改了引擎，session 是昨天的 → 新工具不存在，
+    #  結案後的改善詢問提示詞送到了，PLANNER 卻回報不了）。
+    ("roles", "engine_version", "TEXT"),
     ("works", "verdict", "TEXT"),
     ("outbox", "deferrals", "INTEGER NOT NULL DEFAULT 0"),
+    # **宿主 durable prompt receipt**（2026-12-01）：「送達狀態不明」要能收斂，
+    # 靠的就是同一個 `request_id` 重播只回放結果、不會再送一次。
+    ("outbox", "request_id", "TEXT"),
+    ("outbox", "process_incarnation", "TEXT"),
+    ("outbox", "delivery_observation", "TEXT"),
+    ("outbox", "delivery_stages", "TEXT"),
+    ("outbox", "payload_sha256", "TEXT"),
     ("issues", "version", "INTEGER NOT NULL DEFAULT 1"),
     ("issues", "payload", "TEXT NOT NULL DEFAULT '{}'"),
     ("issues", "initiator_role", "TEXT"),

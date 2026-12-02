@@ -29,35 +29,63 @@ from . import hostact, receipts
 #: 多久算「離上一次 compact 超過半小時」（秒）。
 COMPACT_REPEAT_SECONDS = 30 * 60
 
-#: **兩種收合方式**（專案層設定 `compact_mode`）：
+#: **收合方式**（專案層設定 `compact_mode`）：
 #:
-#: - `reset`——**清空對話、session 不變**（預設）：上下文歸零，但 session 的設定
-#:   （模型、權限、工具、工作目錄）**全部保留**。
 #: - `compact`——壓縮成摘要：保留脈絡，繼續用同一個 session。
 #:
-#: **優先序（使用者裁決 2026-11-25）**：**能 reset 就 reset，不行就 compact。
-#: 某個 agent 沒有清空指令（OpenCode 沒有 `/clear`）→ 自動退回 compact。
+#: **2026-12-01 使用者裁決：拿掉 `reset`（`/clear`）。**
+#:
+#: `reset` 會**清空整段對話** → session 註冊時拿到的**專屬 UUID 也一起消失**
+#: （那組 UUID 只存在於對話裡，**正本只存雜湊、明文不落地** → 引擎也給不回來）
+#: → 這個 session 之後每次寫入都被 `G-SESSION-UNVERIFIED` 擋掉
+#: → **它手上的單永遠交不出去**。
+#:
+#: 實測 2026-12-01（`客戶產品搜尋網站`／`PRJ-8BW3EJ`）：引擎一天送了 **9 次**
+#: `mode=reset / command=/clear`（09:05、10:51、11:04、11:25、11:39、12:39、12:53…），
+#: PLANNER 在 12:39 被清空，13:02 拿到 `T-000103` 就卡住——兩次
+#: `fbflow_report_work` 都被退回，它**重建不出 UUID**（規則禁止寫檔）→ 死結。
 #:
 #: **不做「開新 session」**：新 session 會用預設值重新開始——
 #: 使用者配給那個 session 的模型、權限、工具設定會全部不見
 #: （使用者裁決 2026-11-25）。要換模型請另外用 `fbflow.py role`／session 設定。
-MODES = ("reset", "compact")
-DEFAULT_MODE = "reset"
+MODES = ("compact",)
+DEFAULT_MODE = "compact"
 
 #: 設定鍵（在專案正本的 settings 表）。
 MODE_SETTING = "compact_mode"
 
-#: 每個 agent 的收合指令。
+#: 每個 agent 的收合指令（**斜線指令，只有宿主輸入框能執行**）。
 #:
 #: **對照過實際來源**：
-#: - **Claude Code**：`/compact`（把對話壓縮成摘要）與 `/clear`
-#:   （**清空對話歷史、保留這個 session 本身**）都是內建斜線指令。
-#: - **OpenCode**：官方文件的常用指令裡**沒有** `/clear` →
-#:   reset 模式在 OpenCode 上**退回用 compact**（不假裝有 `/clear`）。
+#: - **Claude Code**：`/compact`（把對話壓縮成摘要）是內建斜線指令。
+#:
+#: - **`/clear` 已從這張表拿掉**（2026-12-01 使用者裁決）——它會清空整段對話，
+#:   把 session 的**專屬 UUID 一起清掉** → 那個 session 之後再也交不了件。
+#:
+#: **這張表只做為「這個 agent 有哪些斜線指令」的資訊**（CLI status 顯示、
+#: journal 留痕）——**引擎不再把它寫進提示詞**（見 `AUTO_COMPACT_REQUEST`）。
 AGENT_COMMANDS = {
-    "claude": {"compact": "/compact", "reset": "/clear"},
-    "opencode": {"compact": "/compact", "reset": ""},
+    "claude": {"compact": "/compact"},
+    "opencode": {"compact": "/compact"},
 }
+
+#: 叫 session **自己**去觸發的收合動作。
+#:
+#: **為什麼不再叫它「執行 /compact」**（使用者裁決 2026-11-26）：
+#:
+#: - 宿主通道是把整段提示詞**一次貼上**（bracketed paste）→ `/compact`
+#:   這種斜線指令**不會被當指令執行**，只會變成訊息的第一行。
+#: - agent 端也**代辦不了**：Claude Code 會明講「`/compact` 是 CLI 內建指令，
+#:   只能由你在輸入框直接鍵入，我無法代為執行」。
+#: - 結果就是：引擎每半小時問一次，session 回一句「我做不到」，
+#:   **上下文完全沒收掉**——提醒變成噪音。
+#:
+#: 改成**直接寫「觸發 auto compact」**（使用者裁決）→ 收合由 session 端自己觸發。
+#:
+#: **「觸發 clear」不可靠**（使用者 2026-11-26 實測）：agent 會回「可以清」，
+#: **但實際上沒有清掉** → 不能用來做 reset 模式。reset 因此降格成
+#: 「觸發 auto compact」＋「把上下文收乾淨」的措辭。
+AUTO_COMPACT_REQUEST = "觸發 auto compact 自動壓縮上下文"
 
 
 # ---------------------------------------------------------------- 時間
@@ -227,6 +255,13 @@ def inspect_session(session_id: str, agent: str = "",
     info: Dict[str, Any] = {"has_history": None, "last_compact": None}
     agent = (agent or "").strip().lower()
 
+    # **`claude-code` 與 `claude` 是同一種 agent**（2026-11-27 修）：
+    # 席位上的 agent 欄位兩種寫法都出現過（session 自報／人手動填），
+    # 只認其中一種 → 另一種的收合紀錄永遠讀不到 → 以為「沒收過」→
+    # 每 30 分鐘重複問一次。
+    if agent in ("claude-code", "claude_code"):
+        agent = "claude"
+
     if agent == "claude":
         claude_session_id = hostact.claude_session_id_for(session_id, host_sessions)
         if not claude_session_id:
@@ -274,74 +309,63 @@ def set_mode(conn: sqlite3.Connection, mode: str) -> str:
 
 
 def command_for(agent: str, mode: str) -> Tuple[str, str]:
-    """這個 agent 這種模式要用哪個指令。
+    """這個 agent 這種模式**有哪些斜線指令**（資訊用）。
 
-    回傳 `(指令, 說明)`；指令是空字串代表**引擎自己處理**（釋放席位）。
-    說明非空代表**有退化**（例如這個 agent 沒有清空指令 → 改用壓縮）。
+    回傳 `(指令, 說明)`。
+
+    **只有 `compact` 一種模式**（2026-12-01 使用者裁決拿掉 `reset`／`/clear`）
+    → 不再有「這個 agent 沒有清空指令 → 只能壓縮」那條退化路徑。
+
+    **引擎不再把這些指令寫進提示詞**——斜線指令只有人能在宿主輸入框
+    鍵入，引擎送進去的文字是「一次貼上」，不會被當指令執行。
+    真正送出去的是 `AUTO_COMPACT_REQUEST`（請 session 自己觸發 auto compact）。
     """
     table = AGENT_COMMANDS.get((agent or "").strip().lower(), {})
-    if mode == "reset":
-        command = table.get("reset", "")
-        if not command:
-            return table.get("compact", "/compact"), \
-                "這個 agent 沒有『清空對話』的指令 → 改用壓縮"
-        return command, ""
     return table.get("compact", "/compact"), ""
 
 
 # ---------------------------------------------------------------- 提示詞
 
-def prompt_text(mode: str = DEFAULT_MODE, agent: str = "", role: str = "",
+def prompt_text(mode: str = DEFAULT_MODE, role: str = "",
                 minutes: int = 30, anchor: str = "") -> str:
     """組「請收合上下文」的提示詞。
+
+    **只用於「沒有逐字輸入能力」的通道**（OpenCode 原生通道）——
+    那條路送的是訊息，沒辦法讓宿主執行斜線指令，只能請 agent 自己觸發
+    （第一行＝`AUTO_COMPACT_REQUEST`）。
+
+    **宿主終端（`term_…`）走的是指令本體**（`/compact`），
+    見 `engine._nudge_compact`——那條路才是官方支援的做法。
 
     **不含真的 task_id**——回執核對會把「user 項含 task_id、且之後有
     assistant 回覆」當成這一棒已交件 → 帶 task_id 會造成**假回執**。
     所以用**獨立錨點**（與喚醒同一套做法）。
 
-    **第一行是宿主自己的指令**：宿主終端那條通道是把文字貼進 TUI
-    （bracketed paste），有些宿主會把開頭的斜線指令當指令執行 → 直接收合；
-    當成訊息送進去時，agent 也讀得懂下面這段說明。
+    **`mode` 目前只有 `compact` 一種**（2026-12-01 拿掉 `reset`／`/clear`）；
+    保留這個參數是為了不動呼叫端。
     """
-    command, fallback_note = command_for(agent, mode)
-    # **退化時用壓縮的說法**——這個 agent 沒有清空指令，卻照 reset 的
-    # 文字寫「請清空目前的對話」，會跟它實際該做的動作對不上。
-    effective_mode = mode
-    if mode == "reset" and fallback_note:
-        effective_mode = "compact"
-    lines = []
-    if command:
-        lines.append(command)
-        lines.append("")
+    trigger = AUTO_COMPACT_REQUEST
+    lines = [trigger, ""]
     lines += [
         "【FBF ENGINE 上下文收合提醒】",
         "你現在**沒有待交的工作**（單據都在別的狀態、或已經有人在做）。",
         "距離你上一次收合已經超過 %d 分鐘——" % minutes,
     ]
-    if effective_mode == "reset":
-        lines.append("請**清空目前的對話**（保留這個 session 本身），從乾淨的上下文開始。")
-        lines.append("")
-        lines.append("清空**不會**改掉你的 session 設定（模型、權限、工具都留著），"
-                     "席位也還在——引擎認的是這個 session，不是剛才那段對話。")
-        lines.append("若清空之後你發現自己拿不到席位或 UUID 不認了，"
-                     "再重新認領一次：")
-        lines.append("  fbflow_register(role=%s, short_name=<你的簡稱>)" % (role or "你的角色"))
-    else:
-        lines.append("請收合上下文（把目前對話壓縮成摘要，保留任務脈絡），"
-                     "讓這個 session 保持乾淨、隨時可以接新的工作。")
-    if fallback_note:
-        lines.append("")
-        lines.append("（注意：%s）" % fallback_note)
+    lines.append("請把目前對話壓縮成摘要（保留任務脈絡），"
+                 "讓這個 session 保持乾淨、隨時可以接新的工作。")
+    lines.append("")
+    lines.append("收合**不會**改掉你的 session 設定（模型、權限、工具都留著），"
+                 "席位也還在——引擎認的是這個 session，不是剛才那段對話。")
+    lines.append("**但你的專屬 UUID 只存在於對話裡**（正本只存雜湊、引擎給不回舊值）"
+                 "→ 若收合之後你發現 UUID 不認了，重新認領一次拿新的：")
+    lines.append("  fbflow_register(role=%s, short_name=<你的簡稱>)" % (role or "你的角色"))
     lines += [
         "",
         "怎麼做：",
+        "1. %s。" % trigger,
+        "2. 完成後**結束本輪回覆**——不要 sleep、不要輪詢、不要自己開新工作。",
+        "3. 之後有派工會再叫你。",
     ]
-    if command:
-        lines.append("1. 執行 %s。" % command)
-    else:
-        lines.append("1. 依照上面的說明處理（你的環境沒有對應的指令）。")
-    lines.append("2. 完成後**結束本輪回覆**——不要 sleep、不要輪詢、不要自己開新工作。")
-    lines.append("3. 之後有派工會再叫你。")
     if anchor:
         lines.append("")
         lines.append("錨點：%s（請在回覆裡帶上這段，引擎才知道有送達）" % anchor)

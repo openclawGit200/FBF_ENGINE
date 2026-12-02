@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import paths, workflow
@@ -58,7 +59,7 @@ def _confirmed_requirements(project_root: str) -> List[Dict[str, Any]]:
     if not os.path.isfile(db):
         return []
     try:
-        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        conn = sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True)
         try:
             rows = conn.execute(
                 "SELECT id, text, success_criterion FROM requirements"
@@ -78,9 +79,30 @@ ROLE_RULES: Dict[str, List[str]] = {
         "需求訪談：一次只問一題，每題附上自己的猜測；不奉承；每個回答都要取立場，"
         "並說明什麼證據會改變你的立場。",
         "需求未經人類明確確認前不得建立工單。",
+        workflow.VALIDATION_LAYER_NOTE,
+        "**層級屬於需求，你不能自己決定**：需求沒宣告層級 → 不要猜，"
+        "回頭發動 GRILL 補訪談（草稿版本 +1、USER 重新確認後才繼續）。",
         "分解：垂直切片；一張工單＝一條端到端可驗收的路徑；"
         "標題裡出現「而且」就拆；L 以上必拆。",
+        "**相依但可並行的單**：若下游只需要上游的**介面／資料格式**就能先做，"
+        "不要用 depends_on 把它卡死 → 用 contract_on 給契約摘要（DUMMY），"
+        "下游就能在上游還沒結案時開工；"
+        "**並且必須開一張「一致性比對」工單**（depends_on 列出全部相關工單），"
+        "在真實產出都出來後比對——否則 DUMMY 與真實產出的落差沒人發現。",
         "驗收方式：每條 check 必須指向一條已確認需求。",
+        "**估時要按「大檔加權」**（2026-12-02 live 實測回饋）："
+        "在**大檔（數 MB 級、內容內聯）**裡加一小段程式，"
+        "實際耗時會遠超「加幾行」的直覺——"
+        "W-013 估 10–15 分鐘、實際 build 544 分鐘（36 倍）。"
+        "→ 估時看**要動的檔案大小**，不是看要加幾行："
+        "碰到 MB 級檔案就把估時乘上去，或直接說明「此單碰大檔、估 X 分鐘」。"
+        + workflow.BIG_FILE_ESTIMATE_NOTE,
+        "**閘門若回「接受」就要對得上帳**（2026-12-02 live 實測回饋）："
+        "外部依賴的閘門回 200 與一個 id，**不等於它真的執行了**——"
+        "實測 :18084 /submit/3d 回 200 給 prompt_id，但 ComfyUI 查無此筆。"
+        "→ 凡是靠閘門「接受」當證據的 check，**必須再加一條對帳條款**："
+        "「送出後 N 秒內必須在下游查得到該筆紀錄，查不到就算對帳失敗」。"
+        "讓落差在工單層被抓住，不要靠人肉發現。",
         "結案：只有所有 required 的 check 都 PASS 才可 close；總判由程式算，不採信自稱。",
         "退回：若原因是「驗收方式訂錯了」，要回設計驗收方式（revision），"
         "不能把它偽裝成重做施工。",
@@ -138,11 +160,11 @@ HANDOFF_FIELDS = workflow.HANDOFF_FIELDS
 #: 2. `no-comments` 從驗收棒拿掉——它的功能已被 `thermos` 的 code-quality 路涵蓋。
 METHOD_NOTES: Dict[str, List[str]] = {
     workflow.STAGE_GRILL: [
-        "先問四件事：①這個領域的頂尖專業人士會做什麼，是我沒要求的？"
-        "②他會從哪個**最原始**的材料開始（不是已經被消化過的版本）？"
-        "③他會用哪些具體方法與工具？④除了你我，還有什麼能證明結果是對的？",
-        "四項都清楚後，用**自己的話**把「使用者的目標」與「要解決的問題」"
-        "完整複述一遍——複述讓你發現自己哪裡還在想當然。",
+        "依序整理需求、釐清歧義、檢查規格。",
+        "先讀來源，只問會影響需求、範圍、交付物或驗收的未決問題；已清楚就跳過。",
+        "**問清楚驗證邊界切哪三層**（邏輯／鏈路／產出）——層級屬於需求，"
+        "隨需求凍結；不要留到拆單時才決定。",
+        "檢查無實質缺口後，用**自己的話**複述規格並請使用者確認。",
         "一次只問一題，每題附上你自己的猜測；不奉承。",
         "實驗能解決的選擇，先做原型再依觀察建議；"
         "產品／偏好這種實驗解決不了的，保留給人決定。",
@@ -153,17 +175,23 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "嚴謹度**偏高**：不可逆、影響大的地方多設關卡；可逆、低風險的地方少設。"
         "嚴謹＝關卡與產出物，不是「更努力」。",
         "再分拆：一張工單＝一條端到端可驗收的垂直切片；"
-        "用三句話（標題、目標、交件方式）描述不完就再拆。",
+        "用三句話（標題、目標、交件方式）描述不完就再拆；"
+        "**單張工單的施工時間原則上不超過 30 分鐘**（判斷依據不是硬門檻）——"
+        "問的是「做壞了要赔多少」，不是「好不好做」；拆不動就明講預估時間與原因。",
+        workflow.BIG_FILE_ESTIMATE_NOTE,
+        "**逐條標驗收層級**（邏輯／鏈路／產出）＋取證方式；"
+        "層級寫得不清楚就回頭 GRILL，**不自己猜層級**。",
         "把決定記在工單交件資料中，讓人能從正本回查。",
     ],
     workflow.DESIGN: [
-        "動工前先追出這張單會碰到的**每一個系統**：誰呼叫誰、狀態誰擁有。",
+        "交最快達到驗收（priority=fastest）與限制內整體最佳（priority=best）各一案，附介面、限制與驗證方式。",
         "每個案子先畫**兩種**形狀（型別、簽名、模組邊界），"
         "挑那個「每份狀態只有一個擁有者、每件任務只有一種做法、"
         "呼叫端最少需要知道」的。",
         "說明它**怎麼運作**（執行流程）與**為什麼這樣設計**——"
         "理由要從紀錄來（當初作者寫了什麼），不要憑空猜。",
         "兩個案子不得實質相同（成本與修改範圍不能都一樣）。",
+        workflow.BIG_FILE_ESTIMATE_NOTE,
     ],
     workflow.ACCEPTANCE_DESIGN: [
         "每條 check 先寫下你要發布的那句話（要證明什麼），再把它變成可跑的判準。",
@@ -173,10 +201,19 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "拿不到證據就寫 NOT_RUN，不要猜。",
         "只保留**最小足夠**的證明集合：每條 check 指向一條已確認需求；"
         "先跑聚焦的再跑寬的。",
+        "**閘門「接受」要對得上帳**（2026-12-02 live 實測回饋）："
+        "外部依賴回 200 與一個 id，**不等於它真的執行了**——"
+        "實測 :18084 /submit/3d 回 200 給 prompt_id，但 ComfyUI 查無此筆。"
+        "→ 凡是靠閘門「接受」當證據的 check，**必須再加一條對帳條款**："
+        "「送出後 N 秒內必須在下游查得到該筆紀錄，查不到就算對帳失敗」。"
+        "落差要在工單層被抓住，不要靠人肉發現。",
+        "**每條 check 要標 layer**（logic／chain／output）——"
+        "標了 chain 就**必須真打**，用 mock 驗鏈路層會被引擎擋下"
+        "（這就是 W-010 栽的坑：鏈路層沒人負責、驗收 PASS 但上線即壞）。",
     ],
     workflow.BUILD: [
         "交出來之前先自檢：把壞的行為變成可執行的檢查，"
-        "先確認它真的會失敗，再修到它通過。",
+        "先確認它真的會失敗，再修到它通過——**照 `checks` 的門檻逐條對**。",
         "選**最窄**的那個可執行檢查；測試跑不起來就不要硬造，"
         "改用最接近的可驗證方式並寫清楚。",
         "產出指紋（路徑／大小／SHA-256）、已做、未做、實際案例數——"
@@ -199,7 +236,7 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "總判由程式算，不採信自稱。",
     ],
     workflow.REWORK_DESIGN: [
-        "針對退回的原因重新設計，並在 rework_plan 裡**引用那個原因**。",
+        "交最快達到驗收（priority=fastest）與限制內整體最佳（priority=best）各一案，在 rework_plan 引用退回原因。",
         "同解法設計：追出會碰到的系統、畫兩種形狀、"
         "挑狀態只有一個擁有者的那個；理由從紀錄來。",
     ],
@@ -320,8 +357,18 @@ def contract_lines(contract: Dict[str, Any], brief: bool = False) -> List[str]:
                 # 規則不在提示詞裡，agent 就不會照做）。
                 # **範例與長說明留在磁碟**（`fbflow_read` 的 contract）。
                 detail = str(spec.get("kind", "欄位"))
+                # **合法值取代型別**（2026-11-26）：`action` 的型別是
+                # 「text」，但角色真正需要知道的是能填 close／rework／review。
+                # 用合法值換掉「text」——**不變長**，卻少一次退件。
+                values = workflow.allowed_values_of(field, spec)
+                if values:
+                    detail = values
                 standard = workflow.standard_of(field, spec)
                 rule = standard.split("；", 1)[1] if "；" in standard else ""
+                if values and "（" in rule:
+                    # **合法值已經列了，括號補充就不必再貼一次**
+                    # （`rework_type` 帶合法值又帶「英文也接受」＝同一件事講兩次）。
+                    rule = rule.split("（", 1)[0].strip()
                 if rule and len(rule) <= 80:
                     detail += "；%s" % rule
                 elif rule:
@@ -347,16 +394,30 @@ def contract_lines(contract: Dict[str, Any], brief: bool = False) -> List[str]:
                 lines.append("    %s" % spec["note"])
     else:
         lines.append("這一棒沒有要交的欄位。")
-    lines.append("**表單以外的欄位是附加項**——引擎不檢查它們，也不會因為它們退件。")
+    lines.append("**表單以外的欄位是附加項**——引擎不檢查。")
+    # **payload 必須是「物件」**（2026-12-01 live 實測）。
+    #
+    # 實測：WORKER 交 W-010 時把 payload **序列化成字串**送出 →
+    # 引擎的工具層回「INPUT-INVALID：payload 必須是物件」→ 它誤判成
+    # 「某些符號（×、…、—、／、§）會壞掉」，於是反覆用不同字元試探，
+    # 每次退件都燒掉一版 → 退件上限用光 → 整張單停擺。
+    #
+    # **那個錯誤訊息跟符號無關**（那是型別檢查）——但提示詞本來就該講清楚
+    # payload 的形狀，這裡明講（**一句就好**：派工提示詞有硬字數上限，
+    # adjudicate 棒滿版的預算只剩幾十字）。
+    lines.append("")
+    lines.append("**payload 必須是 JSON 物件**（不要先 json.dumps 成字串）。")
     if contract.get("required_note"):
         lines.append("")
         lines.append(contract["required_note"])
     handoff_fields = contract.get("handoff_fields") or []
     if handoff_fields:
         lines.append("")
-        lines.append("另外必須附上 handoff（交接檔，欄位固定八欄，缺了會被退件）：")
-        for field in handoff_fields:
-            lines.append("- %s" % field)
+        # **八欄壓成一行**（2026-11-26）：派工提示詞有 1,500 字硬上限，
+        # adjudicate 棒本來就會超標。欄位名一個都不能少（缺欄會被退件），
+        # 但不需要一個欄一行。
+        lines.append("另外附上 handoff（八欄，缺了會被退件）：%s"
+                     % "、".join(handoff_fields))
     return lines
 
 
@@ -438,6 +499,8 @@ def render_session_prompt(conn: sqlite3.Connection, session_id: str,
         lines.append("  message_id 必須是**這一輪平台新產生的**那個訊息 id"
                      "（每次交件都要新的，**不可沿用上一輪的**——"
                      "沿用會被引擎以 receipt.message_reused 退件）。")
+        lines.append("  **被退件時**：引擎會用**新的 task 與新的 message_id** 重新派"
+                     "給你 → 照抄**新**提示詞裡的那兩個值，不要沿用舊的。")
         lines.append("")
         lines.append("### 讀正本")
         lines.append("  fbflow_read(target_kind=work, target_id=%s)" % (work["id"] if work else ""))
@@ -455,6 +518,11 @@ def render_grill_prompt(task_id: str, project_root: str = "") -> str:
     **用自己的話複述** → 問使用者是否同意。**不建工單**——
     工單要等人類 `requirement confirm`（同意）之後才生成。
     """
+    documents = []
+    if project_root:
+        for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md"):
+            if os.path.isfile(os.path.join(project_root, name)):
+                documents.append(name)
     lines = [
         "【FBF ENGINE 專案啟動 · GRILL ME 派工】",
         "task_id: %s" % task_id,
@@ -464,15 +532,26 @@ def render_grill_prompt(task_id: str, project_root: str = "") -> str:
         "這是專案啟動的第 2 段（共 3 段）。**還不能生成工單。**",
         "",
         "## 你要做的事（GRILL ME）",
-        "1. 讀這個專案裡的任務／需求文件（路徑：%s）。" % (project_root or "專案根目錄"),
-        "2. 用追問的方式向使用者釐清四項：",
-        "   - 任務範圍（做什麼／不做什么）",
-        "   - 目標（完成後要達成什麼）",
-        "   - 需求（可驗證的條件）",
-        "   - 預期產出（具體交付物）",
-        "   一次只問一題，每題附上你自己的猜測；不奉承。",
-        "3. 四項都清楚後，**用你自己的話完整複述一遍**（任務、範圍、目標、產出）。",
-        "4. 複述完，明確問使用者：「以上理解是否同意？同意後才會生成工單。」",
+        "先讀這個專案裡的任務／需求文件（路徑：%s）。" % (project_root or "專案根目錄"),
+        "根目錄現有的常用文件：" + ("、".join(documents) or "未列出") + "。優先核對使用者指定的資料。",
+        "1. 草擬規格：依現有資料建立或更新同一份功能規格草稿，"
+        "涵蓋目標、範圍、具體交付物與可驗證的完成條件。將未決事項標在草稿中。",
+        "2. 釐清歧義：只追問仍會影響範圍、結果或驗收的歧義。"
+        "已清楚的項目直接沿用；沒有實質缺口就跳過提問。一次只問一題，"
+        "附上你的建議答案，並把使用者的答案回寫到同一份草稿。",
+        "2b. **問清楚驗證邊界要切到哪一層**（這是需求的一部分，不是細節）："
+        "邏輯（程式分支與防護行為正確，mock 可驗）／"
+        "鏈路（上游真的收件、下游真的執行，必須真打）／"
+        "產出（真產出的人眼可感知品質，必須真打＋人工看）。"
+        "含「history 真的回 X」「API 真的收到」「隊列真的有」字樣的是鏈路層，"
+        "mock 驗不了它。**把答案放進 fbflow_requirement_draft 的 validation_layers**。",
+        "3. 檢查規格：檢查規格是否完整、明確、一致且可驗證，"
+        "依工作檢查適用的例外與邊界。若找到實質缺口，回到釐清步驟 並更新草稿後重查。"
+        "這份清單只檢查需求品質，由審閱者確認；實作驗收方式留待 acceptance_design。",
+        "   沿用專案的需求文件；沒有既有位置時在對話中整理同一份草稿。",
+        "4. 規格清楚後，用**自己的話**複述目標、範圍、交付物與完成條件。"
+        "用 fbflow_requirement_draft 儲存草稿，將需求 ID 和版本一起交給使用者確認。若有規格檔，附上路徑。",
+        "   複述完，明確問使用者：「以上理解是否同意？同意後才會生成工單。」",
         "",
         "## 禁止",
         "- 不要用 fbflow_work_create（需求未經人類確認前不得建工單）。",
@@ -482,7 +561,7 @@ def render_grill_prompt(task_id: str, project_root: str = "") -> str:
         "## 給人類的三段說明",
         "段 1：三個角色席位加入（join 已建 P1／T1／W1；session 認領或 tick 自動 enroll）。",
         "段 2：你現在這一段——GRILL ME 釐清 + 複述 + 問同意。",
-        "段 3：人類跑 `fbf.py requirement confirm --text ... --criterion ...` 表示同意後，",
+        "段 3：人類跑 `fbf.py requirement confirm --id <需求 ID> --version <草稿版本>` 後，",
         "      engine 才生成工單、走 design→…→closed。",
         "",
         "交件方式：這一棒**沒有 payload 要交**。把複述與提問直接回覆給使用者即可。",
@@ -532,17 +611,44 @@ def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
         lines.append("   表示人類尚未 requirement confirm——回報這個狀況並結束，不要自己補需求。")
         lines.append("")
     lines += [
-        "本輪你必須自己完成下面三件事，不准回頭問人類：",
+        "本輪你必須自己完成下面三件事，不准回頭問人類"
+        "（**唯一的例外**：需求的驗證層級寫得不夠清楚——見下面第 4 點）：",
         "1. 需求 id 已列在上方；需要全文就呼叫 fbflow_read(target_kind=requirement, target_id=<id>)。",
         "2. 依三句話原則把需求拆成工單（通常 1–5 張）：",
+        "   依使用者可觀察的結果拆單，先建前置工單，再將其 ID 填入後續工單的 depends_on。",
         "   一件工單要能用三句話描述完（標題、目標、交件方式）；描述不完就再拆。",
         "   一張工單＝一條端到端可驗收的垂直切片。",
-        "3. 逐張呼叫 fbflow_work_create(title, requirement_id, content, expected_outputs, milestone_id) 建工單：",
+        "   **單張工單的施工時間原則上不超過 30 分鐘**——這是判斷依據不是硬門檻，",
+        "   拆不動就明講：在 content 寫清楚預估超過 30 分鐘與原因，不要硬拆成假的兩張。",
+        "   **實測依據**：988 頁那張單獨燒掉全案 81.9% 的 token、跑了 182 分鐘；",
+        "   12 頁的試點單只要 15 分鐘（量差 13 倍，工單數只差 1 張）。",
+        "   " + workflow.BIG_FILE_ESTIMATE_NOTE,
+        "3. 逐張呼叫 fbflow_work_create 建工單：",
         "   - title：這個工單叫什麼（動詞＋對象）",
         "   - requirement_id：第 1 步拿到的已確認需求 id（必填，不可留空）",
         "   - content：用自己的話寫清標題／目標／交件方式",
-        "   - expected_outputs：具體檔案或結果清單（字串陣列）",
+        "   - expected_outputs：具體結果清單；指定必交檔案時使用 {\"path\": \"相對路徑\"}。",
+        "   - depends_on：必須先結案的既有工單 ID 清單。",
         "   - milestone_id：沒有里程碑就傳空字串",
+        "   - **validation_layers：這張單驗哪幾層**（logic／chain／output）",
+        "   - **layer_ownership：需求宣告但這張單不驗的層，歸屬哪張單**"
+        "（{\"chain\": \"W-011\"}）——沒有歸屬＝責任真空，引擎會擋。",
+        "",
+        workflow.VALIDATION_LAYER_NOTE,
+        "",
+        "4. **逐條核對驗收層級**：每條 check 標明驗哪一層、用什麼方式取證"
+        "（mock／真打／人工看）。**需求的 success_criterion 沒把層級寫清楚**"
+        "（鏈路字樣卻只宣告邏輯層、或某層沒歸屬）→ **不要自己猜**："
+        "停下切單，回頭發動 GRILL 補訪談（草稿版本 +1、USER 重新確認後才繼續拆）。",
+        "",
+        "**相依工單怎麼讓它們並行（重要）**：",
+        "- 若 B 真的需要 A 的**產出**才能做 → depends_on=[A]，B 等 A 結案。",
+        "- 若 B 只需要 A 的**介面／資料格式**就能先做 → 不要用 depends_on 把它卡死，",
+        "  改用 contract_on={\"A\": \"契約摘要\"}：契約摘要寫清楚 A 會產出的介面、",
+        "  欄位、資料格式或假產出（DUMMY）。**這樣 B 不用等 A 結案就能開工。**",
+        "- 用了 contract_on 就**必須另外開一張「一致性比對」工單**（depends_on 列出",
+        "  全部相關工單），在真實產出都出來後比對——沒有這張比對單，",
+        "  DUMMY 與真實產出的落差會沒人發現。",
         "",
         "**絕對禁止**（實測踩過的錯誤，不要重犯）：",
         "- 禁止問人類「標題要什麼／需求 id 是什麼／內容要什麼」——所有資訊你都可以從",
@@ -551,8 +657,7 @@ def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
         "- 禁止用 python 直寫 SQLite 或呼叫 fbf.py CLI——建工單的唯一通道是 MCP 工具。",
         "- 禁止在工單建完前結束回合；本輪唯一正常的結束方式是「所有工單都已建立」。",
         "",
-        "第一張工單建出來後，引擎會自動收掉這張派工；後續工單照同一規則繼續建，",
-        "直到已確認需求都被覆蓋。建完後回報每張工單的 work_id 與三句話摘要。",
+        "建完後呼叫 fbflow_decompose_complete(task_id)，引擎核對需求覆蓋後才放行派工。",
         "",
         "讀正本（唯讀）：",
         "  fbflow_status()",

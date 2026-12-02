@@ -15,6 +15,14 @@
 2. 多一組 `session bind`／`session list`／`session revoke`——
    規格第 7 節要求「host 綁定的 session 身分」是主證據，
    但 §11 的命令清單沒有任何建立綁定的入口。沒有它，MCP 寫入工具永遠是關閉的。
+
+第三處調整（2026-11-30，補引擎缺口②）：
+3. 多一組 `threshold approve`——**「門檻不得降低」唯一的出路**。
+   有些門檻結構性不可達（實例：macOS TCC 擋掉 launchd 讀 ~/Documents），
+   沒有這條路，單子會永遠僵住（角色不能改、不改又過不了）。
+   它**只在人的通道**（跟 `requirement confirm` 同一個理由）：
+   角色的動作不能自己核准自己要的放寬，否則那條規則形同虛設。
+   配套規則（一次核准只對一次修訂有效、只限那張單的那幾條 check）見 spec。
 """
 from __future__ import annotations
 
@@ -191,6 +199,11 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                                    (args.id,)).fetchone()
                 if row is None:
                     return _err("requirement.missing", "找不到需求 %s" % args.id)
+                if row["draft_version"] is not None:
+                    if args.version != row["draft_version"]:
+                        return _err("requirement.stale", "請核對草稿版本後再確認")
+                    if row["confirmed_at"]:
+                        return _out({"ok": True, "requirement": dict(row)})
                 conn.execute("UPDATE requirements SET confirmed_at = ? WHERE id = ?",
                              (store.now(), args.id))
                 requirement_id = args.id
@@ -221,6 +234,20 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                               detail={"superseded_by": requirement_id})
             store.journal(conn, "requirement.confirm", requirement_id,
                           actor=args.confirmed_by or "human")
+            # **專案曾經結案 → 記一笔「又有新工作了」**（2026-11-28）。
+            #
+            # ⚠️ **這裡不發新的專案代碼**：使用者裁決——「專案已結案，
+            # 不管是不是復盤完了，**只要開新工單**，就視為新專案」。
+            # 觸發點是**開新工單**，不是確認需求（確認需求只是新工作的起頭）。
+            # 所以這裡只記錄，**新代碼由 `create_work` 發**——
+            # 這樣工單才會記在**新**代碼底下（那一輪才對得上）。
+            reopened = False
+            if project.is_closed(conn):
+                store.journal(conn, "project.work_pending", project.current_code(conn),
+                              actor=args.confirmed_by or "human",
+                              detail={"reason": "確認了新需求 %s" % requirement_id,
+                                      "note": "下一張工單開出來時會發新的專案代碼"})
+                reopened = True
             # 人類同意 = GRILL 段的完成訊號 → 收掉還開著的 grill task，
             # 下一輪 tick 才會開始生成工單（三段中的第 3 段）。
             grill_ids = [r["id"] for r in conn.execute(
@@ -237,7 +264,65 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
         row = conn.execute("SELECT * FROM requirements WHERE id = ?",
                            (requirement_id,)).fetchone()
         return _out({"ok": True, "requirement": dict(row),
-                     "grill_tasks_closed": grill_ids})
+                     "grill_tasks_closed": grill_ids,
+                     # 舊欄位保留；現在代表「已結案的專案又有新工作了」。
+                     "project_reopened": reopened,
+                     # **新語意**：下一張工單開出來時會發**新的專案代碼**
+                     # （使用者裁決 2026-11-28：專案已結案就開新工單＝新專案）。
+                     "new_project_on_next_work": reopened,
+                     "project_code": project.current_code(conn)})
+    finally:
+        conn.close()
+
+
+def cmd_project_codes(args: argparse.Namespace) -> int:
+    """**這個專案開過幾輪**——每一輪一個專案代碼（2026-11-28）。
+
+    **唯讀**：只查 `project_codes` 表。
+
+    專案代碼是生命週期的錨點：走建立流程發第一個；
+    專案已結案又開了新工單 → 發下一個。
+    這一列就是「這個專案的生命史」。
+    """
+    conn = _conn(args)
+    try:
+        rows = conn.execute(
+            "SELECT code, seq, state, reason, created_at, closed_at"
+            " FROM project_codes ORDER BY seq").fetchall()
+        works = conn.execute(
+            "SELECT project_code, COUNT(*) AS n FROM works"
+            " WHERE project_code IS NOT NULL AND project_code <> ''"
+            " GROUP BY project_code").fetchall()
+        return _out({"ok": True,
+                     "current_code": project.current_code(conn),
+                     "codes": [dict(r) for r in rows],
+                     "works_per_code": [dict(r) for r in works]})
+    finally:
+        conn.close()
+
+
+def cmd_project_reopen(args: argparse.Namespace) -> int:
+    """**專案已結案、又有了新工作 → 開一個新專案（發新的專案代碼）。**
+
+    **2026-11-28 使用者裁決**：
+    - 走**專案建立流程** → 一個新專案代碼。
+    - **專案已結案**（不管復盤做完沒）→ **只要開新工單，就視為新專案** → 新代碼。
+
+    這個指令是**手動**的那一個：人說「這個專案要重來」→ 立刻發新代碼。
+    （自動的那一個在 `create_work`：專案已結案時開新工單 → 發新代碼。）
+
+    **不動的**：已結案的工單、上一輪的結案理由（那是歷史）。
+    """
+    conn = _conn(args)
+    try:
+        result = engine.start_new_project(
+            conn, actor=getattr(args, "actor", None) or "human",
+            reason=getattr(args, "reason", None) or "手動開新專案")
+        review = conn.execute(
+            "SELECT state, version FROM project_reviews WHERE id = ?",
+            (project.review_id(conn),)).fetchone()
+        result["project_review"] = dict(review) if review else None
+        return _out(result)
     finally:
         conn.close()
 
@@ -293,6 +378,28 @@ def cmd_engine_status(args: argparse.Namespace) -> int:
             seats = coordinator.seat_status()
             # **巡檢**：哪張單有問題（停滯、派不到、等人太久…）。
             health = coordinator.health_check()
+            # **引擎版本落後的席位**（2026-11-26）：
+            # session 的 MCP server 是它啟動時那一版 → 引擎升級後它還是舊版
+            # → 新增的工具它看不到、用不了。
+            # **重連只能由人做**（bracketed paste 擋掉斜線指令）→
+            # 所以引擎的责任是**把這件事講清楚**。
+            engine_status = {
+                "current_version": engine.ENGINE_VERSION,
+                "sessions": [],
+            }
+            for seat in seats:
+                session_id = seat.get("session_id") or ""
+                if not session_id:
+                    continue
+                status = coordinator.session_engine_status(session_id)
+                engine_status["sessions"].append({
+                    "role": seat.get("role"),
+                    "short_name": seat.get("short_name"),
+                    "session_id": session_id,
+                    "engine_version": status.get("engine_version"),
+                    "stale": bool(status.get("stale")),
+                    "hint": status.get("hint") or "",
+                })
         finally:
             coordinator.close()
         return _out({
@@ -307,12 +414,14 @@ def cmd_engine_status(args: argparse.Namespace) -> int:
             # **上下文收合紀錄**：哪個 session 什麼時候 compact 過、
             # 引擎又叫它收合過幾次（source：detected／requested）。
             "compacts": compact.ledger_snapshot(conn),
-            # **目前用哪一種收合方式**（compact＝壓縮／reset＝清空對話）。
+            # **目前用哪一種收合方式**（compact＝壓縮成摘要；reset 已拿掉）。
             "compact_mode": compact.mode_of(conn),
             "milestones": [dict(m) for m in milestones],
             "awaiting": [dict(a) for a in awaiting],
             "seats": seats,
             "stale_seats": [s for s in seats if s.get("stale")],
+            # **引擎版本**（2026-11-26）：哪些 session 還是舊版 → 需要人重連。
+            "engine": engine_status,
             "lease": lease,
             "health": health,
         })
@@ -370,6 +479,29 @@ def cmd_awaiting_resolve(args: argparse.Namespace) -> int:
         coordinator.close()
 
 
+# ---------------------------------------------------------------- threshold
+
+def cmd_threshold_approve(args: argparse.Namespace) -> int:
+    """**人核准**某一張單的驗收方式修訂（門檻放寬／required 改 false）。
+
+    **這是「門檻不得降低」唯一的出路**（2026-11-30，補引擎缺口②）：
+    有些門檻**結構性不可達**（例：macOS TCC 擋掉 launchd 讀 ~/Documents，
+    「launchd 常駐」在這台機器永遠過不了）→ 沒有這條路，單子就僵住。
+
+    **只有人走這條路**：agent 不能自己核准自己要的放寬。
+    **一次核准只對一次修訂有效**（用掉就要再核准）。
+    """
+    coordinator = engine.Coordinator(_project_root(args))
+    try:
+        result = coordinator.approve_threshold_revision(
+            args.work, args.check or [], args.reason or "",
+            actor=args.approved_by or "human")
+        return _out(result) if result.get("ok") else _err(
+            result.get("code", "UNKNOWN"), result.get("message", ""))
+    finally:
+        coordinator.close()
+
+
 # ---------------------------------------------------------------- dashboard
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
@@ -413,10 +545,32 @@ def cmd_project_close(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- review
 
+def cmd_review_summary(args: argparse.Namespace) -> int:
+    conn = _conn(args)
+    try:
+        with store.tx(conn):
+            review_id = args.id or project.review_id(conn)
+            row = conn.execute("SELECT * FROM project_reviews WHERE id=?", (review_id,)).fetchone()
+            if row is None or row["state"] != workflow.PR_CLOSED:
+                return _err("review.not_closed", "找不到已結案的專案檢視")
+            if args.feedback is not None:
+                if not args.feedback.strip() or row["human_feedback"] is not None:
+                    return _err("review.feedback_invalid", "請提供非空回饋，每輪可補一次")
+                conn.execute("UPDATE project_reviews SET human_feedback=? WHERE id=?",
+                             (args.feedback.strip(), review_id))
+                row = conn.execute("SELECT * FROM project_reviews WHERE id=?", (review_id,)).fetchone()
+            return _out({"ok": True, "review": dict(row)})
+    finally:
+        conn.close()
+
+
 def cmd_review_improvements(args: argparse.Namespace) -> int:
     """引擎改善建議（**結案復盤的產出**）。
 
     **唯讀**：只讀 `engine_improvements` 表，不寫正本。
+
+    **每筆帶 `review_id`＝那一輪的專案代碼**（2026-11-28）→
+    看得出「這是哪一輪提出的」，也看得出有沒有重複提同一件事。
     """
     conn = _conn(args)
     try:
@@ -425,10 +579,15 @@ def cmd_review_improvements(args: argparse.Namespace) -> int:
             " FROM engine_improvements ORDER BY id DESC").fetchall()
         review = conn.execute(
             "SELECT * FROM project_reviews WHERE id = ?",
-            (engine.PROJECT_REVIEW_ID,)).fetchone()
+            (project.review_id(conn),)).fetchone()
+        codes = conn.execute(
+            "SELECT code, seq, state, reason, created_at, closed_at"
+            " FROM project_codes ORDER BY seq").fetchall()
         return _out({"ok": True,
+                     "project_code": project.current_code(conn),
                      "improvements": [dict(r) for r in rows],
-                     "project_review": dict(review) if review else None})
+                     "project_review": dict(review) if review else None,
+                     "project_codes": [dict(r) for r in codes]})
     finally:
         conn.close()
 
@@ -454,6 +613,57 @@ def cmd_review_improvement_status(args: argparse.Namespace) -> int:
         return _out({"ok": True, "id": int(args.improvement_id),
                      "status": args.status,
                      "target": row["target"], "suggestion": row["suggestion"]})
+    finally:
+        conn.close()
+
+
+def cmd_review_post_close(args: argparse.Namespace) -> int:
+    """**結案後的改善詢問**（2026-11-26）：問了沒、USER 答了什麼、三類產出。
+
+    **唯讀**：只查表，不寫正本。
+    """
+    conn = _conn(args)
+    try:
+        review = conn.execute(
+            "SELECT * FROM post_close_reviews WHERE id = ?",
+            (project.post_close_id(conn),)).fetchone()
+        skill_rows = conn.execute(
+            "SELECT id, review_id, skill, target, suggestion, reason, status, created_at"
+            " FROM skill_improvements ORDER BY id DESC").fetchall()
+        new_rows = conn.execute(
+            "SELECT id, review_id, name, purpose, source, status, created_at"
+            " FROM new_skill_requests ORDER BY id DESC").fetchall()
+        engine_rows = conn.execute(
+            "SELECT id, review_id, target, suggestion, reason, status, created_at"
+            " FROM engine_improvements WHERE review_id = ? ORDER BY id DESC",
+            (project.post_close_id(conn),)).fetchall()
+        return _out({"ok": True,
+                     "post_close_review": dict(review) if review else None,
+                     "mcp_improvements": [dict(r) for r in engine_rows],
+                     "skill_improvements": [dict(r) for r in skill_rows],
+                     "new_skill_requests": [dict(r) for r in new_rows]})
+    finally:
+        conn.close()
+
+
+def cmd_review_instructions(args: argparse.Namespace) -> int:
+    """**工作指示（WI）**：跨工單累積的經驗庫。
+
+    **唯讀**：只查 `work_instructions` 表。
+
+    WI 是「這張單踩過什麼坑、怎麼解的」——留給**後面同類的工單**用的。
+    """
+    conn = _conn(args)
+    try:
+        limit = int(args.limit or 50)
+        rows = conn.execute(
+            "SELECT id, work_id, tags, problem, solution, created_at"
+            " FROM work_instructions ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return _out({"ok": True, "instructions": [
+            {"id": r["id"], "work_id": r["work_id"],
+             "tags": json.loads(r["tags"] or "[]"),
+             "problem": r["problem"], "solution": r["solution"],
+             "created_at": r["created_at"]} for r in rows]})
     finally:
         conn.close()
 
@@ -788,8 +998,11 @@ def cmd_contract(args: argparse.Namespace) -> int:
 def cmd_compact_mode(args: argparse.Namespace) -> int:
     """設定這個專案的**上下文收合方式**。
 
-    - `reset`（預設）：清空對話、**session 不變**——模型、權限、工具設定全部留著。
-    - `compact`：壓縮成摘要（保留脈絡）。
+    - `compact`（唯一）：壓縮成摘要（保留脈絡）。
+
+    **`reset`（清空對話）已拿掉**（2026-12-01 使用者裁決）：
+    `/clear` 會把 session 的**專屬 UUID 一起清掉** → 那個 session
+    之後每次寫入都被 `G-SESSION-UNVERIFIED` 擋掉 → 它手上的單永遠交不出去。
 
     **沒有「換一個 session」這個選項**：新 session 會用預設值重新開始，
     使用者配給那個 session 的模型與設定會不見（使用者裁決 2026-11-25）。
@@ -818,6 +1031,7 @@ def cmd_compact_status(args: argparse.Namespace) -> int:
         return _out({"ok": True, "mode": compact.mode_of(conn),
                      "modes": list(compact.MODES),
                      "compacts": compact.ledger_snapshot(conn),
+                     "trigger": compact.AUTO_COMPACT_REQUEST,
                      "commands": {agent: compact.AGENT_COMMANDS.get(agent, {})
                                   for agent in sorted(compact.AGENT_COMMANDS)}})
     finally:
@@ -870,6 +1084,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_req_sub = p_req.add_subparsers(dest="action")
     p_conf = p_req_sub.add_parser("confirm", help="確認需求（或建立並確認）")
     p_conf.add_argument("--id", default="")
+    p_conf.add_argument("--version", type=int)
     p_conf.add_argument("--text", default="")
     p_conf.add_argument("--criterion", default="")
     p_conf.add_argument("--confirmed-by", default="")
@@ -899,6 +1114,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_await_resolve.set_defaults(func=cmd_awaiting_resolve)
     p_await.set_defaults(func=lambda a: _err("usage", "awaiting 要指定子命令"))
 
+    p_thr = sub.add_parser("threshold", help="驗收門檻的人為核准")
+    p_thr_sub = p_thr.add_subparsers(dest="action")
+    p_thr_appr = p_thr_sub.add_parser(
+        "approve", help="核准修訂某一條驗收門檻（一次核准只對一次修訂有效）")
+    p_thr_appr.add_argument("--work", required=True, help="工單 ID")
+    p_thr_appr.add_argument("--check", action="append", default=[],
+                             help="要核准的 check id（可重複；例：--check AC-01）")
+    p_thr_appr.add_argument("--reason", required=True,
+                             help="為什麼這條門檻在這個環境結構上不可達")
+    p_thr_appr.add_argument("--approved-by", default="",
+                             help="核准者（預設 human）")
+    p_thr_appr.set_defaults(func=cmd_threshold_approve)
+    p_thr.set_defaults(func=lambda a: _err("usage", "threshold 要指定子命令"))
+
     p_dash = sub.add_parser("dashboard", help="後台網頁（唯讀儀表板）")
     p_dash.add_argument("--host", default=dashboard.DEFAULT_HOST,
                          help="監聽位址（預設 %s；只有本機看得到）"
@@ -913,6 +1142,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_close = p_project_sub.add_parser("close", help="結案（需通過雙向追溯）")
     p_close.add_argument("--confirmed-by", default="")
     p_close.set_defaults(func=cmd_project_close)
+    p_reopen = p_project_sub.add_parser(
+        "reopen", help="專案已結案 → 開新專案（發新的專案代碼）")
+    p_reopen.add_argument("--reason", default="")
+    p_reopen.set_defaults(func=cmd_project_reopen)
+    p_codes = p_project_sub.add_parser(
+        "codes", help="這個專案開過幾輪（每一輪一個專案代碼）")
+    p_codes.set_defaults(func=cmd_project_codes)
     p_project.set_defaults(func=lambda a: _err("usage", "project 要指定子命令"))
 
     p_install = sub.add_parser("install", help="安裝這個 MCP（全域，不綁任何專案）")
@@ -969,6 +1205,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_review = sub.add_parser("review", help="結案復盤與退件紀錄")
     p_review_sub = p_review.add_subparsers(dest="action")
+    p_summary = p_review_sub.add_parser("summary", help="結案結果與選填回饋")
+    p_summary.add_argument("--id", default="")
+    p_summary.add_argument("--feedback")
+    p_summary.set_defaults(func=cmd_review_summary)
     p_impr = p_review_sub.add_parser("improvements", help="引擎改善建議")
     p_impr.set_defaults(func=cmd_review_improvements)
     p_impr_st = p_review_sub.add_parser(
@@ -980,6 +1220,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rej = p_review_sub.add_parser("rejections", help="退件 LOG")
     p_rej.add_argument("--limit", type=int, default=50)
     p_rej.set_defaults(func=cmd_review_rejections)
+    p_pc = p_review_sub.add_parser(
+        "post-close", help="結案後的改善詢問：問了沒、USER 答了什麼、三類產出")
+    p_pc.set_defaults(func=cmd_review_post_close)
+    p_wi = p_review_sub.add_parser(
+        "instructions", help="工作指示（WI）：跨工單累積的經驗庫")
+    p_wi.add_argument("--limit", type=int, default=50)
+    p_wi.set_defaults(func=cmd_review_instructions)
     p_review.set_defaults(func=lambda a: _err("usage", "review 要指定子命令"))
 
     p_session = sub.add_parser("session", help="session 綁定（host 憑證）")

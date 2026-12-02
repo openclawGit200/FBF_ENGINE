@@ -23,7 +23,7 @@ import os
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import hostterm, ocserver, prompts
+from . import hostterm, ocserver, prompts, workflow
 
 #: presence 三態
 BUSY = "busy"
@@ -90,9 +90,11 @@ class PresenceUnknown(Exception):
 class DispatchError(Exception):
     """派送失敗。`state` 說明是「明確失敗」還是「狀態不明」。"""
 
-    def __init__(self, message: str, state: str = "failed"):
+    def __init__(self, message: str, state: str = "failed", request_id: str = ""):
         super().__init__(message)
         self.state = state
+        #: 宿主回的 durable request id（有的話）→ 可用來**重播觀察**（2026-12-01）。
+        self.request_id = request_id or ""
 
 
 # ---------------------------------------------------------------- API
@@ -217,24 +219,64 @@ def presence_detail(endpoint: str, session_id: str,
 # ---------------------------------------------------------------- 派工
 
 def send_hostterm(root: str, row: Dict[str, Any], text: str,
-                  cli: str = "", wait_submit: int = 30) -> Dict[str, Any]:
+                  cli: str = "", wait_submit: int = 30,
+                  verbatim: bool = False) -> Dict[str, Any]:
     """把提示詞送進宿主（host CLI）管理的終端 session。
 
     角色表的 `session_id` 就是宿主終端 handle（`term_…`）。
     送達語義與 OpenCode 原生相容（delivered / submitted），但**沒有
     OpenCode server 介入**——draw from `hostterm` 模組。
+
+    `verbatim=True` → **逐字輸入**（斜線指令只有這樣才會被宿主當指令執行）。
     """
     session_id = row.get("session_id") or ""
     handle = row.get("delivery_handle") or session_id
     if not handle:
         raise hostterm.HostSendError("沒有終端 handle，無法派工", "failed")
     try:
-        result = hostterm.send(handle, text, cli=cli, wait_submit=wait_submit)
+        result = hostterm.send(handle, text, cli=cli, wait_submit=wait_submit,
+                               verbatim=verbatim)
     except hostterm.HostSendError as exc:
         state = exc.state if exc.state in ("failed", "unknown") else "failed"
-        raise DispatchError(str(exc), state)
+        raise DispatchError(str(exc), state, request_id=exc.request_id)
+    if result.get("state") == "failed":
+        # **確定沒送達**（例：終端行程被換掉）→ 走失敗路徑（退避重送）
+        # → **不要**把它當成「送出了但不確定」。
+        raise DispatchError(result.get("detail") or "宿主回報這一筆沒送達",
+                            "failed", request_id=result.get("request_id", ""))
     return {"state": result["state"], "channel": "host_terminal",
-            "detail": result.get("detail", "")}
+            "detail": result.get("detail", ""),
+            # **durable receipt 一起帶出去**（2026-12-01）：
+            # 引擎要把它存進 outbox，之後才能用 `observe_hostterm` 重播觀察。
+            "request_id": result.get("request_id", ""),
+            "process_incarnation": result.get("process_incarnation", ""),
+            "observation": result.get("observation", ""),
+            "stages": result.get("stages", []),
+            "provider": result.get("provider", "")}
+
+
+def observe_hostterm(root: str, row: Dict[str, Any], text: str, request_id: str,
+                     cli: str = "", wait_submit: int = 30) -> Dict[str, Any]:
+    """**重播觀察**：用同一個 request id 問宿主「剛才那一筆到底送達沒有」。
+
+    **不會再送一次**（宿主回放結果）→ 這是「送達狀態不明」能收斂的原因。
+    """
+    handle = row.get("delivery_handle") or row.get("session_id") or ""
+    if not handle:
+        raise DispatchError("沒有終端 handle，無法觀察", "failed")
+    try:
+        result = hostterm.observe(handle, text, request_id, cli=cli,
+                                  wait_submit=wait_submit)
+    except hostterm.HostSendError as exc:
+        state = exc.state if exc.state in ("failed", "unknown") else "unknown"
+        raise DispatchError(str(exc), state, request_id=exc.request_id)
+    return {"state": result["state"], "channel": "host_terminal",
+            "detail": result.get("detail", ""),
+            "request_id": result.get("request_id", "") or request_id,
+            "process_incarnation": result.get("process_incarnation", ""),
+            "observation": result.get("observation", ""),
+            "stages": result.get("stages", []),
+            "provider": result.get("provider", "")}
 
 
 def send_opencode(root: str, session_id: str, text: str, workdir: str = "",
@@ -297,7 +339,8 @@ def send_opencode(root: str, session_id: str, text: str, workdir: str = "",
 
 def send_to_session(root: str, row: Dict[str, Any], text: str,
                     notif_id: str = "", wait: bool = False,
-                    binary: str = "opencode", endpoint: str = "") -> Dict[str, Any]:
+                    binary: str = "opencode", endpoint: str = "",
+                    verbatim: bool = False) -> Dict[str, Any]:
     """依角色列（含 `session_id`／`delivery_handle`）送出提示詞。
 
     `endpoint` 空 → 由 `ocserver` 唯讀探索既有 server（**不會**自己開一個）。
@@ -305,6 +348,9 @@ def send_to_session(root: str, row: Dict[str, Any], text: str,
     路由規則：`session_id`（或 `delivery_handle`）以宿主終端 handle
     開頭（`term_…`）→ `send_hostterm`（host CLI 終端）；否則走 OpenCode 原生
     `send_opencode`。這是**同一份 outbox、同一套狀態語義**，只是投遞媒體不同。
+
+    `verbatim=True` → 宿主終端走**逐字輸入**（斜線指令才會被當指令執行）；
+    OpenCode 原生通道沒有逐字輸入這種事 → 忽略這個旗標。
     """
     session_id = row.get("session_id") or ""
     handle = row.get("delivery_handle") or session_id
@@ -312,7 +358,7 @@ def send_to_session(root: str, row: Dict[str, Any], text: str,
         # cli 留空 → resolve_cli 走 PATH／環境變數／macOS 應用程式內附 CLI。
         # 寫死命令名會繞過後兩層——宿主 CLI 不在 PATH 時派工必失敗。
         return send_hostterm(root, row, text,
-                             cli="", wait_submit=30)
+                             cli="", wait_submit=30, verbatim=verbatim)
     return send_opencode(root, session_id, text,
                          workdir=row.get("workdir") or "", binary=binary,
                          wait=wait, notif_id=notif_id, endpoint=endpoint)
@@ -347,7 +393,10 @@ def build_dispatch_text(task: Dict[str, Any], work: Optional[Dict[str, Any]],
                         contract: Dict[str, Any], role: str,
                         extra: str = "", *,
                         skill: str = "", output_dir: str = "",
-                        method_notes: Optional[List[str]] = None) -> str:
+                        method_notes: Optional[List[str]] = None,
+                        instructions: Optional[List[Dict[str, Any]]] = None,
+                        engine_hint: str = ""
+                        ) -> str:
     """組派工訊息。
 
     **必須包含 `task_id`**——回執核對靠它把平台訊息與這次任務對上。
@@ -373,16 +422,31 @@ def build_dispatch_text(task: Dict[str, Any], work: Optional[Dict[str, Any]],
     if output_dir:
         lines.append("產出資料夾：%s" % output_dir)
     lines.append("")
-    lines.append("先讀這張工單的**正本快照**（內容、驗收方式、既有解法）："
-                 "fbflow_read(target_kind=work, target_id=%s)。"
+    # **一句話指路**（2026-11-26）：正本快照與每欄規格在同一次
+    # `fbflow_read` 裡 → 合成一行，兩處重複的文字省下來。
+    #
+    # **2026-11-30 補兩個鍵**：派工提示詞要求角色「照 PLANNER 設計好的
+    # 驗收方式自檢」，卻**沒說那個驗收方式在哪**——角色於是照自己手上
+    # 的舊契約交件，驗收才發現落差，一整輪施工白做（live 實測：
+    # WORKER 照被取代工單的舊驗收條件施工，換新工單後契約差十幾處）。
+    # `work`→`content`＝這張單的施工契約；`checks`＝PLANNER 設計的驗收條件。
+    lines.append("先讀正本快照："
+                 "fbflow_read(target_kind=work, target_id=%s)"
+                 " → 這張單要做成什麼樣子在 `work`→`content`、"
+                 "驗收條件在 `checks`、每欄規格在 `contract`→`field_specs`"
+                 "（正本在磁碟上，不要靠猜）。"
                  % (work or {}).get("id", ""))
     lines.append("")
     lines.append("## 現在這一棒：要交的東西")
     lines.append("")
     lines.extend(prompts.contract_lines(contract, brief=True))
-    lines.append("")
-    lines.append("**每一欄的標準與範例**在 `fbflow_read(target_kind=work)` 的"
-                 "`contract` → `field_specs`（規格留在磁碟上，不要靠猜）。")
+    # **「先前同類工作的經驗」的位置**：
+    # 放在「要交的東西」之後、「方法」之前——先知道要做什麼，
+    # 再看別人已經踩過什麼。
+    # **內容等核心段組完再回填**（見下方）：先算完整核心佔多少，
+    # 剩下的空間才分給 WI。**寧可少帶一條經驗，不可讓提示詞爆掉**
+    # （爆掉＝整段被安全篩選擋下，角色什麼都收不到）。
+    wi_slot = len(lines)
     if method_notes:
         lines.append("")
         lines.append("## 方法（怎麼做這件事）")
@@ -392,19 +456,52 @@ def build_dispatch_text(task: Dict[str, Any], work: Optional[Dict[str, Any]],
         lines.append("- 其餘方法要點見專案 SKILL 的〈方法〉段（完整內容在磁碟上）。")
     lines.append("")
     lines.append("## 怎麼交")
-    lines.append("用 MCP 工具回報（不是 CLI）。")
-    lines.append("  fbflow_report_work(task_id, work_id, expected_version, payload, message_id)")
-    lines.append("  - payload 要含上面「現在這一棒」列出的每一個欄位，外加 `handoff`。")
-    lines.append("  - stage 可留空：引擎依 task_id 判斷這一棒。")
+    lines.append("用 MCP 工具回報（不是 CLI）："
+                 "fbflow_report_work(task_id, work_id, expected_version, payload, message_id)")
+    lines.append("  - payload 含上面每一欄，外加 `handoff`；stage 可留空（引擎依 task_id 判斷）。")
     lines.append("  - message_id **照抄上面派工訊息裡那個**（引擎為這一輪發的）。"
-                 "不要自己編，**不可沿用上一輪的**——"
-                 "沿用／自編會被引擎以 receipt.message_reused 退件。")
+                 "不要自己編，**不可沿用上一輪的**——沿用／自編會被引擎以 "
+                 "receipt.message_reused 退件。")
     lines.append("  - 收到退件時版本會 +1：先用 fbflow_read 重讀再重交。")
     lines.append("")
-    lines.append("讀取：")
-    lines.append("  fbflow_read(target_kind=work, target_id=%s)" % (work or {}).get("id", ""))
+    # **不重複貼 fbflow_read**——上面已經給過一次正本快照的讀法。
+    # 這裡只補 `fbflow_status`（狀態查詢；**引擎版本落後的提醒也在那裡**）。
     lines.append("  fbflow_status()")
     if extra:
         lines.append("")
         lines.append(extra)
+    # **引擎版本落後的提醒**（2026-11-26）。
+    # 放**最後**：其他段的長度不受影響；而且這是「附註」性質，
+    # 讀者前面的正事看完再看。
+    # **不另起標題**——hint 本身以「⚠ 引擎已升版」開頭，夠清楚了，
+    # 而且提示詞有字數上限，每個字都要算。
+    if engine_hint:
+        lines.append("")
+        lines.append(engine_hint)
+
+    # ------------------------------------------------------------ WI 回填
+    # **先前的經驗（WI）**：同一批工作被拆成多張工單時，
+    # 前面那張踩過的坑必須帶到後面那幾張——否則等於從零做六次。
+    #
+    # **回填而不是預先組裝**：核心段（要交什麼、怎麼交、收尾規則）
+    # 全部組完才知道剩多少空間。WI 是 PLANNER 的自由文字、長度不可控，
+    # 所以它是**唯一**可以按預算縮減的段落。
+    if instructions:
+        # 已經組好的內容（含尾端的引擎提醒、收尾規則）先扣掉。
+        used = len("\n".join(lines)) + len(workflow.SESSION_IDLE_RULE) + 2
+        budget = workflow.PROMPT_LIMIT - used
+        heading = "## 先前同類工作的經驗（別重蹈）"
+        picked: List[str] = []
+        for item in instructions:
+            problem = workflow.distill_instruction_text(item.get("problem", ""))
+            solution = workflow.distill_instruction_text(item.get("solution", ""))
+            line = "- **%s** → %s" % (problem, solution)
+            # 標題只付一次；空行也算。
+            cost = len(line) + 1 + (len(heading) + 1 if not picked else 0)
+            if cost > budget:
+                break
+            budget -= cost
+            picked.append(line)
+        if picked:
+            lines[wi_slot:wi_slot] = ["", heading] + picked
     return "\n".join(lines)
