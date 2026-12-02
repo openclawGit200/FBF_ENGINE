@@ -335,7 +335,7 @@ backlog → design → acceptance_design → build → verify → adjudicate
 
 | 關卡 | 做什麼 | 交什麼 | 會被什麼擋 |
 |---|---|---|---|
-| **build** | 依需求／解法／驗收方式做；**交付前先自己照 PLANNER 設計的驗收方式自檢一遍** | `outputs`（產物指紋：路徑／大小／SHA-256）、`done`、`unfinished`、`selfcheck`、`cases_ran` | 產物核不到 → `evidence.missing`；大小或雜湊對不上 → `evidence.hash_mismatch`；沒交指紋 → `outputs.missing`；`unfinished` 不是清單 → `unfinished.invalid`；缺自檢 → `selfcheck.missing`；缺交接檔 → `handoff.missing` |
+| **build** | 依需求／解法／驗收方式做；**交付前先自己照 PLANNER 設計的驗收方式自檢一遍** | `outputs`（產物指紋：路徑／大小／SHA-256）、`done`、`unfinished`、`selfcheck`、`cases_ran` | 產物核不到 → `evidence.missing`；大小或雜湊對不上 → `evidence.hash_mismatch`；沒交指紋 → `outputs.missing`；缺已完成事項 → `done.missing`；`unfinished` 不是清單 → `unfinished.invalid`；缺自檢 → `selfcheck.missing`；缺交接檔 → `handoff.missing` |
 | **rework_build** | 依退回原因重做 | 同上 | 同上 |
 | **ISSUE 對策施工** | 依 PLANNER 的對策執行 | `outputs`, `selfcheck` | 同上 |
 | **ISSUE 結案** | 對策生效 → `resolution`；沒生效 → `return_reason`（**二選一，不可都給**） | 依動作只交一項 | 二選一都給 → `issue.field_missing` |
@@ -828,7 +828,7 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 → 這個 session 之後每次寫入都被 `G-SESSION-UNVERIFIED` 擋掉
 → **它手上的單永遠交不出去**。
 
-實測（`客戶產品搜尋網站`／`PRJ-8BW3EJ`）：引擎一天送了 **9 次** `/clear`
+實測（某產品搜尋專案）：引擎一天送了 **9 次** `/clear`
 （09:05、10:51、11:04、11:25、11:39、12:39、12:53…），PLANNER 在 12:39 被清空，
 13:02 拿到 `T-000103` 就卡住——兩次 `fbflow_report_work` 都被退回，它**重建不出 UUID**。
 現在的解脫路徑是引擎給的：被 `G-SESSION-UNVERIFIED` 擋時，訊息會直接寫出
@@ -993,6 +993,8 @@ python -m unittest tests.test_package_hygiene -v
 ```
 
 > 建議使用 Python 3.10 以上。引擎與測試使用標準函式庫。Windows PowerShell 的預設編碼若不是 UTF-8，請先執行 `$env:PYTHONUTF8 = '1'`，讓測試啟動的子程序也使用 UTF-8。
+>
+> 本版驗證結果：**670 項完整測試全過**；hygiene 守門 **8 項全過**。
 
 ---
 
@@ -1019,8 +1021,8 @@ python -m unittest tests.test_package_hygiene -v
 ## 12. 自上次公開版之後的新增
 
 本節記錄 **2026-11-25 公開版 → 2026-12-02** 之間的新增與修改。
-每筆都有對應的決策紀錄（`docs/decisions.md` DEC-011～DEC-022）與實測證據
-（`HANDOFF.md`、`DEVIATIONS.md`）。
+歷史決策見 `docs/decisions.md`（DEC-011～DEC-022）與 `DEVIATIONS.md`；
+目前行為與回歸驗證以 `fbf_engine/` 和 `tests/` 為準。
 
 | 日期 | 新增／修改 | 詳見 |
 |---|---|---|
@@ -1046,6 +1048,7 @@ python -m unittest tests.test_package_hygiene -v
 | 12-02 | **叫不醒先找原因**：十種成因診斷 ＋ journal ＋ health `unwakeable` | §4.17 |
 | 12-02 | **MCP 層回饋寫進工作流規則**：估時按大檔加權（實測 544 分／36 倍）、閘門「接受」要可對帳 | §4.7、§4.14 |
 | 12-02 | **驗證邊界切三層**：需求宣告層級 → 結構化欄位 ＋ 六道硬 gate（`layer.*`、`check.chain_mocked`） | §4.14 |
+| 12-02 | **交件證據與隔離補強**：施工與驗收證據都重算大小／SHA-256；handoff 八欄硬檢查；層級歸屬不得跨需求或指向已取代工單；THINKER 的所有 WI 讀取通道都隔離 | §4.3～4.5、§4.14、§5.3 |
 
 ---
 
