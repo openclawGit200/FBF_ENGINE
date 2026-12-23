@@ -85,9 +85,11 @@ class HostSendError(Exception):
 # ---------------------------------------------------------------- CLI
 
 #: macOS 應用程式內附的宿主 CLI 路徑。
-#: 名稱用字串接成——衛生守門擋整詞 host CLI 名（大小寫不敏感）。
+#: 2026-12-23 起直接寫出 `Orca.app`／`orca` 字面量——
+#: 原本用字串拼接是為了躲開散布衛生守門裡「其他專案的工具名」那條規則，
+#: 而該規則已因為「宿主（ORCA）是這套引擎的基礎」而移除。
 _MAC_APP_CLI = os.path.join(
-    "/Applications", "Or" + "ca.app", "Contents", "Resources", "bin", "or" + "ca")
+    "/Applications", "Orca.app", "Contents", "Resources", "bin", "orca")
 
 
 def resolve_cli(explicit: str = "") -> str:
@@ -105,7 +107,7 @@ def resolve_cli(explicit: str = "") -> str:
     env = os.environ.get("FBF_HOST_CLI", "").strip()
     if env:
         return env
-    found = shutil.which("or" "ca")
+    found = shutil.which("orca")
     if found:
         return found
     if os.path.isfile(_MAC_APP_CLI) and os.access(_MAC_APP_CLI, os.X_OK):
@@ -145,6 +147,79 @@ def _run(cli: str, args: List[str], timeout: int = 30) -> Dict[str, Any]:
                                code=str(error.get("code") or ""),
                                data=error.get("data") or {})
     return envelope.get("result") or {}
+
+
+# ---------------------------------------------------------------- 真的閒著嗎
+
+#: 問宿主 CLI「這個終端閒著嗎」的等待上限（毫秒）。
+#:
+#: **要短**：這是每趟 tick 都可能呼叫的探針 → 拖太長會讓 tick 變慢。
+TUI_IDLE_TIMEOUT_MS = 1200
+
+#: `tui-idle` 探針結果的快取秒數（同一個終端不要每 30 秒就重問一次）。
+TUI_IDLE_TTL_SECONDS = 60
+
+#: handle → (查到的時間, 結論)
+_tui_idle_cache: Dict[str, Any] = {}
+
+
+def tui_idle(handle: str, cli: str = "", timeout_ms: int = TUI_IDLE_TIMEOUT_MS,
+             ttl: float = TUI_IDLE_TTL_SECONDS) -> str:
+    """**這個終端現在真的閒著嗎？**（`idle`／`busy`／`unknown`）
+
+    ## 為什麼要這一個（2026-12-16 live 實測）
+
+    宿主 CLI 的 `agent list` 的 `state` 只描述**回合**：回合一結束就是 `done`，
+    **即使那個 agent 還在等自己的背景工作**（背景 bash／子代理）。
+
+    live 實測：W-039 的 build 棒交件後，W1 的向量建置還在背景跑；
+    引擎看它是「回合結束」→ 以為它閒著 → 把**同一張單**派給另一個 WORKER
+    → 兩個人同時做同一張單。
+
+    `terminal wait --for tui-idle` 描述的是**終端還有沒有活**：
+    背景工作或子代理還在跑 → **不 idle**（live 實測：W1 不 idle、P1／T1 idle）。
+
+    回傳：
+
+    - `idle`：期限內變成 idle。
+    - `busy`：期限內沒變 idle（宿主 CLI 回 `timeout`）→ **它有活**。
+    - `unknown`：查不到（CLI 不在／runtime 連不上／handle 沒了）→ **不猜**。
+
+    ⚠️ **「查不到」不是「閒著」也不是「忙著」**——呼叫端自己決定要不要擋。
+    """
+    if not handle:
+        return UNKNOWN
+    cached = _tui_idle_cache.get(handle)
+    now = time.time()
+    if cached and now - float(cached[0]) < ttl:
+        return str(cached[1])
+    resolved = resolve_cli(cli)
+    if not resolved:
+        _tui_idle_cache[handle] = (now, UNKNOWN)
+        return UNKNOWN
+    wait_ms = max(200, int(timeout_ms))
+    try:
+        # ⚠️ **子行程逾時要短**：宿主 runtime 失聯時，CLI 自己會卡住
+        # （live 實測 2026-12-16：一次查詢卡了 15～27 秒）→
+        # 逾時就當「查不到」→ 不擋（寧可派出去，也不要把 tick 拖死）。
+        result = _run(resolved, ["terminal", "wait", "--terminal", handle,
+                                 "--for", "tui-idle", "--timeout-ms", str(wait_ms),
+                                 "--json"], timeout=wait_ms // 1000 + 2)
+        wait = (result or {}).get("wait") or {}
+        verdict = IDLE if wait.get("satisfied") else BUSY
+    except HostCommandError as exc:
+        # ⚠️ **timeout 是答案，不是故障**：期限內沒變 idle → 它有活。
+        # 其他錯誤（handle 不存在、參數錯…）→ 查不到 → 不猜。
+        verdict = BUSY if exc.code == "timeout" else UNKNOWN
+    except HostUnavailable:
+        verdict = UNKNOWN
+    _tui_idle_cache[handle] = (now, verdict)
+    return verdict
+
+
+def clear_tui_idle_cache() -> None:
+    """清掉探針快取（測試用；引擎不需要）。"""
+    _tui_idle_cache.clear()
 
 
 # ---------------------------------------------------------------- 掃描
@@ -639,6 +714,75 @@ def session_transcripts(handle: str, cwd: str = "") -> List[str]:
     return paths
 
 
+def _line_text(line: str) -> str:
+    """jsonl 一行的**文字**內容。
+
+    只取 `type == "text"` 的區塊 → **工具結果不算**。
+    （Claude Code 的 transcript 裡，使用者角色也會帶 `tool_result` 區塊；
+    那是工具回來的，不是人打的。）
+    """
+    try:
+        data = json.loads(line)
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    message = data.get("message")
+    content = message.get("content") if isinstance(message, dict) else data.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def _line_timestamp(line: str) -> str:
+    """jsonl 一行的時間戳（沒有就空字串）。"""
+    try:
+        data = json.loads(line)
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("timestamp") or "")
+
+
+def user_messages(handle: str, cwd: str = "") -> List[Dict[str, Any]]:
+    """這個終端裡**使用者輸入**的訊息（agent 自己的回覆不算）。
+
+    **為什麼要分「使用者」與「agent」**（2026-12-04，DEC-023）：
+    把「請人裁決」的問題送進終端時，裡面的 agent 會看到那個問題，
+    也**會自己回答**。若把 agent 的回覆也算成「人的同意」，
+    等於讓 session 自己核准自己要的釋放 → 那條規則就形同虛設。
+    → 只有**使用者輸入**才算數。
+
+    回傳每筆：`{"text": str, "ts": str}`。
+    """
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for path in session_transcripts(handle, cwd=cwd):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if _line_role(line) != "user":
+                        continue
+                    text = _line_text(line)
+                    if not text.strip():
+                        continue
+                    key = (path, text[:160])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append({"text": text, "ts": _line_timestamp(line)})
+        except OSError:
+            continue
+    return out
+
+
 def _line_role(line: str) -> str:
     """jsonl 一行的角色（`user`／`assistant`／其他）。"""
     try:
@@ -661,8 +805,25 @@ def _line_role(line: str) -> str:
 def transcript_verdict(path: str, task_id: str) -> Dict[str, Any]:
     """在 transcript 檔裡找這張任務，回「有沒有提到／後面有沒有回覆」。
 
-    - `mentioned`：檔裡出現過這個 task_id（派工訊息或 agent 自己的回報）。
-    - `answered`：提到之後有 assistant 回覆（或提到的那行本身就是 assistant）。
+    - `mentioned`：檔裡出現過這個 task_id（**任何列**——派工訊息、agent 自己的
+      回報，或宿主自己記錄的 metadata 都算）。
+    - `answered`：**對話裡**第一次提到之後有 assistant 回覆（或提到的那行本身
+      就是 assistant）。
+
+    **為什麼 `mentioned` 與 `answered` 要分兩套判準**（2026-12-04 live 實測）：
+    Claude Code 的 transcript 尾端會多寫一行 `type="last-prompt"` 的 metadata，
+    內容是**整段派工提示詞**（含 task_id），而且它排在 assistant 回覆**之後**。
+    舊版把「**最後**一列含 task_id 的行」當成提及點 →
+    提及點被推到 assistant 回覆之後 → 判定「尚未看到 assistant 回覆」→
+    引擎每 30 秒重查、每 30 秒判 `receipt.unverified` →
+    10 分鐘後標 `receipt_timeout`、工單停等人 → **明明交件了卻動不了**
+    （live 實測：W-002 的 W2 交件 S-000006 就這樣被卡住）。
+
+    所以：
+    - 提及點取**第一次**出現在**對話列**（user／assistant）的那一次；
+    - metadata 列（`last-prompt`、`api-request-blob`、`attachment` 等）
+      仍然算 `mentioned`（它確實證明這張任務被記錄過），
+      但**不當作提及點**。
     """
     key = (path, task_id)
     try:
@@ -685,13 +846,17 @@ def transcript_verdict(path: str, task_id: str) -> Dict[str, Any]:
                 role = _line_role(line)
                 if role == "assistant":
                     last_assistant = index
-                if task_id in line:
-                    mentioned = True
+                if task_id not in line:
+                    continue
+                mentioned = True
+                # 提及點只認**對話列**的第一個提及。
+                if mention_index == -1 and role in ("user", "assistant"):
                     mention_index = index
                     mention_role = role
     except OSError:
         return {"mentioned": False, "answered": False}
-    answered = mentioned and (mention_role == "assistant" or last_assistant > mention_index)
+    answered = (mention_index != -1
+                and (mention_role == "assistant" or last_assistant > mention_index))
     verdict = {"mentioned": mentioned, "answered": answered}
     _TRANSCRIPT_VERDICT[cache_key] = verdict
     return verdict
@@ -720,20 +885,38 @@ def verify_in_transcript(handle: str, task_id: str, cwd: str = "") -> Dict[str, 
 
 # ---------------------------------------------------------------- 回執核對（宿主通道）
 
-def _fail(reason: str, **kwargs: Any) -> Dict[str, Any]:
-    result = {"verified": False, "reason": reason, "platform": "host_terminal",
+def receipt_result(verified: bool, reason: str = "", platform: str = "",
+                   **kwargs: Any) -> Dict[str, Any]:
+    """回執核對結果的**固定形狀**——宿主終端與 OpenCode 兩個通道共用。
+
+    呼叫端各自帶自己的 `platform` 預設值（宿主終端是 `host_terminal`、
+    OpenCode 通道留空），其餘欄位由 `**kwargs` 覆寫。
+    """
+    result = {"verified": verified, "reason": reason, "platform": platform,
               "message_id": "", "session_id": "", "model_id": "", "context_id": "",
               "finish": "", "detail": {}}
     result.update(kwargs)
     return result
+
+
+def _fail(reason: str, **kwargs: Any) -> Dict[str, Any]:
+    """宿主通道的「核不過」結果。
+
+    **`platform` 用 `setdefault`**：呼叫端若又帶一次 `platform`，
+    舊版會直接丟 `TypeError: got multiple values for keyword argument 'platform'`，
+    而那個例外會被引擎的 `except Exception` 吞成 `receipt.unverified`
+    → **每一次回執核對都失敗、流程靜靜卡住**（2026-12-04 live 實測：
+    W-001 停了近一小時，日誌只有「unverified」看不出是程式壞了）。
+    多帶一次不該讓整條核對路徑炸掉。
+    """
+    kwargs.setdefault("platform", "host_terminal")
+    return receipt_result(False, reason, **kwargs)
 
 
 def _ok(**kwargs: Any) -> Dict[str, Any]:
-    result = {"verified": True, "reason": "", "platform": "host_terminal",
-              "message_id": "", "session_id": "", "model_id": "", "context_id": "",
-              "finish": "", "detail": {}}
-    result.update(kwargs)
-    return result
+    """宿主通道的「核過了」結果（理由同上：用 `setdefault`）。"""
+    kwargs.setdefault("platform", "host_terminal")
+    return receipt_result(True, "", **kwargs)
 
 
 def verify_host(handle: str, task_id: str,
@@ -770,29 +953,34 @@ def verify_host(handle: str, task_id: str,
                           if e.get("role") == "assistant"]
             if assistants:
                 return _ok(
-                    platform="host_terminal", session_id=handle,
+                    session_id=handle,
                     context_id=agent_session_id,
                     detail={"anchor": "host_read",
                             "agent_session_id": agent_session_id})
             # 提示詞被接受，但尚未看到 assistant 回覆
-            return _fail(UNVERIFIED, platform="host_terminal", session_id=handle,
+            return _fail(UNVERIFIED, session_id=handle,
                          reason_detail="提示詞已進入畫面，尚未看到 assistant 回覆")
 
         # 備援錨點：忙碌的 session 會把派送提示詞滾出 23 條視窗，user 項找不到。
         # 但 agent 的回覆常會「帶到 task_id」（例：「T-000027 已交、S-000017 pending」）。
         # 只要 task_id 在視窗裡**任一項**出現、且該次出現之後有 assistant 項，
         # 就證明 session 確實**看到並處理了這張任務**（不是「只送達」），可視為 verified。
-        last_mention = None
+        #
+        # **取第一次提及**（不是最後一次）：視窗裡最後一項帶到 task_id 的可能是
+        # 回報用的 tool_result（user 角色），取它會把 assistant 回覆判成「在它之前」
+        # → 明明已回覆卻判未回覆（與 `transcript_verdict` 同一個坑，2026-12-04）。
+        first_mention = None
         for idx, entry in enumerate(entries):
             if task_id in (entry.get("text") or ""):
-                last_mention = idx
-        if last_mention is not None:
-            followers = [e for e in entries[last_mention + 1:]
+                first_mention = idx
+                break
+        if first_mention is not None:
+            followers = [e for e in entries[first_mention + 1:]
                          if e.get("role") == "assistant"]
-            # 若最後一次提及本身就是 assistant 項（agent 自己報了 task_id）也算數
-            if followers or entries[last_mention].get("role") == "assistant":
+            # 若第一次提及本身就是 assistant 項（agent 自己報了 task_id）也算數
+            if followers or entries[first_mention].get("role") == "assistant":
                 return _ok(
-                    platform="host_terminal", session_id=handle,
+                    session_id=handle,
                     context_id=agent_session_id,
                     detail={"anchor": "host_read_any",
                             "agent_session_id": agent_session_id})
@@ -801,21 +989,21 @@ def verify_host(handle: str, task_id: str,
         row = _host_row(handle) or {}
         disk = verify_in_transcript(handle, task_id, row.get("worktree_path") or "")
         if disk.get("verified"):
-            return _ok(platform="host_terminal", session_id=handle,
+            return _ok(session_id=handle,
                        context_id=agent_session_id,
                        detail=disk.get("detail") or {})
         if disk.get("reason_detail"):
-            return _fail(UNVERIFIED, platform="host_terminal", session_id=handle,
+            return _fail(UNVERIFIED, session_id=handle,
                          reason_detail=disk["reason_detail"])
-        return _fail(UNVERIFIED, platform="host_terminal", session_id=handle,
+        return _fail(UNVERIFIED, session_id=handle,
                      reason_detail="host 讀不到這張任務的派送訊息（視窗可能已截斷）")
 
     # 2) screen path（宿主不認得這個 agent，例如 OpenCode）→ 只能看畫面
     screen = read_screen(handle)
     if task_id in screen:
-        return _ok(platform="host_terminal", session_id=handle,
+        return _ok(session_id=handle,
                    detail={"anchor": "screen"})
-    return _fail(UNVERIFIED, platform="host_terminal", session_id=handle,
+    return _fail(UNVERIFIED, session_id=handle,
                  reason_detail="host 畫面讀不到這張任務（可能沒開著，或畫面已滾過）")
 
 
@@ -863,33 +1051,6 @@ def delivery_state(handle: str, task_id: str,
     except HostUnavailable:
         pass
     return HT_UNKNOWN
-
-
-def launch(agent_id: str, worktree: str = "", prompt: str = "", cli: str = "",
-           focus: bool = False, timeout: int = 180) -> Dict[str, Any]:
-    """請宿主開一個新 agent session（人類的「開一棒」，不是引擎自動開）。
-
-    回傳宿主給的 receipt（含 handle）。**只有人類命令面叫這裡**——
-    引擎派工永遠只對**既有** handle 送，不開新的（開 session 是人的決定）。
-    """
-    if not agent_id:
-        raise HostSendError("沒有 agent 名，無法開 session", "failed")
-    resolved = resolve_cli(cli)
-    if not resolved:
-        raise HostSendError("找不到宿主 CLI，無法開 session", "failed")
-    args = ["agent", "launch", "--agent", agent_id, "--json"]
-    if worktree:
-        args += ["--worktree", worktree]
-    if prompt:
-        args += ["--prompt", prompt]
-    if focus:
-        args.append("--focus")
-    result = _run(resolved, args, timeout)
-    launch_info = result.get("launch") or result
-    return {"handle": launch_info.get("handle") or launch_info.get("terminalHandle") or "",
-            "kind": launch_info.get("kind") or "",
-            "detail": launch_info.get("detail") or launch_info.get("note") or "",
-            "raw": result}
 
 
 def rename(handle: str, title: str, cli: str = "",

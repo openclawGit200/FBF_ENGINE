@@ -134,6 +134,14 @@ class MCPHarness(unittest.TestCase):
 
 # ---------------------------------------------------------------- 身分
 
+#: **事前驗尸**：三個死因＋對策（2026-12-12 DEC-031）。
+PREMORTEM = [
+    {"cause": "輸入資料根本不存在", "mitigation": "先做資料落地"},
+    {"cause": "沒人會用這個流程", "mitigation": "先找一個真實用例"},
+    {"cause": "做完也驗不出來", "mitigation": "補上可跑的驗收腳本"},
+]
+
+
 class TestIdentity(MCPHarness):
 
     def test_missing_host_session_blocks_write_tools(self):
@@ -801,13 +809,14 @@ class TestPlannerGetsRequirements(MCPHarness):
         self.assertTrue(registered.get("ok"), registered)
         initial = self.call("fbflow_requirement_draft",
                              {"text": "草稿", "criterion": "可核對",
-                              "validation_layers": ["logic"]}, session=PLANNER)
+                              "validation_layers": ["logic"],
+                              "premortem": PREMORTEM}, session=PLANNER)
         self.assertTrue(initial.get("ok"), initial)
         draft = initial["data"]["requirement"]
         self.assertIsNone(draft["confirmed_at"])
         update = {"requirement_id": draft["id"], "expected_version": 1,
                   "text": "已修訂", "criterion": "可核對",
-                  "validation_layers": ["logic"]}
+                  "validation_layers": ["logic"], "premortem": PREMORTEM}
         second = self.call("fbflow_requirement_draft", update, session=PLANNER)
         self.assertTrue(second.get("ok"), second)
         self.assertEqual(second["data"]["requirement"]["draft_version"], 2)
@@ -830,12 +839,33 @@ class TestHumanCommandsNotExposed(MCPHarness):
             self.assertNotIn(forbidden, names)
 
     def test_tool_count(self):
-        # 15 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
+        # 17 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
         # ＋ `fbflow_work_supersede`（需求變了 → 開新工單、舊單標成已取代）
         # ＋ `fbflow_report_post_close`（結案後問要不要產生改善意見或新 SKILL）
         # ＋ `fbflow_requirement_draft`（需求草稿；人確認指定版本一次）
-        # ＋ `fbflow_decompose_complete`（PLANNER 明確提交拆單完成；引擎核對工單覆蓋）。
-        self.assertEqual(len(mcp_server.TOOLS), 15)
+        # ＋ `fbflow_decompose_complete`（PLANNER 明確提交拆單完成；引擎核對工單覆蓋）
+        # ＋ `fbflow_request_seat_release`（席位被占住 → **請人**釋放；2026-12-04 DEC-023）。
+        #    它**不是**把 `role release` 搬到 MCP 面上：只建立請求，
+        #    真正的釋放要等**人**回覆同意（見 `tests/test_seat_release_request.py`）。
+        # ＋ `fbflow_report_capacity`（產能白放 → **請人**裁決要不要多開席位；
+        #    2026-12-04 DEC-025）。它**不是**把開席位的權力搬到 MCP 面上：
+        #    只是回報人的決定，真正的開席位由引擎在**收到人的同意之後**才做
+        #    （見 `tests/test_capacity_advisory.py`）。
+        self.assertEqual(len(mcp_server.TOOLS), 17)
+
+    def test_capacity_report_is_not_a_direct_seat_opening_tool(self):
+        """**產能諮詢的回報 ≠ 開席位的權力**（2026-12-04 DEC-025）。
+
+        跟 `fbflow_request_seat_release` 同一條紅線：
+        「人類命令不掛在 session 可見的 MCP 工具上」。
+        這個工具只能**回報人的決定**，不能自己開門。
+        """
+        names = {t["name"] for t in mcp_server.TOOLS}
+        for forbidden in ("fbflow_add_seat", "fbflow_open_seat",
+                          "fbflow_create_seat", "fbflow_add_role",
+                          "fbflow_role_add"):
+            self.assertNotIn(forbidden, names,
+                             "session 拿得到開席位的權力 → 人就沒有決定權了")
 
 
 if __name__ == "__main__":

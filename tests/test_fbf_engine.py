@@ -129,9 +129,9 @@ class Harness(unittest.TestCase):
         with store.tx(self.conn):
             self.conn.execute(
                 "INSERT INTO requirements(id, text, success_criterion, confirmed_at,"
-                " created_at) VALUES (?,?,?,?,?)",
+                " premortem, created_at) VALUES (?,?,?,?,?,?)",
                 (requirement_id, "做出可驗收的產物", "產物存在且雜湊相符",
-                 store.now() if confirmed else None, store.now()))
+                 store.now() if confirmed else None, '[{"cause": "死因一", "mitigation": "對策一"}, {"cause": "死因二", "mitigation": "對策二"}, {"cause": "死因三", "mitigation": "對策三"}]', store.now()))
 
     def make_work(self, work_id="W-001", milestone_id=""):
         return self.coordinator.create_work("測試工單", "R-001", "把東西做出來",
@@ -198,10 +198,10 @@ class Harness(unittest.TestCase):
     def design_payload(self, contexts=("ctx-a", "ctx-b"), **over):
         payload = {
             "solutions": [
-                {"priority": "fastest", "subagent_context_id": contexts[0], "approach": "做法甲",
+                {"priority": "fastest", "subagent_context_id": contexts[0], "approach": "做法甲：改 app/web/search.html 與 app/web/search.js",
                  "cost": "低", "change_scope": "小", "effort": "少",
                  "risk": "低", "verifiable_by": "跑測試", "reuses": "無"},
-                {"priority": "best", "subagent_context_id": contexts[1], "approach": "做法乙",
+                {"priority": "best", "subagent_context_id": contexts[1], "approach": "做法乙：改 app/web/view.html 與 app/web/view.js",
                  "cost": "高", "change_scope": "大", "effort": "多",
                  "risk": "中", "verifiable_by": "跑測試", "reuses": "無"},
             ],
@@ -215,10 +215,10 @@ class Harness(unittest.TestCase):
         """重工解法設計中：兩個獨立 SUBAGENT 的案子 ＋ 重工方案。"""
         payload = {
             "solutions": [
-                {"priority": "fastest", "subagent_context_id": contexts[0], "approach": "重工做法甲",
+                {"priority": "fastest", "subagent_context_id": contexts[0], "approach": "重工做法甲：改 app/web/search.html 的查詢參數",
                  "cost": "低", "change_scope": "小", "effort": "少",
                  "risk": "低", "verifiable_by": "跑測試", "reuses": "無"},
-                {"priority": "best", "subagent_context_id": contexts[1], "approach": "重工做法乙",
+                {"priority": "best", "subagent_context_id": contexts[1], "approach": "重工做法乙：改 app/web/view.html 的查詢參數",
                  "cost": "高", "change_scope": "大", "effort": "多",
                  "risk": "中", "verifiable_by": "跑測試", "reuses": "無"},
             ],
@@ -2626,10 +2626,10 @@ class TestAuditFindings(Harness):
     def _issue_design_payload(self, contexts=("ctx-i1", "ctx-i2")):
         return {
             "solutions": [
-                {"subagent_context_id": contexts[0], "approach": "做法甲",
+                {"subagent_context_id": contexts[0], "approach": "做法甲：改 app/web/search.html 與 app/web/search.js",
                  "cost": "低", "change_scope": "小", "effort": "少",
                  "risk": "低", "verifiable_by": "跑測試", "reuses": "無"},
-                {"subagent_context_id": contexts[1], "approach": "做法乙",
+                {"subagent_context_id": contexts[1], "approach": "做法乙：改 app/web/view.html 與 app/web/view.js",
                  "cost": "高", "change_scope": "大", "effort": "多",
                  "risk": "中", "verifiable_by": "跑測試", "reuses": "無"},
             ],
@@ -2749,8 +2749,26 @@ class TestAuditFindings(Harness):
         self.submit(workflow.ACCEPTANCE_DESIGN, payload, "ses_planner")
         self.assertEqual(self.state(), workflow.BUILD)
 
+    def _release_if_waiting_for_a_decision(self, work_id="W-001"):
+        """**退件達上限 → 引擎停下來等人裁決**（DEC-033：那一棒已收掉、席位已釋放）。
+
+        **人放行之後引擎才會重派同一棒**——這裡做的是引擎 API 的裁決，
+        不是手改資料。這正是新規則的樣子：上限真的擋住了，要人才有下一棒。
+        """
+        row = self.conn.execute(
+            "SELECT awaiting_human FROM works WHERE id = ?", (work_id,)).fetchone()
+        if not int(row["awaiting_human"] or 0):
+            return
+        result = self.coordinator.awaiting_resolve(work_id, "revise", "再給一次機會")
+        self.assertTrue(result.get("ok"), "放行失敗：%s" % result)
+        self.coordinator.tick()
+
     def test_revision_cannot_make_threshold_optional(self):
-        """把必須達到的門檻變成選填 → 擋（各種寫法都要擋）。"""
+        """把必須達到的門檻變成選填 → 擋（各種寫法都要擋）。
+
+        **每一種寫法之前都要經過人放行**：連續退件達上限後，引擎會停下來
+        等裁決（那一棒已收掉），人不放行就沒有下一棒——這是 DEC-033 的規則。
+        """
         self._revision_path_with_threshold("at least 95%")
         for loosener in ("at least 95% or manual override",
                          "at least 95% is optional",
@@ -2759,6 +2777,7 @@ class TestAuditFindings(Harness):
                          "at least 95% (except flaky tests)",
                          "at least 95% 可選",
                          "at least 95% 除非例外"):
+            self._release_if_waiting_for_a_decision()
             payload = self.acceptance_payload()
             payload["checks"][0]["threshold"] = loosener
             self.submit(workflow.ACCEPTANCE_DESIGN, payload, "ses_planner")

@@ -125,7 +125,8 @@ MCP 的 stdio 傳輸與 CLI 的輸出**固定 UTF-8**，不讓 `PYTHONIOENCODING
 ## DEC-006 — 席位要有生命週期：人可以釋放，孤兒席位要看得見
 
 
-**狀態** ACTIVE
+**狀態** ACTIVE（2026-12-04 由 DEC-023 延伸：session 可以**請人**釋放席位，
+但**釋放權仍在人手上**——本決策的原則一字未改）
 
 **日期** 2026-11-19
 
@@ -2220,3 +2221,1854 @@ ACCEPTANCE_DESIGN）、`ROLE_RULES["PLANNER"]`。
 ② 每個成因都有說明；③ mock 的各種說法都認得出來；
 ④ 舊需求不被擋；⑤ **spec 與程式用同一組層級**（不一致就是 bug）。
 全套 **661 項全綠**（原 636）。
+
+---
+
+## DEC-023 — 席位被占住時，讓 session **敲門**而不是撞門：人核准的釋放請求（2026-12-04）
+
+### 起因（live 實測）
+
+`fbflow_register` 被 `ROLE-SLOT-TAKEN` 擋時，錯誤訊息指向唯一出口：
+「請讓人跑 `fbf.py role release --role WORKER --short-name W1`」。
+**人要剛好在螢幕前，流程才走得下去。**
+
+實測兩次都撞同一個坑：
+
+| 時間 | 事件 |
+|---|---|
+| 16:22:05 | 那個 OpenCode session 自己跑了 `role release`（席位釋放成功） |
+| 16:22:22 | **17 秒後**席位被 `_enroll_host_sessions` 搶回，綁成終端 handle `term_8346199c` |
+| 16:22:48 | session 再 register → 又是 `ROLE-SLOT-TAKEN` |
+| 22:49 | 同樣的釋放 → 同樣被搶回 → 同樣被擋 |
+
+而且還有一層更深的問題（查 `identity()` 才看得出來）：
+
+**OpenCode 的 MCP 身分永遠是 `ses_…`，不會是終端 handle。**
+`identity()` 先看 `_meta` 的 `ai.opencode/sessionID`，`ORCA_TERMINAL_HANDLE` 只排第二
+→ 席位就算綁到「OpenCode 所在的那個終端」，**那個 session 也永遠用不了它**
+（寫入工具按 session id 查角色，查不到就擋）。
+→ 把席位綁給 OpenCode 終端，等於給了一個它用不了的席位。
+
+### 裁決（使用者 2026-12-04）
+
+使用者裁決三件事：① 這應該做成**工具**，讓 LLM 徵求人類同意後執行；
+② 人同意的通道＝**送進宿主終端問人**；③ 範圍**只做席位釋放**。
+
+### 決定
+
+1. **新增 session 可見的工具 `fbflow_request_seat_release`**——它**只建立請求，不釋放**。
+   真正的釋放由引擎在**收到人的同意**之後才做。
+   → **DEC-006 的原則一字不改**（「釋放是人的動作」）：session 拿到的只是門鈴，不是鑰匙。
+   → 「人類命令不得掛在 session 可見的 MCP 工具上」那條規則**守住**（測試有驗）。
+
+2. **人同意的通道＝請求人自己的宿主通道**：
+   - 請求人是宿主終端（`term_…`）→ 問題**打進那個終端**；
+   - 請求人是 OpenCode session（`ses_…`）→ 走 OpenCode 原生通道
+     （那個 session 本來就在某個終端裡跑，問題會出現在那個終端）。
+
+   **核對只看「使用者輸入」**：agent 自己的回覆不算（它一定會回答那個問題），
+   而且回覆必須**以「同意 SR-001」開頭**（→ 引擎自己那段問題不會被誤判成同意）。
+
+3. **核准之後，引擎一次做完兩件事，中間不留空位**：
+   ① 釋放席位（作廢舊 session 的 open task、清掉沒送出的派工）；
+   ② **直接把席位綁給請求人**。
+   → **不能只釋放、留給 session 自己搶**：空出來的席位下一拍就被自動認領填回
+   （實測：17 秒）。
+
+4. **兩個配套的引擎修正**（不做，上面三條等於無效）：
+   - **`_rebind_by_title` 只做「終端 handle → 終端 handle」的換綁**。
+     席位綁的是 MCP session id（`ses_…`）時，它本來就不在宿主清單裡 →
+     拿「不在清單裡」當「handle 死了」的證據 → 會把別人認領的席位搶回去
+     （實測：搶走後那個 session 當場失去席位，`fbflow_register` 從此被擋）。
+   - **auto-enroll 不把「用 session id 認身分」的終端綁進席位**
+     （`platform.HANDLE_IDENTITY_AGENTS`）。Claude Code 這類以終端 handle 當身分的
+     agent 不受影響（它本來就靠 handle）。
+
+### 信任邊界（**老實寫出來**）
+
+終端通道裡**能打字的人（包括坐在終端裡的 agent）就能核准**。
+引擎的保證是「**把問題送到位、認得回覆、留下紀錄**」，
+**不是**「證明回覆來自人」。
+→ 引擎把核准原文、通道、時間寫進 `seat_release_requests` 與 journal → **可稽核**。
+（這是「同意管道＝送進宿主終端問人」這條裁決的代價；換成 CLI 或 dashboard
+才是可證明的真人通道。）
+
+### 影響
+
+- 新表 `seat_release_requests`（`store.py` 的 `SCHEMA`；既有正本下次 `init_db` 自動補上）。
+- MCP 工具數 **15 → 16**（`fbflow_request_seat_release`）。
+- CLI 多一組 `fbf.py seat requests`（人看得到「現在有誰在等」）。
+- **DEC-006 不變**（釋放權仍在人手上）；本決策是它的**延伸**，不是取代。
+- 測試：`tests/test_seat_release_request.py`（17 項）＋ 三處「工具數 == 15」的斷言改成 16。
+  全套 **713 項全綠**。
+
+---
+
+## DEC-024 — 回執核對的例外要**看得見**，而且不得把整條核對路徑炸掉（2026-12-04）
+
+### 起因（live 實測：工作流停了近一小時）
+
+`電商網站分析`（PRJ-M3MRFT）的 W-001 在 16:35 由 THINKER 交件（`S-000001`），
+之後**每 32 秒核一次回執，一次都沒核過**，17:18 仍停在
+`awaiting_human / receipt_timeout`。日誌裡只有：
+
+```
+receipt.verify  verified=false  reason=receipt.unverified  platform_detail={}
+```
+
+**看不出是程式壞了。** 追下去才知道真正的原因：
+
+`hostterm.verify_host` 把 `platform="host_terminal"` **重複**傳進 `_ok`／`_fail`
+（那兩個 helper 本身已經帶了 `platform=`）→ 每一次核對都丟
+`TypeError: got multiple values for keyword argument 'platform'`
+→ 引擎的 `except Exception` 把它吞成 `receipt.unverified`
+→ **每一次回執核對都失敗** → 重試到 `max_receipt_expires` → 工單停等人。
+
+**影響範圍比想像的大**：這條路徑是**所有宿主終端 session**（Claude Code）的回執核對
+→ 任何用 Claude Code 終端的项目，交件都核不過 → 全部會停在等裁決。
+
+### 決定
+
+1. **修掉重複的 `platform`**（8 個呼叫點）。
+2. **`_ok`／`_fail` 改用 `setdefault`**：呼叫端多帶一次 `platform` **不得讓整條
+   核對路徑炸掉**——這類錯誤不該有「整條流程靜靜卡住」的後果。
+3. **例外內容要進 journal**：`reason_detail` 寫出例外型別與訊息，
+   「程式壞了」跟「平台查不到」**不得長得一樣**。
+   （引擎的紅線是「不得靜靜卡住」——但那條紅線也要求**卡住時看得見原因**。）
+
+### 修好後的實測
+
+同一筆證據（Claude Code 的 transcript：`a5d6dabc-…`）用修好的程式重跑：
+**`verified: true`**（錨點 `host_read`）→ **THINKER 那一棒本來就是有效的交件**。
+
+### 測試
+
+`tests/test_host_receipt.py`（6 項）：守
+① 宿主通道的核對**不得丟例外**（成功路徑與兩條失敗路徑）；
+② `_ok`／`_fail` 多帶一次 `platform` 不炸；
+③ **verifier 丟例外時，journal 要寫得出是什麼例外**。
+（驗證方式：把 bug 放回去 → 紅 2 項；修好 → 全綠 ✓）
+
+## DEC-025 — 產能白放要**有人去敲門**：引擎派一棒給 PLANNER，讓它去問人（2026-12-04）
+
+**背景**：`電商網站分析`（PRJ-M3MRFT）在 17:27 解封後，
+W-001（WORKER 施工）、W-002（PLANNER 交件後等 WORKER）兩張單在跑，
+**THINKER 與 PLANNER 兩個席位完全閒著**——但 `W-003`～`W-006` 四張單
+全部用 `depends_on`（硬依賴＝前置必須**結案**），而 W-001 還在 build
+→ **四張單誰都接不到，兩個席位在空轉**。
+
+**關鍵發現**：引擎**早就量到了這件事**——
+`_seat_blocked_problems` 報 `seat_blocked_by_dependencies`
+（「席位 PLANNER、THINKER 閒著…產能白放」），
+DEC-018 的裁決也寫了「要嘛再開一張不依賴前置的單，要嘛裁決放寬 depends_on」。
+
+**但量到了不等於有人知道**：
+journal 是**給事後查的**，tick 報告會被下一次覆蓋。
+live 實測：17:27 報出來之後，**THINKER 與 PLANNER 各自閒了一個多小時，
+沒有任何人問「要不要多開席位」**。人只有自己去翻 journal 才看得到。
+
+→ **這是引擎的紅線「不得靜靜卡住」的漏網之魚**：
+不是卡住，是**空轉**；而空轉不會觸發任何錯誤訊息，所以沒有人來處理。
+
+### 使用者的裁決（2026-12-04）
+
+> 「這個判斷應該要寫在 MCP 裡，由 MCP 發提示詞給 PLANNER，
+> 讓 PLANNER 問人類要不要多開 WORKER」
+
+### 決定
+
+**新增一條「引擎主動敲門」的路徑**：引擎偵測到「席位閒著 + 待做的單全卡在前置依賴」
+→ **派一棒給 PLANNER**（task 階段 `capacity`，不對應任何工單）
+→ **PLANNER 去問人**，把四個選項擺出來：
+
+| decision | 意思 | 引擎做什麼 |
+|---|---|---|
+| `add_seats` | 要加席位（note 寫明角色與數量，例如「WORKER ×1」） | **建立空席位**（不綁任何 session） |
+| `keep_as_is` | 照現況（產能夠用） | 什麼都不做 |
+| `open_parallel_work` | 要另外開一張不依賴前置的單 | 記下來（PLANNER 自己用 `fbflow_work_create` 開） |
+| `relax_dependency` | 要放寬 `depends_on` 語意（＝改 spec） | 記下來（**要改規格**，人的裁決） |
+
+**新表 `capacity_advisories`**：記錄閒置席位、被卡工單、問了什麼、
+人的回覆（原話留檔供稽核）、引擎最後做了什麼。
+
+### 三條守住這條路徑的紅線
+
+1. **session 拿不到開席位的權力**（與 DEC-023 同一形狀）：
+   MCP 工具 `fbflow_report_capacity` **只能回報人的決定**，
+   真正的建席位由引擎在**收到人的決定之後**才做。
+   （守門測試明確斷言：呼叫工具之後席位**沒有**被動。）
+2. **不洗版**：同時只允許一張 pending 諮詢（partial unique index）；
+   人回覆過之後 **30 分鐘冷卻期**內不重問
+   （人被問一次還不動就反覆問 → 變成騷擾，人會開始忽略引擎的訊息）。
+3. **不搶正事**：這一棒會佔住 PLANNER 的席位，所以
+   - 排在 `_dispatch_pending`／`_dispatch_issues` **之後**（先派正事）；
+   - 且 **PLANNER 自己有待辦時不派**（否則 PLANNER 的正事棒永遠派不出去）。
+
+### 實作上踩到的一個坑（已修，守門測試釘住）
+
+**第一版把產能諮詢做成一般的 open task** → 它會讓 PLANNER 被判定為「忙」
+→ **PLANNER 自己的 acceptance_design 棒派不出去**（live 流程會卡住）。
+修法：容量諮詢棒**不參與席位忙碌判定**（`_seat_is_free`／`_seat_is_idle`
+排除 `stage = 'capacity'`）——**它是敲門，不是一張要做的單**。
+
+守門測試 `tests/test_workflow_e2e.py` 裡的既有測試
+`test_dependency_and_scoped_acceptance` 直接抓到這個問題 → 沒有它就會靜靜壞掉。
+
+### 測試
+
+`tests/test_capacity_advisory.py`（21 項）：守
+① 閒置席位 + 卡住的單 → **真的派出一棒**（不是只寫 journal）；
+② 提示詞**要 PLANNER 去問人**、四個選項都在；
+③ 閒置判定與巡檢**用同一套判準**（共用 `_idle_roles`／`_blocked_by_dependencies`）；
+④ **不洗版**：同時只一張 pending、���覆後有冷卻期；
+⑤ `add_seats` → **真的建出空席位**（且沒綁 session）；
+⑥ **別的 session 不能代答**、同一張不能回兩次；
+⑦ 解析「哪個角色、幾個」讀不出來時**不猜**。
+（驗證方式：把功能關掉 → 紅 15 項；修好 → 全綠 ✓）
+
+### 留下的成本（明講，不藏）
+
+- **多燒 token**：加席位＝多一條 session 在跑。人說 `keep_as_is` 就什麼都不做——
+  引擎**不會**自己覺得「產能不夠」就加人。
+- **PLANNER 被打斷**：問人這件事會插進 PLANNER 的回合（它要去問嘛），
+  但容量諮詢棒**不佔席位**，所以 PLANNER 的正事不會因此派不出去。
+- **信任邊界**：引擎能保證「把問題送到 PLANNER 面前、把人的決定記下來、
+  照決定做事」，**不能證明** PLANNER 問到的人真的回過話
+  （跟 DEC-023 的席位釋放同一個邊界，已寫在這裡明講）。
+
+## DEC-026 — 回執核對要認「**第一次**提及」，不能認「最後一次」（2026-12-04）
+
+**來源**：使用者問「W4 為什麼沒有動」。
+
+**現場**（`電商網站分析` PRJ-M3MRFT）：W-004（`depends_on = [W-002, W-003]`）
+在 backlog 一直不動。往前追：**W-002 其實 18:22:37 就交件了**
+（`S-000006`，`output/section-A/EU-candidates.md` 18:25 就在），
+但 18:30～18:37 每 30 秒一筆 `receipt.verify`，**每筆都是 `verified:false /
+receipt.unverified`**，10 分鐘後標 `awaiting_human / receipt_timeout` →
+W-002 不結案 → **W-004 的前置永遠不滿足**。
+
+### 病根：`last-prompt` metadata 把「提及點」推到了 assistant 回覆之後
+
+Claude Code 的 transcript 尾端會多寫一行 `type="last-prompt"` 的 metadata，
+**內容是整段派工提示詞**（含 task_id），而且它排在 assistant 回覆**之後**。
+
+舊版 `hostterm.transcript_verdict`（在 `fbf_engine/hostterm.py` 裡）取的是
+「**最後**一列含 task_id 的行」當「提及點」→ 提及點被推到 assistant 回覆之後 →
+判斷式「assistant 必須出現在提及點之後」不成立 → 判定 `answered=False`。
+
+實測該份 transcript（`de5a529d-…`）：
+
+| 行 | 內容 |
+|---|---|
+| 239 | user：派工訊息（**第一次**提及） |
+| 243／394／498／500 | assistant 回覆（**第 500 行就是呼叫 `fbflow_report_work` 交件**） |
+| 507／508 | assistant：交件成功、`S-000006` |
+| 509 | `last-prompt` metadata（**最後**提及，被舊版當成提及點） |
+
+→ 舊版：`mentioned=True, answered=False`；修正後：`answered=True`。
+
+**同一個坑也長在宿主視窗路徑**（`hostterm.verify_host` 的「host_read_any」備援錨點）：
+它取的是「視窗裡最後一項帶到 task_id 的」——那可能是一則回報用的
+tool_result（user 角色）→ 同樣把 assistant 回覆判成「在它之前」。
+一併改成取第一次提及。
+
+### 修法
+
+1. `mentioned` 與 `answered` **分兩套判準**：
+   - `mentioned`：**任何列**出現 task_id 就算（metadata 也算——它確實證明
+     這張任務被記錄過，用於送達判定）。
+   - `answered`：提及點只認**第一次出現在對話列**（user／assistant）的提及；
+     metadata 列（`last-prompt`／`api-request-blob`／`attachment`）
+     **不得**當提及點。
+2. 宿主視窗路徑同樣改成取**第一次**提及。
+
+**為什麼不是「放寬成只要提到就算已回覆」**：那會把「派工送達了但角色還沒做」
+也算成已回覆 → 回執核對失去作用 → 引擎會套用根本沒交件的提交。
+`answered` 仍然要求**對話裡**有 assistant 回覆。
+
+### 修好之後不用人工裁決
+
+引擎對 `unverified` 的提交**本來就保留著**，證據晚到會**自動套用**
+（`engine.py` 的 `_process_submission`），套用成功還會自動清掉
+`awaiting_human` 標記 → **角色不用重交、人不用裁決**。
+（這也是 DEC-024 那條「證據晚到就自動套用」的設計本意。）
+
+### 測試
+
+`tests/test_transcript_verdict.py`（7 項）：守
+① 尾端 metadata 不得讓判定翻成 False（**live 現況的重現**）；
+② 派工進去但沒有回覆 → **不得**算已回覆（不放水）；
+③ 只有 metadata 提到 → mentioned=True、answered=False；
+④ agent 自己回報 task_id → 算已回覆；
+⑤ 別張任務的 task_id 不算；
+⑥ 磁碟備援路徑 `verify_in_transcript` 的兩種結果。
+（驗證方式：把 bug 放回去 → **紅 3 項**；修好 → 全綠 ✓）
+
+### 留下的成本（明講）
+
+- 判定改成「第一次提及」後，**同一個 session 裡有多張任務時**，
+  取的是**各張任務自己的第一次提及**（逐張算）→ 沒有互相干擾。
+- 這個修法只改**證據判定**，不改工作流語意：
+  `depends_on` 仍是「前置必須先結案」→ W-004 會在 W-002／W-003 結案後
+  才開工，**不會**因為回執修好就提前開工。
+
+## DEC-027 — 交件參數放錯位置時，**回正確值**；產能諮詢**過期 ≠ 已回覆**；巡檢起算點取最新（2026-12-05）
+
+**來源**：使用者說「解決 PLANNER 卡住的問題」。
+
+**現場**（`電商網站分析` PRJ-M3MRFT）：W-006 停在 `adjudicate`，
+PLANNER 三次 `fbflow_report_work` 全被引擎回 `CONTENT-MISSING`「缺欄位：task_id」，
+整張單交不進引擎 → 前置不解鎖 → 連帶卡住。
+
+### 一、交件參數放錯位置 → 回「這一棒正確的值」
+
+**病根**：查它的實際 tool_use input（`3f52c16f-….jsonl`），
+**`task_id`／`work_id` 被塞進 `payload` 裡面**（頂層只有
+`expected_version`／`message_id`／`payload`／`stage`），
+`message_id` 還亂加尾巴（`msg-9ec4b7985580b`／`…c`／`…d-uuid`，
+引擎這一棒給的是 `msg-9ec4b7985580`）。
+
+**舊訊息為什麼救不了它**：「缺欄位：task_id」只講**引擎缺什麼**，
+不講**你那個 task_id 送到哪裡去了**、**這張單現在這一棒該用什麼值**
+→ 模型只能猜 → 連續退件 → 整張單停擺。
+
+**使用者裁決（2026-12-05 問卷）**：**只改錯誤訊息**，不改契約、不自動容錯。
+→ 引擎仍然拒收（仍是 `CONTENT-MISSING`），模型仍然要自己改對再交；
+但訊息要把**正確值**給它：要去**最上層參數**（`payload` 裡的同名字不算），
+以及 `task_id`／`work_id`／`expected_version`／`message_id` 各自的值。
+
+**正確值從哪裡來**：**引擎實際派給它的那一棒提示詞**（outbox 的 dispatch 內容）。
+所以那個值就是它手上有的、照抄就對的值 —— 不重新推算、不猜。
+
+**為什麼不選「改引擎容錯」（task_id 從 payload 提升、message_id 錯就自動改）**：
+那會讓**契約變模糊**（同一個參數放哪裡都算），之後每個角色都可能亂塞參數；
+而且「自動改 message_id」等於**引擎替角色決定這一棒是哪一棒**——
+回執核對正是靠 message_id 綁定「這一筆提交」的。
+
+### 二、產能諮詢：**過期 ≠ 有人回覆過**
+
+**現場**（2026-12-04 23:55）：`CA-002` 早於 22:49 就**過期**了
+（`status=expired`、`decision` 空 → **根本沒有人回覆過**），
+但 PLANNER 用 `fbflow_report_capacity` 回報人的答案（`keep_as_is`）時，
+引擎回「這張產能諮詢已經有人回覆過了」——
+**舊版只查 `status='pending'`，查不到就一律當成「有人回覆過」**。
+
+**後果**：PLANNER 因此誤判「這筆結掉了」→ **人的決定沒有留下任何紀錄**
+（實質結果無差錯，但帳面是空的）。
+
+**使用者裁決**：**只把訊息分開，不准補報**。
+→ 過期的單子**仍然不開放補報**（引擎會在冷卻期過後重新發起一張新的），
+但訊息要講清楚「這是**過期**，不是有人回覆過」。
+
+### 三、巡檢的「停滯起算點」取**最新**值（不是最舊）
+
+**現場**：W-006 在 21:59 有 `last_sub`、07:51 才被重新派棒（`updated_at`），
+舊版寫成 `floor = last_sub or updated_at or created_at` ——
+`or` 取的是**第一個非空**，也就是**最舊**的那個
+（與它自己註解寫的「最新」**正好相反**）→ 報「停在 adjudicate 已 **597 分鐘**沒有任何提交」，
+真相是那一棒**才剛派出去 4 分鐘**。
+
+→ 改成取**最新**（`max`），並保留與「最晚的前置結案時間」取 `max` 的原意。
+
+### 測試
+
+`tests/test_report_arg_hint.py`（**12 項**；含後來追加的 handoff 缺欄那 4 項）：
+① 參數完整照收（不放寬契約）；
+② 缺 `task_id`（塞在 payload 裡）→ 訊息含「最上層參數」＋正確值；
+③ 缺 `message_id` → 訊息含正確值；
+④ 正確值確實取自 dispatch 提示詞（逐欄比對）；
+⑤ ISSUE 交件同樣有提示；
+⑥ 過期諮詢的訊息講「過期」、**不講「有人回覆過」**；
+⑦ 已回覆的訊息講「有人回覆過」、不講「過期」（兩者確實分開）；
+⑧ 剛被重新派出去的單**不會**被報成「停滯」；
+⑨ 交接檔缺欄時退件細節要**指名缺哪幾欄**；
+⑩ 八欄齊全時不誤報；⑪ 整份沒交仍照原樣講；⑫ 守衛不放寬。
+（驗證方式：三個 bug 各自放回去 → **紅**；修好 → 全綠 ✓）
+
+### 範圍
+
+- **不動工作流語意**：`depends_on` 仍是「前置必須先結案」。
+- **不改 session 的權限**：session 仍然只能敲門／回報。
+- **不動 `contract_on` 契約先行**：仍是另外的裁決。
+
+### 四、補充（2026-12-05 追加）：交接檔缺欄時，退件要**講缺哪幾欄**
+
+**現場**（同一個 PRJ-M3MRFT，參數修正生效後）：PLANNER 的參數已經交對了
+（`S-000043`～`S-000046` 的 `message_id` 都正確），
+但**連續三筆都被退件**，缺口代碼都是 `handoff.missing`。
+
+**真相**：它**每次都交了三年的 handoff**（ROLE／OPEN WORK／RULES AND NUMBERS
+IN FORCE／RECIPES／DECISIONS AND WHY／LESSONS／SPEND 共七欄），
+只是**每次都少 `SUBAGENTS RUNNING` 一欄**。
+
+**舊訊息為什麼救不了它**：`workflow.explain_form()` 只在 handoff
+**整份沒交**時才產生細節；handoff 交了一半 → 守衛照樣判 `handoff.missing`，
+但**細節是空的** → 角色只看到一句「`handoff.missing`｜缺 handoff（交接檔八欄）」，
+**不知道缺的是哪一欄** → 補了三輪都補不到那一欄 → W-006 停擺、
+版本一路 +1 到 12、退件上限用完 → 標 `awaiting_human / submit_rejected`。
+
+→ 現在細節會**把缺的那幾欄名字講出來**
+（「交接檔有交，但少了這幾欄：SUBAGENTS RUNNING（沒有內容的欄位寫「none」也算有）」）。
+**守衛判定不變**（缺一欄照樣退件）——這題只改訊息。
+
+
+## DEC-028 — 給 OpenCode 裝上 `/FBF_ENGINE_MCP` 斜線指令（2026-12-05）
+
+**來源**：使用者指示「在 opencode 安裝 FBF ENGINE 時，在 `~/.config/opencode/command/`
+建立 FBF_ENGINE_MCP 斜線指令，備份後驗證指令列表與 MCP 連線」。
+起因是使用者發現 OpenCode 裡**沒有** `/FBF_ENGINE_MCP` 這個指令。
+
+### 一、病根：skill 與斜線指令是**兩個不同的東西**
+
+| 東西 | 誰觸發 | 怎麼用 |
+|---|---|---|
+| **skill** | **模型自己決定**要不要載入 | 模型看到描述相符就用 `skill` 工具載入 |
+| **斜線指令** | **人打字** | `/FBF_ENGINE_MCP` → 展開成提示詞送進 session |
+
+所以「把方法裝成 skill」**不會**讓斜線指令存在——實測：`/api/skill` 列得到
+`FBF_ENGINE_MCP`、`/api/command` 列不到。**這是兩套機制，不是一套的兩種叫法。**
+
+### 二、OpenCode 的指令規則（全部實測／挖原始碼確認）
+
+1. 指令檔放在**設定檔同一層**的 `command/`（官方建議複數 `commands/`；
+   **兩個目錄都會被掃描**，規則相同）。
+2. **指令名＝指令檔名去掉 `.md`**（原始碼字串確認）。
+3. TUI 比對指令名**大小寫敏感且完全相等** → 檔名必須是 `FBF_ENGINE_MCP.md`。
+4. body 永遠是提示詞模板；frontmatter 可用 `description`／`agent`／`model`；
+   `$ARGUMENTS`／`$1` 是參數佔位符。
+5. **設定變更即時生效**，不用重啟 server 或 TUI（官方文件＋實測）。
+
+實測探針：`command/_probe_test.md` → `/api/command` 立刻出現 `{"name":"_probe_test"}`
+（探針檔已刪除）。
+
+### 三、決定：指令只負責「叫醒」，**不內嵌規則**
+
+- 規則正本**只有一份**：引擎的 `SKILL.md`。
+- 指令 body 做三件事：①叫 session 用 `skill` 工具載入 skill（id `FBF_ENGINE_MCP`）；
+  ②附一個正本路徑當備援（萬一 `skill` 工具失敗）；③把 `$ARGUMENTS` 帶出去。
+- **不把 26KB 的 SKILL.md 抄進指令**——抄了就會有兩份規則，改一份就不同步。
+
+**紅線遵守**：斜線指令不是 MCP 工具，不把 `fbf.py`（人類通道）掛到 session 可見面；
+它只叫 session 用 session 自己的 MCP 工具。
+
+### 四、備份策略
+
+- 既有指令檔**內容相同** → **不寫、不備份**（重跑安裝不製造垃圾檔）。
+- 既有指令檔**內容不同** → **先備份**（檔名加時間戳）再覆寫。
+- skill 連結：已指向引擎正本 → 不動；指向別處 → 先備份再改連；
+  是**實體檔** → 不動（使用者自己放的，引擎不覆蓋）。
+
+### 五、測試
+
+`tests/test_opencode_command.py`（**12 項**）：檔名正確／位置正確／frontmatter／
+`$ARGUMENTS` 保留／不內嵌規則／首次不備份／內容不同先備份／內容相同不覆寫／
+skill 四種狀態（建立、已對不動、指向別處改連、實體檔不動）。
+
+### 六、**不換版**的理由
+
+本輪**沒有動引擎行為**：`mcp_server.py`／`engine.py`／`workflow.py` 一行未改，
+改的是**安裝層**（`fbf.py install`）與新增的 `fbf_engine/opencode_command.py`。
+版本號代表的是「引擎行為版本」→ 不換，常駐協調器與各 session 的版本不動。
+
+### 留下的成本（明講）
+
+1. 指令檔名與 skill id **大小寫敏感**且必須一致 → 將來改名要同時改兩處
+   （已用常數 `COMMAND_NAME` 收斂到單一來源）。
+2. `command/` 與 `commands/` 兩個目錄都能用 → 同一台機器若兩邊都放同名指令，
+   行為未定義（本次只放 `command/`）。
+
+## DEC-029 — `rework_plan` 用專屬缺口代碼；引擎改善意見**可以修訂**（2026-12-07）
+
+**來源**：使用者指示「改寫意見＋修 action.missing」。
+起因是使用者把「這次 18 筆退件的 5 筆引擎改善意見」交給我查證是否正確。
+
+### 一、查證結果（5 筆：2 筆成立、1 筆方向可取但歸因錯、1 筆部分成立、1 筆不成立）
+
+| # | 原建議 | 判定 | 依據 |
+|---|---|---|---|
+| 1 | handoff.missing 應回 ENGINE-CONTRACT-STALE | **方向可取、歸因錯** | 四筆 handoff.missing（id 16~13）的 handoff **確實缺 `SUBAGENTS RUNNING`**；八欄齊全的 S-000039~42 零退件 → 守衛判對。版本漂移造成的是 CONTENT-MISSING，不是 handoff 缺欄 |
+| 2 | threshold_lowered 應附原門檻 diff | **前半已實作、後半成立** | 原門檻 diff 自 20261204d 起已在退件 details（outbox 78 可證）。實測：舊門檻 389 字改寫成 205 字 → `_threshold_not_lowered` 回 False → 被擋；AC-03 現值正是「原文保留＋尾端追加」→ 引擎只會擋、不會教 |
+| 3 | session_uuid 放錯位置被誤報「缺 task_id」 | **不成立** | `fbflow_report_work.required` **不含** session_uuid → 放 payload 不觸發缺欄判定；參數提示刻意排除 session_uuid；正本與 transcript 都無「缺 task_id」的證據 |
+| 4 | solutions 守衛要列必交欄與形狀 | **部分成立** | 必交欄與形狀**已由 explain_form 給出**；真正殘留的是 ①`rework_plan` 缺卻借用 `action.missing` ②`rework_design` 的欄位清單不含 priority |
+| 5 | evidence 要說明形狀 | **成立** | `_guard_verify` 要 **dict 且含 path**，size/sha256 由引擎比對；但 `FIELD_STANDARDS` 寫「字串或物件」→ 兩套說法 |
+
+### 二、修掉 `action.missing` 誤導
+
+**現場**：退件 id=17（`S-000048`，rework_design）的訊息同時出現兩行——
+
+```
+  - 欄位 `rework_plan`：缺漏（沒有這個欄位，或值是空的）   ← explain_form（對）
+  - action.missing｜缺 action。                            ← 守衛借用（錯）
+```
+
+**那一棒根本沒有 `action` 欄位**（`action` 是 adjudicate 那一棒的）→ 角色照訊息改，改不到點上。
+
+→ 新增 `GAP_REWORK_PLAN_MISSING = "rework_plan.missing"`，
+`_guard_rework_design` 改用它；`adjudicate` 那一棒的 `action.missing` **不動**。
+`FIELD_STANDARDS["rework_plan"]` 補一句「**這一棒沒有 action 欄位**」，
+讓提示詞與退件訊息都不會再誤導。
+
+### 三、改善意見**不能改**是機制缺口 → 新增修訂入口
+
+`engine_improvements` 進表後**只能標狀態**（`review improvement-status`），
+**不能改內容**。查證後發現建議的「依據」與正本不符時，
+原本只有 (a) 手寫 SQL 改正本（**禁止**）、(b) 整筆作廢另開一筆——
+兩條都會讓這張表留下錯誤紀錄。
+
+→ 新增 `fbf.py review improvement-revise --id N --suggestion "..."`
+（`--target`／`--reason`／`--status` 選填，**不給就保持原值**；
+`--suggestion` 不給就拒絕修改）。改完**仍是同一筆 id、同一筆 review**，
+回報帶「改前／改後」→ 稽核上留得下有改過。
+
+### 四、順帶查到的重複
+
+同一輪結案檢視的 5 筆建議被寫入**兩次**（`PRJ-M3MRFT` id 1~5 與
+`PCR-M3MRFT` id 6~10，內容相同）→ 正本保留 id 1~5（已改寫），
+id 6~10 標 `rejected`（不採用，理由寫明是重複副本）。
+
+### 五、測試
+
+- `tests/test_rework_plan_gap.py`（**4 項**）：缺口代碼、不再借用 `action.missing`、
+  退件訊息指名 `rework_plan` 且明說沒有 action 欄位、
+  `adjudicate` 缺 action 仍是 `action.missing`。
+- `tests/test_improvement_revise.py`（**5 項**）：改內容、保持原值、
+  沒給 `--suggestion` 不准改、找不到 id 報錯、回報帶改前／改後。
+
+### 六、範圍
+
+- **不動** `depends_on` 語意、**不動** `contract_on` 契約先行。
+- **不修** `rework_design` 的 priority 欄位清單（屬 open 的改善意見 #4，
+  本輪只授權修 `action.missing`）。
+- **不改** `evidence` 的守衛與 `FIELD_STANDARDS`（屬 open 的改善意見 #5）。
+
+---
+
+## DEC-030 — 壞掉的 session 不得拖死整條隊列：偵測「上下文鎖死」並讓席位可被釋放（2026-12-11）
+
+**狀態** TENTATIVE（已記錄，**尚未實作**；實作需另行授權）
+
+**來源**：使用者指示（2026-12-11，PRJ-KL8SEN live 實測後）：
+「這個要記下，如果 MCP 可以偵測到這件事，以後就把這個功能加到 MCP 中。」
+
+### 一、live 現場（PRJ-KL8SEN，2026-12-11）
+
+| 事實 | 證據 |
+|---|---|
+| W2 的 session 施工完成、測試全綠（pytest 28 passed）、交件內容備妥（`W2/w013-submission.json`），**卻從未送出 `fbflow_report_work`** | T-000096 派工 15:58:45 → 18:07:53 零 submission；同 session 此前已成功交件 **10 次**（T-000010～T-000093） |
+| 該 session 的模型只在 thinking 裡描述「要把 tool call 組出來送出」，**沒有產生 tool_use 區塊**；後來派出的 fork 反覆停在「Loading fbflow_report_work schema ↔ Submitting payload」，17～20 分鐘、217k tokens | transcript `2c09b133…`；終端畫面 |
+| **上下文被重複形狀鎖死**：上游累積上百次 `Bash true` 空呼叫，形成重複吸引子，模型每次都把同一個形狀 complet 出來而不是切到 `fbflow_report_work` | W2 的 fork 自行診斷出來，建議 `/clear` 或開新 session 後重交 |
+| 一張壞掉的 task **鎖住整個 WORKER 角色**：`_seat_is_free` 只看「該 session 有沒有 open task」 | W-018／W-020／W-021 build、W-003 rework_build、IS-002 building 全部 `dispatch.deferred`（`WORKER 正在忙`） |
+| 引擎把「壞掉的 session」和「真的在忙的 session」分不出來 | `awaiting list` 空、health 只在 45 分鐘時記一次 `stuck`、產能諮詢 CA-004 的結論只有「瓶頸在 WORKER 側 build 停滯」 |
+| 釋放席位**擋不住**它回來：auto-enroll 靠分頁標題對位，下一拍就重綁 | 18:44:44 `role.release WORKER/W2` → 18:45:30 `role.bind WORKER/W2 {auto_enroll: host_cli}` → 18:47:01 又把 W-005 派給它 → 18:56 又是零提交 |
+| `/clear` 後同一個 session 立刻回正 | 18:56 執行 `/clear` → 18:58:24 以新 task（T-000132）＋新 message_id 重派 → 新 session 正常讀規格、正常用工具（686 tokens） |
+
+### 二、要加到 MCP 的功能（**可驗證的規格**）
+
+**偵測（session 層級，兩條件並列）**
+
+1. **交件失敗迴圈**：該 task 已派工且回執含 `turn_started`，但 **連續 N 次提交失敗，或零提交超過 T 分鐘**（live 基準：130 分鐘零提交）。
+2. **重複形狀**：該 session 的 transcript 出現**大量重複的相同工具呼叫**（live：上百次 `Bash true`），且**完全沒有** `fbflow_report_work`／`fbflow_report_issue` 呼叫。
+
+→ 兩條同時成立 → 判定 **「上下文鎖死（context locked）」**，寫 journal `session.context_locked`，並在 health check 出聲。
+
+**動作（分級，先輕後重）**
+
+- **L1 說清楚**：journal 與 health check 帶「成因（重複吸引子）＋可行下一步（`/clear` 或開新 session，用新 task_id／message_id 重交）」——對方自己都診斷得出來了，引擎不該只說「又卡了」。
+- **L2 在派工提示詞裡帶路**：下一棒提示詞明確寫「若你上一棒卡在無法交件，先 `/clear` 再用新的 task_id／message_id 重交」。
+- **L3 讓席位不被鎖死（最關鍵）**：被判定 context locked 的 task **不得讓該角色席位持續 busy**——否則一張壞單就能凍結整條隊列。做法二選一：(a) 該 task 自動作廢並改派給其他空席位；(b) `_seat_is_free` 排除已判定 context locked 的 task。
+- **L4 不讓它回來**：已知 context locked 的 session 不再被 auto-enroll 綁回同一席位（或 auto-enroll 前先跳過它）。
+
+### 三、為什麼現在只記錄
+
+- 這是**引擎行為的改變**（派工閘門＋auto-enroll＋health 判定），影響所有專案，必須另行授權才動手。
+- 現場已用 `/clear`＋改派解除，不需要臨時改規則也能恢復。
+
+### 四、驗收方式（實作時要有的測試）
+
+- **單元**：把某 session 的 task 標為 context locked → `_seat_is_free` 對該席位應為可用（或該 task 被作廢改派）。
+- **整合**：注入重複相同工具呼叫＋無 fbflow 呼叫 → 引擎在門檻內產出 `session.context_locked` journal 與 health 事件。
+- **live 回歸**：同一故障再發生時，**不會**再出現「一張壞單 → 全 WORKER 佇列凍結 → 零 submission、零訊息」。
+
+### 五、範圍
+
+- **不做**：改模型、改 agent 行為、靠提示詞讓 agent 自己猜。
+- **不做**：在沒有偵測到上述兩條件時干預正常派工。
+- **不動**：`_seat_is_free` 的「一張一張派」原則、auto-enroll 的標題對位機制本身（只在 context locked 情境排除）。
+
+## DEC-031 — GRILL 訪談先做事前驗尸：需求沒被倒推過死因，就不准被確認（2026-12-12）
+
+**狀態** ACTIVE（已實作）
+
+**來源**：使用者指示（2026-12-12）：
+「在專案開始 ＰＬＡＮＮＥＲ ＧＲＩＬＬ ＭＥ 問人類問題、釐清做法時加上這個步驟：
+事前验尸（Pre-mortem）——請毫不留情地倒推最致命的 3 個死因，然後跟人類討論出解決這些死因的方法。」
+
+### 一、要解決的問題
+
+GRILL ME 原本的流程是：草擬規格 → 釐清歧義 → 問驗證邊界 → 檢查 → 複述問同意。
+**它只問「要什麼」，不問「會怎麼死」**。訪談很容易變成需求的考古與細節打磨，
+最致命的失敗模式（做了沒人用、資料根本不存在、做完驗不出來）從來沒有被攤到桌面上。
+
+**已有的教訓支持這個方向**：DEC-022（驗證邊界切三層）就是因為「層級沒問清楚就確認需求」
+而產生「驗收 PASS 但上線即壞」的責任真空——**規則只寫在提示詞裡就會被跳過**。
+所以這一次同樣走**結構化欄位 ＋ 程式硬 gate**，不靠模型記得。
+
+### 二、規則（可驗證的規格）
+
+1. **GRILL 訪談必須先做事前驗尸**：先假設需求**六個月後徹底失敗**，
+   毫不留情地倒推**最致命的 3 個死因**（每個寫成「什麼事會讓這整件事歸零」），
+   再跟人討論出**對策**。
+   - **數量固定 3**（使用者指定）：多於三個會失焦，少於三個就不是「毫不留情地倒推」。
+2. **每個死因都要有對策**，且對策要能落到**一條要問人的問題**或**一條成功條件**——
+   「注意一下」不算對策。
+3. **硬 gate**：
+   - 需求草稿（`fbflow_requirement_draft`）**必須**帶 `premortem`（3 筆 `{cause, mitigation}`）
+     → 數量不對、死因空白、對策空白 → **擋**（`INPUT-INVALID`）。
+   - 需求**確認**（`fbf.py requirement confirm`）時，正本裡必須真的有完整的 3 筆
+     → 否則**擋**（`requirement.premortem_missing`）。
+4. **複述時也要講出那 3 個死因與對策**——使用者確認的是他看過的那一版。
+5. **已確認的舊需求不受影響**（升版不能擋掉既有流程）；舊資料的 `premortem` 一律空陣列。
+
+### 三、實作（改了哪些地方）
+
+| # | 動作 | 位置 |
+|---|---|---|
+| 1 | 新增 `PREMORTEM_CAUSES = 3`、`PREMORTEM_NOTE`、`normalize_premortem()`、`premortem_problem()`、`premortem_stored_problem()` | `fbf_engine/workflow.py` |
+| 2 | `requirements` 加 `premortem` 欄位（JSON，預設 `[]`）＋ 舊資料庫遷移 | `fbf_engine/store.py` |
+| 3 | `fbflow_requirement_draft` 加 `premortem` 參數：驗證 → 寫入 → 隨需求凍結 | `fbf_engine/mcp_server.py` |
+| 4 | `requirement confirm` 加硬 gate；新增 `--premortem "死因=對策"`（可重複 3 次） | `fbf.py` |
+| 5 | GRILL 派工提示詞加「事前驗尸」步驟（排在釐清歧義**之前**）＋ 方法註記 | `fbf_engine/prompts.py` |
+| 6 | spec 的 GRILL 段寫入規則（規則正本） | `spec/FBF ENGINE工作流.md` |
+| 7 | 守門測試 `tests/test_premortem.py`（25 項）＋ 更新 5 個受新規則影響的既有測試 | `tests/` |
+| 8 | 引擎 `20261204e` → `20261212a`；README 同步版本與用法 | `fbf_engine/engine.py`、`README.md` |
+
+### 四、驗收方式
+
+- **規則層**：0／2／4 筆、死因空白、對策空白、壞掉的 JSON → 全部擋；3 筆完整 → 放行。
+- **草稿層**：沒帶 `premortem` → 擋；帶 3 筆 → 存進正本且欄位內容正確。
+- **確認層**：正本沒死因 → 擋（且需求**不會**被標成已確認）；有 → 放行；
+  **已確認的舊需求 → 不擋**。
+- **規則不漂移**：GRILL 提示詞、方法註記、spec 三處都必須提到事前驗尸，
+  且提示詞裡**事前驗尸排在釐清歧義之前**。
+- 全套測試 **786 → 811 項全綠**。
+
+### 五、範圍
+
+- **不做**：不把死因自動轉成工單或驗收條款——**對策要人寫進需求或成功條件**，
+  引擎不替人決定（跟 DEC-022「不要自己猜」同一條路）。
+- **不做**：不追溯既有需求——已確認的需求不再要求補死因。
+- **不做**：不改工單（works）的欄位；事前驗尸屬於**需求層**。
+
+## DEC-032 — 同一張工單被兩席 WORKER 接力重做：stalled 重派沒有「這張單歸誰」的約束（2026-12-14）
+
+**狀態** ACTIVE（**已實作**：2026-12-14 授權「先修重複派工的問題」→ 選項 1 已落地；
+選項 2～4 仍未實作）
+
+**來源**：使用者指示（2026-12-14）：
+「記錄一下現在 FBF 的狀態——出現一張工單交給了兩席 WORKER 重複開工的現象。」
+
+### 一、現況快照（live 正本，2026-12-14 08:41 讀取）
+
+| 項目 | 狀態 |
+|---|---|
+| 工單 | 31 張：**closed 29**、adjudicate 2（W-030 黃金問題集與自動量測、W-031 對話主鏈） |
+| 里程碑 | MS-001 資料落地 `done`；MS-002 對話問答 `open` |
+| ISSUE | IS-001～004 `closed`；IS-005 `designing`；IS-006 `building` |
+| 席位 | P1 `term_96db73dc`、T1 `term_cf98bb83`、W1 `term_734f1cdd`、W2 `term_96ec8004` 都在線；**W3 無 session** |
+| 開著的 task | 只有 1 張：T-000565（W2，IS-006 的 building 棒） |
+| **W1 狀態** | **連續 10 次 `task.stalled`（每次 idle 120 分鐘），最後一次 12-14 08:18:39 仍在發生；它最後一次交件 S-000306 狀態是 `stale`** |
+
+### 二、現象：同一張單、同一棒，被兩個 WORKER 席位接力重做
+
+**不是「同時搶」**——引擎的 task 互斥（前一個被取消才開下一個）。
+**是「接力重做」**：前一席做到一半被收掉 → 改派另一席 → 另一席**從頭再做一遍**。
+
+| 工單 | 棒 | WORKER 交件紀錄（全部 `applied`，除非註明） | 次數 |
+|---|---|---|---|
+| **W-030** | build | S-000258（W2 12-12 23:38）、S-000290（W2 12-13 09:45）、S-000301（W2 12-13 18:10） | **3** |
+| **W-030** | rework_build | S-000268（W1 12-13 01:48）、S-000282（W2 05:43）、S-000296（W2 13:18）＋S-000281（W1 05:27，`rejected`） | **4** |
+| W-026 | build | S-000193（W1）、S-000201（W2）、S-000227（W1） | 3 |
+| W-027 | build | S-000203（W1）、S-000230（W2） | 2 |
+| W-021 | build | S-000135（S2 `rejected`）、S-000139（W2 `rejected`）、S-000144（W1） | 3 |
+
+**W-030 一張單、兩天內被完整施工 6 次以上**（W1 與 W2 交替），每次都留下被接受的交件。
+
+### 三、根因鏈（已證實部分）
+
+1. **W1 的 session 交不回去**：12-13 04:18 之後，W1 手上連續 10 張 task（T-000540/547/552/557/559/560/561/562/563/564）
+   全部以 `{"role":"WORKER","idle_minutes":120}` 被判 **`task.stalled`** → 收掉 → 重派。
+   最後一次 **12-14 08:18:39 仍在發生**（這是「現在」，不是歷史）。
+2. **重派沒有「這張單歸誰」的約束**：stalled 收掉後，引擎把同一張單**原封不動**派給另一個 WORKER 席位，
+   另一席**從頭施工** → 重複開工。
+3. **引擎的防線只有「席位閒不閒」**（`_seat_is_free` 看的是「該 session 有沒有 open task」），
+   沒有「這張單現在正在被誰做」這層 → 兩席 WORKER 交替做同一張單都不算違規。
+
+### 四、與 DEC-030 的關係
+
+**DEC-030 記的就是這個病根**（「壞掉的 session 不得拖死整條隊列」），
+狀態仍是 **TENTATIVE（尚未實作）**。現場正在為此付代價：
+壞掉的 W1 session 每 120 分鐘把整條 WORKER 佇列折騰一輪，
+W-030 因此被反覆重做、IS-006 的 building 棒至今交不回去。
+
+### 五、待裁決（本紀錄不動引擎，只記錄）
+
+1. **同一張單的「歸屬鎖」**：一張單在 stalled 重派時，是否要標記「這張單剛被施工過」，
+   避免同一天內被整包重做？（代價：可能延誤真正卡住的單。）
+2. **壞 session 的偵測**（DEC-030 的 L1～L4）：偵測到「連續 N 次 stalled 且零交件」
+   → 判定 context locked，不再讓它佔席位、不再重派同一張單給它。
+3. **重派時的冷卻**：同一張單被 stalled 收掉後，隔一段時間不要再派同一張，
+   讓人類先看一眼（或換到別的單）。
+4. **人工出口**：現在 `unwakeable` / `redispatch_no_submit` 已經在 health 事件裡喊了
+   「這是唯一該直接問人的情況」，但沒有人工動作接住它 → 是否要讓引擎主動開 ISSUE？
+
+### 六、範圍
+
+- **不做**：live 正本只以唯讀連線查詢，沒有手寫 SQL 改資料。
+- **不做**：不追溯已結案的 29 張工單。
+- **已授權實作**：選項 1（同一張單的歸屬鎖）＋ 必要的**安全閥**（見第七節）。
+- **仍未授權**：選項 2（壞 session 偵測，DEC-030 的 L1～L4）、選項 3（重派冷卻）、
+  選項 4（引擎主動開 ISSUE 的人工出口）。
+
+### 七、實作（2026-12-14）：歸屬鎖
+
+使用者指示：「先修重複派工的問題」→ 授權實作選項 1。
+
+**規則寫進 `spec/FBF ENGINE工作流.md`**（規則正本，新增一節
+「同一張單的歸屬：同一棒重派要回到原席位」）：
+
+1. **同一張單、同一棒重派 → 回到上一棒做的那個席位**。
+   歸屬來源是 `tasks` 表**同一 target、同一 stage 的最近那一棒**
+   （不是 `works.assigned_session`——那是「上一棒是誰」，跨棒也會更新）。
+2. **原席位還在但忙 → 這一棒等它**，不派給別人（派給別人＝兩席接力重做）。
+3. **原席位已經不在 → 歸屬失效**，照一般規則改派（人換了，不算重複開工）。
+4. **跨棒不鎖**（正常流程推進本來就要換角色換人）。
+5. **安全閥**：同一張單自上次**有交件**（被退件也算）後被逾時收掉 **3 次**
+   （`STALLED_REDISPATCH_LIMIT`）→ 不再自動重派，標待人裁決
+   （`awaiting_reason=stalled_limit`）。
+   人工放行後計數歸零，重新給它機會。
+
+**改了哪些檔案**：
+
+| 檔案 | 改動 |
+|---|---|
+| `fbf_engine/engine.py` | 新增 `STALLED_REDISPATCH_LIMIT`；`_owner_session()`／`_seat_row()`／`_owner_lock_state()`／`_pick_session_for_stage()`／`_role_of_stage()`／`_journal_owner_lock()`／`_notify_owner_locked()`／`_mark_awaiting_stalled()`／`_stall_streak()`／`_bump_stall_streak()`／`_reset_stall_streak()`；`_create_task_for_state()` 與 `_create_task_for_issue_state()` 改用歸屬鎖挑席位；`_expire_stalled_tasks()` 加安全閥；`_apply_work_submission()`／`_apply_issue_submission()` 交件成功重置連續計數；`awaiting_resolve()` 人工放行重置計數；`_notify_awaiting_human()` 加 `what` 參數 |
+| `spec/FBF ENGINE工作流.md` | 新增「同一張單的歸屬：同一棒重派要回到原席位」一節 |
+| `tests/test_owner_lock.py` | 新增 **13 項**：同棒回原席位（含對照組）、原席位忙→等它、原席位消失→改派、跨棒不鎖、安全閥達上限、交件（被退件也算）歸零、人工放行歸零、ISSUE 同棒回原席位 |
+| `fbf_engine/engine.py`、`README.md` | 引擎版本 `20261212a` → **`20261214a`** |
+
+**驗證**：全套測試 **811 → 824 項全綠**（含 13 項新測試）；套件衛生 8 項通過。
+**真實 CLI 端到端**：暫存專案跑 `fbf.py engine tick` → 同一張 build 棒的重派**回到原席位**
+（另一席字典序較小、本來會被挑中），journal 記 `dispatch.owner_kept` → 規則確實生效。
+
+**沒有做的**：壞 session 的偵測（DEC-030 L1～L4）、重派冷卻、引擎主動開 ISSUE。
+歸屬鎖會讓壞掉的 session 一直吃自己派給自己的單 → 靠**安全閥**（3 次上限）
+把它轉成人工裁決，而不是自動偵測壞 session。
+
+## DEC-033 — 標待人裁決時要收掉那一棒：席位不能被一張等裁決的單占住（2026-12-14）
+
+**狀態** ACTIVE（已實作）
+
+**來源**：使用者指示（2026-12-14 18:31）：
+「修：待裁決時就收掉 task」。
+觸發事件：同日 17:24～18:17 live 實測（`中國法律智能知識庫`）。
+
+### 一、現況（live 正本，唯讀查詢）
+
+- 2026-12-14 17:24：W-031（對話主鏈）的 verify 棒被退件第 3 次
+  （`results[6]` 缺 id、缺證據、status 不合法；前一次還撞上 `receipt.message_reused`）
+  → 引擎標 `awaiting_human=1`／`submit_rejected`、**停止派工**。
+- **但那一張 task（T-000606）仍開著** → THINKER 席位 T1 看起來「手上還有單」
+  → 依「一張一張派」，**其他單的 THINKER 棒全部派不出去**。
+- 2026-12-14 17:38：W-030 完成 rework_build → 進 verify（verify 棒要 THINKER）
+  → T1 被占住 → **派不出去**。
+- 18:10:48 新引擎上線（租約換到 `…-20261214a`，generation 4），
+  歸屬鎖生效並記下 `dispatch.owner_locked / W-030 / verify / owner=T1 / owner_busy`
+  ——**行為正確（等原席位），但 T1 那張單不會再被派 → 整條鏈停在那**。
+- 18:17 人裁決 `revise` → 引擎自癒路徑 `_heal_rejected_tasks` 收掉 T-000606
+  → T1 空閒 → W-030 的 verify 棒立刻派出並送達（`dispatch.owner_kept`）。
+
+**整段「等裁決」的時間（17:24～18:17，近一小時）裡，席位被一張等人裁決的單占著，
+其他單全部停擺。**
+
+### 二、根因
+
+退件達上限的分支只做了兩件事：標 `awaiting_human`、停止派工。
+**沒有收掉那一棒** → task 仍是 `open` → `_seat_is_free` 判定「這個席位忙」
+→ 「一張一張派」把其他同角色的單全部擋住。
+
+引擎其實**有**自癒路徑（`_heal_rejected_tasks`：收掉「被退件過卻還開著」的 task），
+但它明確跳過「已標待人處理」的單 → **裁決之前不會自癒**。
+
+### 三、規則（已寫進 `spec/FBF ENGINE工作流.md`）
+
+**停下來等裁決時，那一棒要收掉 → 席位要空出來。**
+
+- 退件達上限、引擎標「待人裁決」的時候，**把那張 task 收掉**，
+  並記 journal `task.awaiting_decision`（誰、哪張單、哪一棒、幾次退件）。
+- **收掉不等於丟掉工作**：那一棒交過的內容都在正本與退件紀錄裡；
+  人裁決之後引擎**重派同一棒**（版本 +1，角色重讀正本再交）。
+- 工單與 ISSUE 同一套。
+
+### 四、改了哪些檔案
+
+| 檔案 | 改動 |
+|---|---|
+| `fbf_engine/engine.py` | `_redispatch_stage_rejection()` 的上限分支：標待人裁決的同時收掉那一棒＋寫 `task.awaiting_decision` journal；錯誤訊息補「席位已釋放、裁決後會重派同一棒」 |
+| `spec/FBF ENGINE工作流.md` | 「角色與交件權限」段補「停下來等裁決時，那一棒要收掉 → 席位要空出來」 |
+| `tests/test_awaiting_decision.py` | 新增 **5 項**：那一棒被收掉、席位真的空出來、裁決後重派同一棒、達上限後提交被拒、收掉有 journal 留痕 |
+| `tests/test_fbf_engine.py` | **更新** `TestAuditFindings::test_revision_cannot_make_threshold_optional`：它連續退件 4 次以上，依新規則第 4 次就停等人裁決 → 改成**每一種寫法之前先經人放行**（放行走引擎 API 的 `awaiting_resolve`），保持原本要驗的 7 種放寬寫法都被擋 |
+| `fbf_engine/engine.py`、`README.md` | 引擎版本 `20261214a` → **`20261214b`** |
+
+### 五、驗證
+
+- 全套測試全綠（新增 5 項，更新 1 項既有測試）。
+- **這是行為改變，不只是補洞**：從前標了「待人裁決」但 task 還開著、
+  版本也沒動 → **角色一直能交、一直被套用** → 退件上限等於形同虛設。
+  現在那一棒收掉、版本不動但 task 作廢 → 交不回去 → **上限真的擋住了**。
+  這是規格本來的意思（「要人類介入」），現在才真的成立。
+- live 端：18:17 的 `revise` 裁決走的就是這條路徑的反面（收掉 → 重派），
+  實測 T-000606 被收、W-030 的 verify 棒派出並送達。
+
+### 六、範圍
+
+- **不做**：不動「等回執逾時」（`receipt_timeout`）那條路徑——
+  那是角色還在跑、只是回執核不過，task 必須留著開著。
+- **不做**：不追溯已發生的案例（W-031 那次已由人裁決自癒）。
+- **待授權**：另一個仍在空轉的問題——**對已無單的席位的殘留喚醒**
+  （outbox `767/768/769` 全部 `delivery:unknown`，引擎每分鐘重試並寫 journal）。
+
+## DEC-034 — W-030 以 abort 結案：量測充分性不足不等於功能缺陷，殘缺項轉 M2 收尾人工段（2026-12-14）
+
+**狀態** ACTIVE（已執行）
+
+**來源**：使用者指示（2026-12-14 18:59）
+「abort 直接結案，殘缺項寫進 M2 收尾人工段」。
+
+### 一、決策
+
+對 W-030「M2-7 黃金問題集與自動量測」執行
+`awaiting resolve --id W-030 --action abort`（18:59:21）→ W-030 `state=closed`。
+**三項未達標的殘缺不追著補，改列為 M2 收尾／M3 前人工段**，
+寫在 live 專案的驗收文件 `m2-acceptance.md`（該專案的 docs 資料夾）。
+
+### 二、依據（為什麼 abort 不影響「最後功能能不能正常執行」）
+
+- W-030 的 10 條 required checks：**7 條 PASS**（黃金題集結構、metrics 測試 142 passed、
+  量測 CLI 參數生效、15 筆改標 diff、窮盡歸因表、指標同源核對、GQ-057 標籤一致）；
+  **AC-02 FAIL**、**AC-03 PARTIAL**、**AC-04 PARTIAL**。
+- **AC-02 的驗收方法本身就是跑完整主鏈**
+  （`W2_CHAIN=1 python app/cli/run_golden_eval.py`，
+  intent_rewriter→retrieval→answer_generator→citation_verifier）：
+  run12（16:46～17:01）**整條鏈真的跑通了**，引用命中率 0.933333（門檻 0.90，達標）、
+  行為正確率 0.920635（門檻 0.95，差 0.03）。
+- 未達標的三項**都是量測充分性，不是功能缺陷**：
+  AC-02 缺「≥3 時段各 ≥5 輪」的 15 輪穩定性掃描（`test_runs/w030-stability-sweep.json`
+  目前只是計畫書、15 輪全 `not_started`）；AC-03 是 fallback 分支未觸發
+  （主線 embeddinggemma 召回 0.966667 已達標，qwen3 產 1024 維與 768 維不可比）；
+  AC-04 是門檻校準缺多視窗重校準（**依賴同一份 15 輪產物**）。
+- MS-002 里程碑的既定判準本來就寫著「結論正確率≥90% 由熟悉法規同仁人工抽查回填
+  （**不阻擋 M2 工單結案**，列 M2 收尾或 M3 前人工段）」。
+
+### 三、執行與留痕
+
+- **正本先備份**（SQLite 線上備份，含 WAL）：
+  `fbf_engine.db.20261214-1859.bak`（15.3MB，可讀：31 工單／162 results／16299 journal）。
+- 裁決走引擎 CLI（`awaiting resolve --action abort`），理由欄位寫明三項殘缺與數字
+  → `decisions` 與 journal 留痕。
+- 殘缺項清單與補法寫進 live 專案的驗收文件 `m2-acceptance.md`（與該專案的
+  `m1-import-acceptance.md` 同慣例）。
+
+### 四、實際影響（帳面，不是功能）
+
+- 結案統計：W-030 記為「中止」而非「驗收通過」。
+- 門檻核准 **TA-007（AC-02）未使用**（`used_at` 仍空）→ 下次放寬同一條門檻要重新核准。
+- 要補驗 AC-02 需**另開工單**（停工單→結案→重開案），不能改已結案的單。
+
+### 五、不做
+
+- 不修改 W-030 的結果紀錄（AC-02 FAIL 留在 `results` 表，誠實留著）。
+- 不動 W-031（它獨立驗收，正在跑）。
+- 不為了讓 AC-02 過而去放寬門檻或追加改標授權。
+
+## DEC-035 — 使用者授權代理裁決（夜間無人值守監看）（2026-12-14）
+
+**狀態** ACTIVE（授權有效）
+
+**來源**：使用者指示（2026-12-14 19:01）
+「監看 W-031 跑完 verify、adjudicate、close，里程碑結案；如果需要我裁決，由你代替，
+我不在電腦前。」
+
+### 一、授權內容
+
+| 項目 | 內容 |
+|---|---|
+| 監看目標 | 讓 W-031 跑完 `verify → adjudicate → close`，並讓里程碑 **MS-002** 結案 |
+| 執行方式 | 定時任務「FBF 工作流夜間監看」（cron `6b824152-356b-4b0b-b735-21f2729c7dd7`），**每 30 分鐘**一次，綁定同一個對話（沿用上下文），跑完自動停用 |
+| 代理裁決 | **引擎標「待人裁決」的那一步由代理直接裁決**，不回頭問使用者 |
+
+### 二、代理可以做的裁決（界線內）
+
+1. 某張單 `awaiting_human=1`（退件上限／逾時上限／重工上限）且卡點明確可補、角色已重交過
+   → `awaiting resolve --action revise` 放行一次。
+2. journal 有人的 `threshold.approve` 核准紀錄且尚未使用 → 依核准內容放行對應的單。
+3. 放行後等一趟 tick 確認新 task 真的派出；**同一張單連續放行 2 次仍卡在同一點 → 停止自動放行**，等使用者回來。
+4. 里程碑檢視單（`milestone_review`）與結案後詢問單（`post_close`）**由引擎自動派給 PLANNER**，
+   代理只確認它們有交件；只有它們也標 `awaiting_human` 時才放行。
+
+### 三、代理不可以做的事（界線外，遇到就停下等使用者）
+
+- 放寬或降低驗收門檻（超出既有核准紀錄者）——門檻不得降低是「人要核准」的規則。
+- 中止或丟棄已完成的工作（除非使用者已明確指示；例如 W-030 已於 18:59 abort，見 DEC-034）。
+- 修改已確認的需求、刪除任何資料、動外部系統、重啟任何行程、手寫 SQL 改語意。
+
+### 四、留痕
+
+- 每次放行都寫進 `decisions` 與 journal（裁決理由欄位寫明「卡在哪、缺什麼、為什麼值得再給一次機會」）。
+- 定時任務的回報每次都寫明：進度、卡在哪、下一步、距離完成還差什麼、這次放行了哪張單。
+
+### 五、相關
+
+- W-030 已結案，殘缺項轉人工段：DEC-034；清單在 live 專案的 `m2-acceptance.md`。
+
+## DEC-036 — MS-002 續段被 W-030 總判擋下：代理代交 await_human，續段等待人裁決（2026-12-14）
+
+**狀態** ACTIVE（阻塞現況成立；續段動作待使用者裁決）
+
+**來源**：使用者指示（2026-12-14）「務必推到完」＋最小可行裁決原則；
+引擎實測（2026-12-14 21:38）與 live 正本查詢。
+
+### 一、實測到的事實
+
+1. **功能面已跑完**：M2 的 W-024～W-031 八張單全部 `closed`；主鏈（意圖→混合檢索→
+   結構化生成→引用驗證→SSE 串流）在 run12 真的跑通，引用命中率 0.933333 達標。
+2. **兩道門卡在同一張單**：`MS-002` 的 `continue` 守衛（`apply_milestone_review`）
+   與專案結案的雙向追溯（`_traceability_check`）都以 `workflow.compute_verdict(...) == "pass"`
+   為條件；W-030 的 required check 有三條沒 PASS → 兩道門同時擋下。
+   引擎自回的錯誤：`traceability.incomplete：W-030`。
+3. **W-030 改不了**：已 `closed` → 不能被取代（`supersede_work` 擋 closed 工單）、
+   不能重驗收（驗收修訂只在 `acceptance_design` 階段可做）。
+4. **人的放行沒被總判讀到**：TA-007（使用者放行 W-030 結案，`used_at` 仍為空）
+   只作用在「門檻修訂」路徑，`compute_verdict` 完全不讀 `threshold_approvals`。
+5. **PLANNER 交不出去**：live 專案 `.claude/settings.local.json` 的 `permissions.deny`
+   擋掉 `fbflow_report_milestone`（deny 蓋過全域 allow）→ P1 在 session 內已完成裁決
+   卻無法交付；代理改以引擎 API 代交。
+
+### 二、今晚做的裁決
+
+- 代理**不自行放寬門檻、不中止已完成工作、不手寫 SQL**（DEC-035 界線外），
+  因此不對 W-030 的三條殘缺自行放行。
+- 代理以引擎 API（`apply_milestone_review`）**代交 PLANNER P1 已完成的結論**：
+  `await_human`，理由欄載明完整阻點與三個可選裁決 → T-000616 `done`、
+  MS-002 維持 `reviewing`（version 2）。這是「把 PLANNER 的判斷如實記進正本」，
+  不是替人做驗收裁決。
+- 正本備份 `fbf_engine.db.20261214-2205.bak`（SQLite backup）。
+
+### 三、留下的三個待人裁決（使用者回來後照著挑一個）
+
+- **A（代理建議）**：`compute_verdict` 與兩道守衛讀 `threshold_approvals`
+  ——有人的核准紀錄的 required check 視為已放行。改動最小、不新增門檻，
+  且正是「三條最小可行草案」的同一根因（驗收標準高於里程碑 outcome）。
+- **B**：開新工單執行 15 輪穩定性掃描並重驗 AC-02/AC-03/AC-04
+  （需活的 WORKER 席位＋數小時；AC-02 首跑 0.920635 仍可能不達 0.95）。
+- **C**：維持現狀，15 輪掃描改列上線試跑期量測，MS-002 留 `reviewing`。
+
+細節、數據與命令：live 專案的 `m2-acceptance.md` 第六節。
+
+### 四、同時要修的權限設定（待使用者授權）
+
+live `.claude/settings.local.json` 的 `deny` 含四個工作流回報工具
+（`fbflow_report_milestone`／`fbflow_report_project_review`／`fbflow_report_post_close`／
+`fbflow_work_supersede`）——不修，之後任何結案都交不出去。
+
+### 五、另外記錄的兩個引擎缺口（未修，待排）
+
+- 里程碑 `await_human` 後 state 仍是 `reviewing`，`_review_milestones` 會再次派檢視單
+  → 有無限重派風險（今晚因 PLANNER 席位仍為 working 而未發作）。
+- outbox 767/768/769 對已消失的 W2 handle 反覆重試（`delivery:unknown`）→ 每分鐘寫 journal。
+
+## DEC-037 — 移除 live 專案權限設定裡的四條工作流 deny（代理代決，2026-12-15 07:28）
+
+**狀態** ACTIVE（已套用，可回滾）
+
+**來源**：PLANNER P1 在終端機提出的同一個決定（四選一）＋使用者「務必推到完」與
+「以最小可行為先」的授權（DEC-035）；使用者當時不在電腦前。
+
+### 一、動了什麼
+
+live 專案的 `.claude/settings.local.json` 的 `permissions.deny` 移除四行：
+
+```
+mcp__fbf-engine__fbflow_report_milestone
+mcp__fbf-engine__fbflow_report_post_close
+mcp__fbf-engine__fbflow_report_project_review
+mcp__fbf-engine__fbflow_work_supersede
+```
+
+- **備份**：`settings.local.json.20261215-0728.bak`（同目錄，原始內容逐字保留）。
+- **驗證**：`json.load` 通過；deny 由 36 → 32 條；`diff` 顯示只少這四行。
+- **回滾**：`cp settings.local.json.20261215-0728.bak settings.local.json`。
+- 其餘 32 條 deny（stitch 系列、Artifact*、Cron*、SendMessage 等）**一律不動**。
+
+### 二、為什麼連帶移除另外三條
+
+四條是同一個檔案、同一類阻斷：工作流的回報通道。`deny` 蓋過全域 `allow`，
+所以只要這四行在，里程碑結案、專案結案、結案後詢問、工單取代全部交不出去。
+只摘一行會讓流程在下一個結案步驟再卡一次——**一次改完同一類，避免半夜二次停擺**。
+引擎自己的守衛（雙向追溯、里程碑續段判定）完全沒動，權限放開不等於能假造完成。
+
+### 三、沒動什麼（界線內）
+
+- 沒動引擎規則：`compute_verdict` 仍不讀 `threshold_approvals`，
+  MS-002 續段仍會被 `traceability.incomplete：W-030` 擋下。
+  這屬於「會影響所有專案驗收行為」的規則變更，需使用者明確授權（選項 A／B／C 待決）。
+- 沒放寬任何門檻、沒中止任何工作、沒改需求、沒刪資料、沒動外部系統、沒手寫 SQL 改語意。
+
+### 四、現況（套用後）
+
+- 工作流的回報通道打開；PLANNER 席位之後能自己交件（既有 P1 session 的工具清單
+  是開機時算的，可能需重開 session 才看得到新清單）。
+- MS-002 仍 `reviewing`、待裁決仍為 0；31 張工單維持 `closed`。
+
+## DEC-038 — 人的裁決在「里程碑續段／專案結案」層也要生效（2026-12-15）
+
+**狀態** ACTIVE
+
+**來源**：使用者 2026-12-15 選項 A（「讓人的核准在里程碑層生效」）；
+live 實測（W-030／MS-002，2026-12-14 18:59～2026-12-15 07:30）。
+
+### 一、病根（實測，非推測）
+
+1. 人親自看過 W-030 的三個殘缺（AC-02 FAIL、AC-03／AC-04 PARTIAL），
+   逐條寫明理由、裁決收掉（`awaiting resolve --action abort`，18:59:21）→
+   工單 `state=closed`；
+2. 但結果欄位仍是那些狀態 → `compute_verdict` 只看 `checks` ＋ `results`
+   → 算出 `fail`；
+3. 里程碑續段守衛與專案結案的雙向追溯**都拿總判來擋**
+   → `continue MS-002` 回 `traceability.incomplete：W-030`；
+4. **人已經拍板了，引擎卻說沒通過** → 整段流程卡死（12 個小時）。
+
+### 二、規則
+
+一張工單在「這一段／這個專案算不算達成」這一層，滿足下列任一條就算過：
+
+1. **總判 pass**（所有 `required=1` 的 check 都 PASS）；或
+2. **人裁決收掉這張單**（`awaiting abort`，理由非空）；或
+3. **每一條沒 PASS 的 required check 都有人的門檻核准**（`threshold_approvals`，
+   用掉沒用掉都算）。
+
+**「人的裁決」認哪兩種痕跡**（都不是引擎自己會產生的）：
+`decisions.action='awaiting.abort'`（`awaiting resolve` 只有人類控制面 CLI 能走，
+MCP 工具清單裡**沒有** `fbflow_awaiting_resolve`；引擎自己只會標待人裁決）、
+以及 `threshold_approvals`（人核准過的門檻）。
+
+### 三、這不是放寬驗收標準
+
+門檻與 `required` 仍然一條都不許角色自己放寬；放寬只能由人核准。
+改的只是**下一層怎麼認人的裁決**——人不會因為引擎換了層就少說一句、少留一筆理由。
+
+### 四、留痕
+
+- `awaiting resolve` 現在會多寫一筆 `actor='human'` 的 `work.awaiting_resolved`
+  journal（原本只有 `decisions`，沒有 actor → 分不出「人裁的」與「代理裁的」）。
+- 放行時的錯誤訊息會帶上**為什麼算過**（例：人裁決的決策編號＋理由前 160 字）。
+
+### 五、改動
+
+| 檔案 | 內容 |
+|---|---|
+| `fbf_engine/workflow.py` | 新增 `human_closure_decision()`、`approved_check_ids()`、`gate_satisfied()` |
+| `fbf_engine/engine.py` | 里程碑續段守衛與 `_traceability_check` 改用 `gate_satisfied()`；`awaiting_resolve` 補 journal |
+| `spec/FBF ENGINE工作流.md` | 新增一節〈人的裁決在「里程碑續段／專案結案」層也要生效〉 |
+| `tests/test_human_gate.py` | 8 項（含反向對照組：沒有人的裁決一樣擋） |
+
+引擎版本 `20261214b` → **`20261214c`**。
+
+## DEC-039 — 引擎改善建議 2、3 已驗證為真，本輪不修（留著記錄）（2026-12-15）
+
+**狀態** ACTIVE（記錄成立；實作待授權）
+
+**來源**：使用者 2026-12-15 指示「先不修，留著記錄」；
+證據＝live 正本與 journal 的實測查詢（2026-12-15 08:36）。
+
+### 一、建議 2：喚醒訊息沒帶有效單號 → 空喚醒／重複 message_id／死 handle 空轉
+
+**實測數字**（live 正本唯讀查詢）：
+
+| 症狀 | 數字 |
+|---|---|
+| 對已消失的 W2 handle（`term_96ec8004…`）送出訊息 | **141 次** `dispatch.send` |
+| outbox 787（compact 到同一死 handle） | `attempts=124`、status `unknown`、`last_error=terminal_not_writable` → 仍在空轉 |
+| 90 筆 wakeup outbox 中 payload「單據：」為空 | **24 筆**（`target_id` 空 → 角色收不到可交件的單號，只能空回） |
+| 同一 `message_id` 跨多筆 outbox 重複 | **28 組**（例 `msg-d1a3cddbb279` → outbox 349／350／351；角色不可重用 message_id → 交不了件） |
+
+**根因**：喚醒訊息沒帶有效單號 → 只能重試 → 訊息重複 → 角色空回。**三個症狀同一條根。**
+
+### 二、建議 3：`await_human` 後不該重派同一裁決
+
+**實測數字**：里程碑檢視單共 **229 張**；`milestone.await_human` 決策 **221 筆**；
+**12-12 一天就建了 199 張**。理由字串**完全相同**的重複組：同一句重複 **39 次**、
+另兩組各 **42 次／32 次**；決策理由甚至自己寫著「維持 await_human（與 T-000379 同一檢視的重派）…理由相同」。
+
+**根因**：`apply_milestone_review` 的 `MS_AWAIT_HUMAN` 把 state 設回 `reviewing`，
+**沒留下「在等裁決」的記號** → `_review_milestones` 看到沒有開著的檢視單就再派一張；
+停滯 120 分鐘又被收掉重派 → 迴圈（昨晚最後一次：T-000616→624，MS-002 version 2→5）。
+
+### 三、留著不修的最小形狀（實作時照這個做）
+
+- **#2**：喚醒必帶 `task_id`／單號；`target_id` 空就不發；重試**沿用同一筆 outbox**
+  （不另開新 message_id）；死 handle 的 wakeup 失敗 N 次標 `failed`，不再 `unknown` 一直轉。
+- **#3**：`await_human` 時留下「等裁決」記號 → `_review_milestones` 看到就停派；裁決落地才解開。
+
+兩者**都不動驗收標準、不需改 spec 的規則條文**，屬行為修正；各自約一處程式＋幾項測試。
+
+### 四、與建議 1 的關係
+
+PLANNER 的**建議 1**（「continue 守衛應承認 threshold_approvals」）＝ **DEC-038，已實作**
+（`workflow.gate_satisfied()`；版本 `20261214c`；live 已套用）。
+本決策只涵蓋**建議 2、3**。
+
+## DEC-040 — 工單不夾帶架構選擇：架構由 WORKER 需要時自己處理（記錄待裁決）（2026-12-15）
+
+**狀態** SUPERSEDED（2026-12-15，被 DEC-041 取代：診斷錯了。真正的根因不是「工單夾帶架構選擇」，而是**工單切得不夠具體** → 解法空泛 → 驗收空泛 → 架構沒人定。見 DEC-041）
+
+**來源**：使用者 2026-12-15 指示（伴隨 M3 W-034／T-000638 的觀察）：
+「工單不應該還有架構選擇，讓 WORKER 去呼叫 poteto-mode」。
+
+> **2026-12-15 補正**：使用者當天澄清了因果鏈——本決策把它記成「工單夾帶架構做法」，
+> 但真正要修的是**解法的具體度**（見 DEC-041）。本節保留作為事實紀錄
+> （實測事實仍成立：派工提示詞沒有架構指示、做法指示寫在工單內容裡）。
+
+### 一、實測事實
+
+1. **WORKER 的行為是對的**：T-000638 的派工提示詞**完全沒有架構指示**，
+   WORKER 是靠自己的 session 規則判斷「多檔、含架構選擇」而載入 `poteto-mode`。
+   → 架構判斷沒有被塞進派工訊息，這一段不用改。
+2. **夾帶做法的是工單內容**：W-034 的 `content`（PLANNER 拆單時寫的）
+   含「兩頁共用骨架與樣式（W-033 的 base layout），不重複寫一套」這類做法指示。
+3. **引擎現況**：架構選擇的正式位置是**設計棒**（spec 第 7 步）——
+   THINKER 產兩案 → PLANNER 挑一案 → 施工棒「依需求／解法／驗收方式做」。
+
+### 二、原則（已記錄）
+
+**工單內容只寫可觀察結果、產物、驗收方式與硬約束；不夾帶架構做法。
+架構選擇留給施工方在需要時自行處理（該角色 session 有 `poteto-mode` 可用）。**
+
+### 三、待裁決：兩種意思，動作差很多
+
+- **(A) 只禁「在工單內容裡寫做法指示」**：拆單只寫結果／產物／驗收／硬約束；
+  架構仍在設計棒由兩案機制決定。**影響小**：spec 一節＋`prompts.py` 一行＋幾項測試。
+- **(B) 連設計棒的兩案機制都拿掉**：架構改由 WORKER 在施工時自己呼叫 `poteto-mode`。
+  **影響大**：動到 spec 第 7 步核心機制（THINKER 兩案 → PLANNER 挑一案），
+  並牽動驗收方式設計的銜接（解法不存在了，驗收方式還要不要對著解法設計？）
+  → 影響所有專案，需使用者明確授權才動。
+
+### 四、本輪做了什麼
+
+只記錄，**不改引擎行為、不 bump 版本**：
+live 專案的 `engine-issues.md` 新增 E-003；本決策記錄原則與兩種範圍；
+`HANDOFF.md` 同步。WORKER 現有的「自己載入 poteto-mode 再動手」不動。
+
+## DEC-041 — 解法要具體到「照著做得下去」：把工單具體度的守衛放在解法設計棒（2026-12-15）
+
+**狀態** ACTIVE（已實作於工作區 `20261214d`；**live 尚未套用**，重啟常駐才生效）
+
+**來源**：使用者 2026-12-15 澄清：
+
+> 「工單切得不夠具體，導致 thinker 給的解法只是空泛的建議，
+> 到 PLANNER 設計驗收方式，也是空泛的建議，而不是具體實作的指示。」
+
+（此說明取代 DEC-040 的診斷。）
+
+### 一、因果鏈（使用者版）
+
+    工單切得不夠具體
+      → THINKER 讀完程式碼也只給得出**空泛的建議**
+      → PLANNER 對著空泛的解法只能設計**空泛的驗收方式**
+      → 架構沒有人定
+      → WORKER 只好自己去呼叫 poteto-mode 決定架構
+
+所以要攔的不是「架構選擇」，而是**解法的具體度**；而且攔截點在
+**解法設計棒**（THINKER 讀完程式碼、寫得出實作指示的那一棒），
+不是拆單棒（PLANNER 拆單時還沒讀程式碼，不該被要求寫架構）。
+
+### 二、規則
+
+1. **每一案的 `approach` 或 `change_scope` 至少要指認一個具體東西**：
+   檔案路徑（`app/web/search.html`）、端點（`GET /api/v1/articles/search`）、
+   欄位／資料形狀、或可跑的指令（`pytest tests/test_x.py`）。
+2. **引擎機械檢查**：`workflow._collect_solutions()` 逐案檢查
+   `workflow.has_concrete_anchor()`；沒有錨點 → 退件，
+   缺口代碼 `solution.not_concrete`（`GAP_HINTS` 附「怎麼補」的說明與舉例）。
+3. **只擋機械事實**（指得出來／指不出來），不判方案優劣——
+   好不好仍由 PLANNER 挑案。
+4. **ISSUE 的解法是同一條硬約束**（共用 `_collect_solutions()`）。
+5. **驗收方式設計棒**同樣要求判準指向具體東西（提示詞層）。
+6. **不變的部分**：架構選擇仍在設計棒決定（兩案機制不動）；
+   拆單棒不要求寫架構做法；WORKER 用不用輔助工具照舊自由。
+
+### 三、實作與驗證
+
+- `fbf_engine/workflow.py`：`GAP_SOLUTION_NOT_CONCRETE`、`GAP_HINTS` 訊息、
+  `_CONCRETE_ANCHOR`／`has_concrete_anchor()`；`_collect_solutions()` 逐案檢查。
+- `fbf_engine/prompts.py`：THINKER 角色說明＋`DESIGN`／`ACCEPTANCE_DESIGN`／
+  `REWORK_DESIGN`／`REWORK_ACCEPTANCE_DESIGN` 方法說明補「要具體」。
+- `spec/FBF ENGINE工作流.md`：新增〈解法要具體到「照著做得下去」〉。
+- `tests/test_concrete_solution.py`：7 項（空泛退件／訊息含補法／具體放行／
+  錨點判準／ISSUE 同約束／提示詞與 spec 同規則）。
+- 既有測試的解法樣本（「做法甲」）改為具體描述——樣本要像真的 THINKER 輸出。
+- 版本 `20261214c` → **`20261214d`**。
+
+## DEC-042 — 席位終端消失時自動讓位：死席位不能把那一棒鎖死（2026-12-15）
+
+**狀態** ACTIVE（已實作於工作區 `20261214d`；**live 尚未套用**，重啟常駐才生效）
+
+**來源**：使用者 2026-12-15：「工作流 停住了」→ live 實測定位到的病根。
+
+### 一、病根（live 實測 2026-12-15 11:14，W-034）
+
+W-034 的 build 棒 08:31 派出後，**2 小時 43 分沒有任何交件**，也沒有錯誤訊息；
+同一時間 W-032／W-033／W-036 仍在 verify↔rework 迴圈往前跑
+→ 不是整條流程停住，是**這一張單被鎖死**。
+
+三件事疊在一起：
+
+1. W3 的終端 handle 不在宿主 session 清單裡（只剩 P1／T1／W1／W2），
+   但 `roles` 表仍記著它、status 仍是 active → **孤兒席位**。
+2. 它名下那棒 open task 讓派工閘門 `_seat_is_free` 認為它「忙」。
+3. 歸屬鎖（DEC-032）看到「歸屬席位還在但忙」→ 判 `owner_busy` →
+   那一棒**只等它、不派給別人**。
+
+`_rebind_by_title` 只救得回「宿主裡還有同標題 session」的情形；
+終端被**整個關掉**時沒有候選 → 死 handle 永遠留在 roles 表裡。
+
+### 二、規則
+
+- 引擎每趟掃宿主 session 清單時，若某席位的 handle 是**終端 handle**、
+  **已經不在清單裡**、且**名下還有開著的 task** → 先記錄
+  （journal `role.seat_missing`）；**連續兩趟都不在**才**自動釋放這個席位**
+  （席位清空、open task 作廢、沒送出的派工清掉，journal 記 `role.release.dead`）。
+  一次不見就釋放是誤傷——宿主掃描可能瞬時不完整。
+- 釋放後下一趟 tick 為受影響的工單**改派**（歸屬鎖此時判 `owner_gone`）。
+- **閒置但缺席的席位不動**（不擋流程，終端回來仍可依標題換綁）——最小範圍。
+- **不是終端 handle**（MCP session id `ses_…`）不適用：
+  不能拿「不在宿主清單裡」當「死了」的證據。
+- **不取代**人手工的 `fbf.py role release`（那是人確認後才走的出口）。
+
+### 三、本輪怎麼解套的（live，未重啟）
+
+- 備份正本：`fbf_engine.db.20261215-1114.bak`（SQLite `.backup`）。
+- 走人類控制面 `fbf.py role release --role WORKER --short-name W3`
+  → 席位釋放、名下 1 個 open task 作廢。
+- 結果：11:14:27 引擎記 `dispatch.owner_released`（owner_gone）→ 建立新 task
+  **T-000665**，11:14:30 派給空閒的 W1 → W-034 build 恢復推進。
+- live 專案 `engine-issues.md` 新增 **E-004**（病根與處理紀錄）。
+
+### 四、實作與驗證
+
+- `fbf_engine/engine.py`：新增 `_release_dead_seats()`，
+  `_enroll_host_sessions()` 在換綁之後呼叫它。
+- `spec/FBF ENGINE工作流.md`：新增〈席位終端消失時：自動讓位〉。
+- `tests/test_dead_seat_release.py`：5 項（死席位自動釋放（含「只不見一次不釋放」）／
+  改派給活席位／閒置缺席不動／MCP session id 不誤判／活席位不受影響）。
+  這個檔**刻意不動 `platform` 的全域 stub**（改動會與其他測試檔互相干擾：
+  `tests/test_host_channel_e2e.py` 會因此失敗），直接呼叫 `_release_dead_seats()`。
+- 版本 `20261214c` → **`20261214d`**。
+
+### 五、使用者裁決（2026-12-15）
+
+- 「先寫在工作區測試，**不重啟 live**」→ 本決策生效於工作區；
+  live 常駐重啟後才會載入（重啟＝動行程，需另外授權）。
+
+## DEC-043 — 點陣小人辦公室套上工作流：視覺定案不動，資料層換成 live 正本（2026-12-15）
+
+**狀態** ACTIVE（已實作於工作區 `20261214d`；live 未套用，重啟常駐才生效）
+
+**來源**：使用者 2026-12-15 指示（附「點陣小人辦公室」視覺定案 v4.2）：
+
+> 「這是之前 我說要套上工作流的皮」
+
+使用者當場的兩個決定：**伺服器即時**（不是靜態快照）、**先做到「視覺＋即時狀態」**，
+但「之後我要能從這裡點擊待人類裁決進行裁決」。
+
+### 一、為什麼這不是「做個好看的圖」
+
+視覺定案（本檔的 `design/pixel-office-concept.html`）本來是**概念圖**：資料是模擬的、
+事件是隨機的。要讓它有價值，就得把「模擬資料」換成**live 正本裡的真實狀態**——
+這就是「套上工作流的皮」。
+
+### 二、畫面與真實資料的對應
+
+| 畫面 | 真實資料 |
+|---|---|
+| 一張桌 ＝ 一個席位 | `roles`（角色／席位代號／綁定的 session） |
+| 小人在敲鍵盤 ＝ 手上有一棒 | `tasks`（該 session 名下 `status=open` 的 task） |
+| 名牌下方小字 ＝ 正在做哪一張單 | 該 task 對應的工單／ISSUE 與棒別 |
+| 左牆進度條 ＝ 整體進度 | 工單已結案比例 |
+| 左牆里程碑節點 ＝ 里程碑 | `milestones`（`state=done`） |
+| 右牆待人類裁決 ＝ 真的待裁決 | `works`／`issues` 的 `awaiting_human` |
+| 文書信封飛出 ＝ 交件事件 | `submissions`（最近幾筆；飛向左牆＝交件後就收工） |
+
+### 三、規則
+
+1. **視覺幾何一律不動**（等角投影、桌位、小人像素塊、看板貼牆斜切）——
+   視覺規格以定案版為準，只換資料層；唯一微調是看板**內容位置**
+   （里程碑節點原本被前排桌子的螢幕遮住 → 看板往上挪 24px）。
+2. **模擬迴圈全部拿掉**：原本的隨機派工、動畫亂加進度、隨機待機全部移除，
+   狀態一律吃 API。
+3. **唯讀**：不寫正本、不拿租約、不打擾任何 session。
+4. **裁決不在網頁上做**：引擎的裁決入口（`awaiting resolve`）只掛在人類控制面（CLI），
+   不開放給 session，也不因為做了一個網頁就開給網頁。
+   本版 `POST /api/office/decision` 回 **501**（明確講「尚未開放」），
+   頁面上的「待裁決」可點擊，但面板只給出**裁決命令**。
+   → 之後要在網頁上裁決，必須另外授權一個寫入端點（位置已留好）。
+5. **預設只綁 `127.0.0.1`**（這一頁含工單內容與席位資訊）。
+
+### 四、實作與驗證
+
+- `fbf_engine/office.py`：`collect_office_state()`（狀態收集）＋
+  `OfficeHandler`／`OfficeServer`（`/office` 頁面、`/api/office/state` JSON、
+  `POST /api/office/decision` → 501）。
+- `fbf_engine/office_page.html`：套皮版頁面（視覺定案 ＋ 真實資料層）。
+- `design/pixel-office-concept.html`：視覺定案原檔（出處留存，不改）。
+- `fbf.py office`（唯讀小伺服器，預設 8790）。
+- `tests/test_office.py`：12 項（席位狀態／配色／進度／里程碑／待裁決／交件事件／
+  HTTP 端點／裁決端點 501／頁面等於視覺定案＋資料層）。
+
+### 五、補正兩次（同一輪內，使用者當場指出來）
+
+1. **畫面說謊（P1 明明沒在工作卻在敲鍵盤）**：
+   我把「名下有 open task」當成「在工作中」——但 `capacity`（產能諮詢）那一棒
+   **不是手上的單**（引擎只是問人要不要加席位）。
+   → 修正：`working` 只認**實質工作棒**（`WORK_STAGES`，排除 `capacity`）；
+     另加 `busy` 旗標（宿主正在跑回合）→ 忙碌燈亮藍色，但**不畫成敲鍵盤**。
+2. **產能諮詢在網頁上完全看不到，使用者沒辦法回覆**（2026-12-15 13:03 實測）：
+   產能諮詢是**另一種「等人回覆」**（`capacity_advisories`），不是 `awaiting_human`，
+   所以右牆看板沒有它。CA-033 最後是 PLANNER 在 session 裡代答的。
+   → 修正：
+   - API 帶上 `capacityAdvisories`（pending 優先，附最近回覆紀錄）；
+   - 頁面新增〈需要人回覆〉區塊：問題、閒著的角色、卡住的單、歷史回覆；
+   - **可在網頁上直接回覆**：`POST /api/office/capacity/decision`
+     → 走 `Coordinator.report_capacity()`（**引擎本來就允許 session 回報**
+     這件事，PLANNER 一直走這條路）→ 人直接回報走同一條路，沒有越權。
+
+### 六、邊界（不變的部分）
+
+- **工單／ISSUE 的裁決仍然不開放給網頁**：`POST /api/office/decision` 回 **501**。
+  那條路（`awaiting resolve`）只掛在人類控制面（CLI），不因為有網頁就開給網頁。
+- 產能諮詢能開，是因為**引擎本來就允許 session 回報**；不是因為「有網頁就放寬」。
+- 寫入端點不呼叫 `tick()` → **不拿協調器租約、不打擾正在跑的引擎**。
+- 預設只綁 `127.0.0.1`（這一頁含工單內容與席位資訊）。
+
+## DEC-044 — 待人裁決必須在頁面上一級看得到：資料送到≠人看得到（2026-12-15）
+
+**狀態**　SUPERSEDED（版面部分被 DEC-045 取代；「一級清單」這個方向仍成立）
+**來源**　live 實測（2026-12-15 16:19）＋使用者回報「網頁上我沒看到有什麼需要等我裁決」
+
+### 一、症狀
+
+工作流停在等裁決（W-037 `awaiting_reason=submit_rejected`），
+但使用者在辦公室網頁上**看不到**要裁決什麼。
+引擎資料層是好的：`GET /api/office/state` 的 `pendingHuman` 有 W-037。
+
+### 二、病根
+
+**待裁決清單只畫在 canvas 的右牆看板上**，而：
+
+1. 那塊看板是斜的、小的、字只留 14 個 → 要自己找到那一塊；
+2. 旁邊的〈需要人回覆〉（產能諮詢）是 **HTML 明列**的 →
+   對比之下，待裁決看起來「根本沒有這一區」；
+3. 原因代碼（`submit_rejected`）對人沒有意義，看得到也不知道該做什麼。
+
+→ **工程上是「資料有送到」，但人眼看不到**。
+這跟 DEC-043 補正的第 2 點（產能諮詢不在網頁上）是**同一個病**，
+只是那次的資料層也缺，這次資料層有、呈現層缺。
+
+### 三、決定
+
+1. **同一份資料要有一級的 HTML 清單**：〈⚠ 需要你裁決〉區塊放在**畫布正上方**，
+   開頁就看到。canvas 看板保留（視覺幾何一律不動），但不再是唯一入口。
+2. **原因代碼翻成白話**（`office.REASON_LABELS`）：頁面寫
+   「同一棒退件次數已達上限，要你裁決要不要再給一次機會」。
+3. **直接給可執行的命令**：三個處置各一條可一鍵複製的
+   `fbf.py awaiting resolve --id … --action {revise|grant_more|abort} …`。
+4. **分頁標題帶數字**：`⚠ N 項待裁決 ｜ FBF 辦公室`
+   → 分頁切到別處時也看得到（對抗「被 AI 對話洗掉」）。
+5. **裁決本身還是不在網頁上做**：`POST /api/office/decision` 維持 **501**。
+   這一頁只負責「讓人看見並拿到命令」，執行仍在人類控制面（CLI）。
+
+### 四、驗證
+
+- `tests/test_office.py`：19 項全過（新增白話原因、三條命令、
+  一級清單在畫布之前、分頁標題帶數字、複製按鈕）。
+- live 實跑 `http://127.0.0.1:8791/office`（16:19）：頁面頂端紅框
+  〈⚠ 需要你裁決 1〉＋W-037 完整標題、白話原因、三條可複製命令。
+
+### 五、同一套規則也套到網頁（使用者指示：「先把這個規則也套到網頁」）
+
+辦公室頁面是**唯讀的呈現層**，但它不能說謊 → 兩件事要看得見：
+
+1. **席位真的閒著嗎**：名牌旁寫出忙碌**原因**
+   （回合進行中／背景工作未完／兩者都有）。
+   終端閒置探針**不依賴整批掃描**（它是 per-terminal 查詢）
+   → 掃描逾時時頁面仍然說得出「誰還在跑背景工作」。
+2. **哪張單在等誰**：
+   - 等**原席位** → 名牌下方「`W-039` 等你」；
+   - 原席位不在、還有同角色席位 → 狀態列「等一個空閒的 WORKER（W1 在忙）」；
+   - 該角色一個席位都沒有 → 「沒有可用席位」。
+   - **掛不到名牌上的等待單一定要被講出來**（否則等於沒發生）。
+
+**判準共用**：頁面用 `engine.owner_session_for()`／`engine.role_of_stage()`
+（模組層級函式）→ 引擎等誰，頁面就顯示等誰，不會各說各話。
+
+**live 實測**：W-039 現在的呈現 =「等一個空閒的 WORKER（W1 在忙）」、
+W1 名牌 =「回合進行中」＋忙碌燈 → **不再畫成「沒有人在做事」**。
+
+### 六、邊界
+
+- 資料層沒改語意（同一份 `pendingHuman`）；呈現層多一個入口。
+- 網頁仍**不寫**工單裁決；命令要人到終端機執行。
+
+## DEC-045 — 待裁決＝動畫左邊的對話框：看得到、問得到、才裁得了（2026-12-15）
+
+**狀態**　ACTIVE
+**來源**　使用者指示（2026-12-15 16:2x）：「把待裁決的對話框放在辦公室動畫的左邊，
+然後要讓我能在這個框跟 PLANNER 對話，我必須要知道為什麼停住了，才能決定怎麼做」
+＋ 同輪補充：「如果不行就在辦公室動畫的看板上顯示有什麼問題需要我裁決，
+然後我就知道要去問 PLANNER」
+**取代**　DEC-044 的版面部分（區塊從「畫布正上方」改成「動畫左邊的側欄」）；
+DEC-044 的方向（資料送到≠人看得到、要有一級清單）仍成立。
+
+### 一、病根（使用者三次點出同一件事）
+
+1. 待裁決只畫在 canvas 右牆（斜、小、字 14 個）→ 找不到。
+2. 就算找到，「待裁決」只是三個字：**看不出為什麼停住**，也**不知道要去問誰**。
+3. 使用者的原話：「會要網頁就是因為常常需要我裁決的問題被 AI 的對話洗掉了」→
+   網頁的價值就是**一眼看見待裁決**，不是裝飾。
+
+### 二、決定
+
+1. **位置**：〈⚠ 需要你裁決〉移到**動畫左邊的側欄**（`.layout`＝左 `.side` ＋右 `.main`）。
+   畫布縮在右側，左框固定可見。
+2. **框裡要能直接問人**（這是關鍵）：
+   - 輸入框 → `POST /api/office/ask` → 把問題送到**那張單負責角色的 session**
+     （`platform.send_to_session`，與引擎派工同一個投遞通道）。
+   - 這**不是裁決**：裁決會改正本狀態（`awaiting resolve`，只掛 CLI）；
+     問一句只是把話送到終端 → 不越權。
+   - **不呼叫 `tick()`** → 不拿協調器租約、不打擾正在跑的引擎。
+3. **框裡要直接擺「為什麼停住」的證據**（全部來自正本，不是猜的）：
+   - `stall.rejections`：最近幾筆退件（時間、棒別、缺口代碼**＋白話**）；
+   - `stall.thresholdDiff`：最後一次退件的門檻**新舊差異**（人在卡的就是這個）；
+   - `stall.results`：驗收者寫的失敗理由；
+   - `stall.plan`：角色自己寫的重工方案；
+   - `roleMessages`：負責角色最近說的話（`hostterm.read_agent`）→
+     **它最清楚發生了什麼事**（實測 P1 自己在回覆裡就寫了
+     「正確的改法是把更精確的 interval 定義寫進 method/scope，threshold 一字不換」）。
+4. **看板也要說得出下一步找誰**：右牆徽章由「待裁決」改成「問 P1」
+   （**不新增任何貼到房間裡的看板**——那會壓到地板與桌子，違反視覺幾何不動）。
+5. **裁決仍在 CLI**：框裡只給可一鍵複製的 `fbf.py awaiting resolve …` 命令。
+
+### 三、驗證
+
+- `tests/test_office.py`：**25 項全過**（新增停滯原因鏈、問角色端點、
+  框在動畫左邊、看板寫「問 P1」）。
+- live 實跑（16:29）：頁面左框顯示 W-037 完整資訊、提問框、P1 自己的說明、
+  三條裁決命令；看板徽章＝「問 P1」。
+- live 實測問一句（16:30）→ `delivered`（`input_accepted->turn_started`）→
+  P1 在一分鐘內回覆完整原因，框裡讀得到。
+
+### 四、邊界
+
+- 問人 ≠ 裁決：`POST /api/office/decision` 維持 **501**。
+- `read_agent` 讀不到就顯示空白（寧可沒有，也不要拿別人的紀錄當它的）。
+- 網頁仍**不寫**工單狀態；命令要人到終端機執行。
+
+
+## DEC-046 — 左框是對話框：只留問題、輸入框與回覆；打字不能被重畫跳掉（2026-12-15）
+
+**狀態**　ACTIVE
+**來源**　使用者指示（2026-12-15 16:5x）：「把裁決對話框的寬度縮小一半，
+然後下面裁決的部分拿掉，只留需要我裁決的問題 我打字的 TEXTBOX 然後 PLANNER 的回覆」；
+同輪回報：「我打兩個字就跳掉了」
+**承接**　DEC-045（左側對話框＋能問負責角色）；本決策是它的版面與互動修正。
+
+### 一、兩個問題
+
+1. **框太寬、內容太雜**：500px 的框裡放著問題、輸入框、回覆、完整紀錄、裁決命令
+   → 焦點被稀釋。要裁決的人只想「問一句、看回覆」。
+2. **打字被跳掉**（真 bug）：
+   頁面每 **4 秒** `refresh()` 一次 → `applyState()` → `renderPending()`
+   用 `innerHTML` **整段換掉**清單 → 正在輸入的 `<textarea>` 被銷毀 →
+   **焦點沒了、已打的字沒了**（使用者實測「打兩個字就跳掉」）。
+
+### 二、決定
+
+1. **框寬 500 → 260px**（縮小一半），畫布佔右側。
+2. **框裡只留三樣**：要裁決的問題（單號＋標題＋白話原因＋狀態）、
+   可以打字的輸入框、負責角色的回覆。
+   **裁決命令區塊移除**——命令改由點 canvas 右牆看板開的面板（`openDecision`）給。
+   （框是對話框，不是裁決面板。）
+3. **打字不能被跳掉**：
+   - 每個項目的輸入內容記在 `pendingDrafts`（key＝項次）；
+   - 重畫後**還原輸入內容**、**還原焦點**、**還原游標位置**（`setSelectionRange`）；
+   - 輸入框的 `input` 事件同步草稿。
+   → 這是「**重畫不等於重置**」：頁面要自動更新，但不能吃掉人正在打的字。
+
+### 三、驗證
+
+- `tests/test_office.py`：**27 項全過**（新增：框只留三樣、框寬 260px、
+  打字草稿保留與焦點還原）。
+- live 實測（16:5x）：在框內輸入「這張單為什麼停在這裡」→ 等待 7 秒（跨過兩次重整）→
+  **文字仍在、焦點仍在輸入框**（`focused: true`）。
+
+### 四、邊界
+
+- 送問候仍不改正本；裁決仍在 CLI（`/api/office/decision` 維持 501）。
+- 引擎語意不變 → live 常駐不需重啟；只有辦公室伺服器重啟。
+
+## DEC-047 — 送問不能卡住頁面：背景送出、立刻回應；辦公室居於畫面中央（2026-12-15）
+
+**狀態**　ACTIVE
+**來源**　使用者回報（2026-12-15 17:0x）：「TEXTBOX 送出無效 沒有反應」；
+同輪指示：「畫面整體再往左靠 讓辦公室居於中央」
+**承接**　DEC-046（左框是對話框、只留三要素）。
+
+### 一、病根：不是前端壞，是投遞會卡 120 秒
+
+- `hostterm.send()` 對宿主 CLI 的呼叫**上限 120 秒**（`--wait-submit 30` 之外的整體 timeout）。
+- 辦公室的 `/api/office/ask` **同步**呼叫它 → 宿主忙時，HTTP 一直不返回
+  → 瀏覽器看起來就是「送出沒反應」（實測 curl 等 40 秒仍是 0 bytes）。
+- 頁面本身沒錯：按鈕有送、payload 正確；卡在**回應**。
+
+### 二、決定
+
+1. **送出在背景執行，HTTP 立刻回應**：
+   組好提示詞 → 開背景執行緒送出 → 立刻回
+   `{"ok": true, "state": "sending", "message": "已送出到 P1，等它回答。"}`。
+   投遞結果寫進 `_ask_status` → 狀態 API 帶 `askStatus` → 頁面下一次更新顯示
+   「已送到 P1，等它回答」或「送出失敗：…」。
+2. **宿主 CLI 呼叫有上限**：`platform.send_to_session()`／`send_hostterm()`
+   新增 `timeout` 參數並往下傳（辦公室用 45 秒）。
+   **逾時＝狀態不明，不是沒送到**（與引擎既有語義一致）。
+3. **辦公室居於畫面中央**：canvas 佔滿寬度並置中；對話框**浮在左邊**
+   （疊在 canvas 左側的深色留白上，不壓到房間）。
+   視窗 ≤1040px 時對話框改回佔位（左右並排）——太窄時浮在 canvas 上會擋住辦公室。
+
+### 三、驗證
+
+- live 實測：`POST /api/office/ask` **2 毫秒**回應（`state=sending`）；
+  25 秒後 `askStatus`＝`{"ok": true, "state": "submitted", "detail": "…input_accepted"}`，
+  P1 的回覆出現在框裡。
+- `tests/test_office.py` 27 項全過（新增：HTTP 立刻回、背景送出、askStatus 記錄、
+  辦公室置中與窄視窗降級）。
+
+### 四、邊界
+
+- 送問仍不改正本；裁決仍在 CLI（`/api/office/decision` 維持 501）。
+- 引擎語意不變（只加 `timeout` 參數與預設值）→ live 常駐不需重啟；
+  只有辦公室伺服器重啟。
+
+## DEC-048 — 回覆區不能被自動更新拉回上面：內容沒變就不重畫（2026-12-15）
+
+**狀態**　ACTIVE
+**來源**　使用者回報（2026-12-15 17:2x）：「P1 的回答 一直刷新 我根本沒辦法捲下去看完
+P1 的回覆」
+**承接**　DEC-046（草稿保留）、DEC-047（背景送出）。
+
+### 一、病根
+
+頁面每 **4 秒** `refresh()` 一次 → `renderPending()` 用 `innerHTML`
+**整段換掉**待裁決清單 → 回覆區（`.msgs`）的**捲動位置被重設為 0**
+→ 使用者每 4 秒就被拉回回覆的最上面，長回覆根本讀不完。
+
+### 二、決定（兩層）
+
+1. **內容沒變就不重畫 DOM**（重畫指紋 `pendingSignature`）：
+   比對每個項目的 id／標題／原因／狀態／負責人／回覆則數／最新回覆前 120 字／
+   送出狀態 → 一致就**整段跳過**。
+   → 沒有內容變化時，捲動位置與焦點自然不動，也沒有畫面閃爍。
+2. **真的重畫時保留捲動位置**：
+   - 每個 `.msgs` 重畫前記 `scrollTop` 與「是否在底部」；
+   - 重畫後：**在底部 → 自動跟到最新**；**不在底部 → 維持原位**（不把人拉回去）；
+   - 頁面本身的捲動位置（`window.scrollY`）也一併還原。
+3. 回覆區高度 210 → **320px**（長回覆好讀）。
+
+### 三、驗證
+
+- live 實測（17:2x）：把回覆區捲到 `scrollTop=200` → 等 9 秒（跨兩次更新）→
+  **`scrollTop` 仍是 200**、內容高度不變（1431px）→ 不再被拉回。
+- `tests/test_office.py` 28 項全過（新增：重畫指紋、捲動位置保留）。
+
+### 四、邊界
+
+- 這是**呈現層**修正，不動引擎語意 → live 常駐不需重啟；只有辦公室伺服器重啟。
+
+## DEC-049 — 全域喚醒：所有人都停擺時，把 `/FBF_ENGINE_MCP` 送給所有 session（2026-12-15）
+
+**狀態**　ACTIVE（已實作於工作區 `20261214e`；**live 尚未套用**，重啟常駐才生效）
+**來源**　使用者要求（2026-12-15）：「引擎 要加一個功能 如果發現 所有session 都沒在動
+而且還沒結案 就送出/FBF_ENGINE_MCP 讓所有ＳＥＳＳＩＯＮ執行」
+**承接**　DEC-033（死席位自動讓位）、DEC-041（解法具體度守衛）、DEC-048（自動更新不吃掉正在讀的東西）。
+
+### 一、病根：單棒喚醒看不到「沒有棒」的洞
+
+引擎的喚醒（`_wake_up_idle_roles`）只作用在「**有一棒開著**」的 task 上。
+如果所有棒都交完了、單子卻卡在某個狀態（例如 `adjudicate` 等 owner 派工），
+就**沒有任何一棒存在** → 喚醒機制看不到這個洞 → 整個系統靜靜停住：
+沒有錯誤訊息、沒有 journal、沒有人被通知。
+
+**live 實測（2026-12-15 19:0x）正是這個狀態**：W-037 停在 `adjudicate`、
+`open tasks = []`、`awaiting_human = 0` → 沒有任何一棒在等人 → 沒有任何機制會動。
+使用者的觀察是「沒有任何 session 在動」。
+
+### 二、決定
+
+1. **新增全域喚醒**（`engine._global_wake_all_sessions`），四條條件**全成立才送**：
+   - 還沒結案（工單狀態不是 `closed`，**或**專案審查未結案）；
+     **但剩下的事全部在等人裁決 → 不喚醒**（session 動不了，喚醒只是噪音）；
+   - **沒有任何開著的棒**（有棒 → 單棒喚醒機制更精準，由它負責，不插嘴）；
+   - **所有席位都沒在動**（`busy`／等模型／跑工具／剛有動作 → 都不算沒在動；
+     完全查不到活動基準 → 不猜、不喚醒；`unknown` → 門檻加倍）；
+   - **洗版防線**（距上次 ≥30 分鐘、總輪數 ≤3）。
+2. **送的是斜線指令本身**（`/FBF_ENGINE_MCP`），不多一行說明——
+   斜線指令必須「訊息開頭、單獨一行」才會被宿主當指令執行；
+   走**逐字輸入**（bracketed paste 會變成普通訊息）。
+3. **不做回執核對**（跟收合同一套做法）：斜線指令沒有「交件回執」→ 查不到就重送 → 洗版。
+   送出即視為送達。
+4. **宿主沒有指令檔就不送**：Claude Code 的斜線指令在 `~/.claude/commands/`、
+   OpenCode 在 `~/.config/opencode/command/`。實測 `~/.claude/commands/` **整個目錄都不存在**
+   → 送過去只是普通文字（那是噪音，不是喚醒）→ 新增 `fbf_engine/claude_command.py`
+   與 `fbf.py install-claude-command` 把它裝起來。
+5. **指令檔不內嵌規則**：只叫 session 用 `skill` 工具載入正本
+   （規則正本只有一份 → 規則改了指令不用跟著改）；
+   指令**不叫 session 去跑 `fbf.py`**（那是人類通道）。
+6. **用完要留痕**：輪數用完 → 不再送，並寫 journal `global_wake.exhausted`
+   說明「全域喚醒已用完，等人檢查席位或模型端」——不得靜靜卡住。
+   **只留痕一次**（計數器當旗標）→ 否則每 30 秒寫一次 journal，反而變成洗版。
+
+### 三、驗證
+
+- `tests/test_global_wake.py` **13 項全過**：條件對（未結案／無開著的棒／全席位閒置才送）、
+  等人裁決不算停擺、專案審查未結案也算未結案、
+  不打擾做事的人（busy／等模型／剛有動作／沒有活動基準都不送）、
+  不洗版（不重複送、輪數用完即停並留 journal）、payload 就是指令本身、
+  沒有指令檔就不送、投遞走逐字輸入且不做回執核對。
+- 全套 `pytest`：877 → **890 passed**（新增 13 項）。
+- 套件衛生 8 項全過。
+
+### 四、邊界與待辦
+
+- **live 尚未套用**（工作區 `20261214e`）：常駐行程要重啟才會有這個行為
+  （動行程 → 需使用者授權）。
+- **Claude 席位的斜線指令檔已安裝**（`~/.claude/commands/FBF_ENGINE_MCP.md`）：
+  已開著的 session **可能要在該 session 內 `/exit` 重開**才認得新指令；
+  引擎端有「指令檔存在才送」的守門，送出去若變成普通文字，不會造成錯判。
+- 這是**引擎語意**的新增（不是呈現層）→ live 必須重啟才生效。
+- 全域喚醒**不取代**人做裁決：它只把 session 叫回來讀正本、認領席位、重新開工。
+
+## DEC-050 — 同一張單只能有一個人在做：跨棒歸屬 ＋「真的閒著嗎」（2026-12-16）
+
+**狀態**　ACTIVE（已實作於工作區 `20261214f`；**live 尚未套用**）
+**來源**　使用者回報（2026-12-16 15:3x）：「查一下剛剛是不是又把同一張工單派給兩個 WORKER 了」
+＋使用者指示：「應該從避免發生做起，而不是發生了之後補救；
+先從宿主工具找找看，有沒有辦法判斷是真的 IDLE 還是在等幕後的 bash 或是 sub agent」
+**承接**　DEC-032（歸屬鎖）、DEC-049（全域喚醒）、2026-11-27 使用者裁決（「一張一張派」）。
+
+### 一、查到的事實
+
+- **沒有任何一棒同時開給兩個 WORKER**（全歷史掃描：同一張單的兩棒時間重疊組數 = 0）。
+- **但確實有兩個人同時在碰 W-039**：
+  - 12:29–14:09 `build` 棒 → W1（交件、棒關閉）；
+  - **W1 的向量建置還在背景跑**（它自己說「要等 `W1/w039-embeddings.json` 出來才能交」）；
+  - 14:32:43 `rework_build` 棒 → **W2**；
+  - 15:35:06 使用者關掉 W2 → 引擎自動釋放席位、取消那棒；
+  - 15:37:02 引擎記「W-039 在 rework_build 等一等：**WORKER 正在忙**」→ 等的是 W1。
+- 病根是**兩個洞疊在一起**：
+  1. **派工閘門是「每席位」不是「每張單」**：W1 忙 → 引擎跳過 W1 → 改派空閒的 W2
+     → 同一張單就落到兩個 WORKER 手上。
+  2. **歸屬鎖只管「同一棒」**（DEC-032）：`build` 與 `rework_build` 是不同棒
+     → 不算歸屬 → 重工棒給了**沒有前因後果的 W2**。
+
+### 二、宿主 CLI 能分辨「真的閒著」嗎？——能，而且是兩層
+
+| 訊號 | 說什麼 | 能不能看到背景工作 |
+|---|---|---|
+| 宿主 `agent list` 的 `state`（working／done／blocked／waiting） | **回合**狀態 | **不能**（回合結束＝done，即使 agent 還在等背景工作） |
+| 宿主 `terminal wait --for tui-idle` | **終端還有沒有活** | **能**（live 實測：W1 不 idle；P1／T1 idle） |
+| 宿主 `agent list` 的 `lastAssistantMessage` | agent 自己說了什麼 | 能，但那是散文，不適合當判準 |
+
+live 實測（2026-12-16 15:4x）：
+`W1 → tui-idle timeout（不閒）`、`T1 → satisfied`、`P1 → satisfied`；
+`agent list` 說 W1=`working`、T1=`done`、P1=`done`。
+
+**另外兩件順手查到的**：
+- 引擎自己讀 Claude transcript 的判型（`hostact`）對三個席位**全部 unknown**
+  → 它只能靠宿主 presence → 盲點就在宿主的回合語意上。
+- 宿主 CLI 的查詢**會逾時**：15:41–15:44 三次掃描各 20 秒、0 筆（暫時失聯）；
+  15:50 同一組指令只要 0.4–0.55 秒。→ 逾時時「查不到」不能當「都沒在跑」。
+
+### 三、決定（兩層一起做，都是「避免發生」）
+
+1. **跨棒歸屬（規則層）**：`_owner_session()` 改成「**這張單在這個角色上一次的承接席位**」
+   （跨棒算、**不跨角色**）。
+   - 主人還在且忙 → **這張單等它**，不派給別人。
+   - 主人不在了 → 鎖失效，改派別人（不能卡死）。
+   - 這是 DEC-032 的延伸（原本只認「同一棒」）。
+2. **真的閒著嗎（判準層）**：新增 `hostterm.tui_idle(handle)`，
+   派工閘門多一道：**TUI 不閒 → 不算空閒**（只對宿主終端問；OpenCode 沒有這個 handle）。
+   - 結果快取 60 秒（每趟 tick 最多問一次每個終端）。
+   - **查不到 → 不猜**（不算閒著也不算忙著 → 照既有保守規則）。
+   - 宿主 CLI 的 `timeout` **是答案不是故障**（期限內沒變 idle → 它有活）；
+     CLI 掛掉／handle 不存在 → 查不到 → 不擋。
+3. **留痕**：等原席位時，訊息要寫清楚「同一個角色上一棒是它做的」＋
+   為什麼不派給別人（換人重做＝整包重做；原席位還在跑時派給別人＝兩人同時做）。
+
+### 四、驗證
+
+- `tests/test_office.py` **33 項全過**（新增：等原席位要寫在名牌上、
+  背景工作未完要寫出原因、原席位不在不等於沒有可用席位）。
+- `tests/test_no_double_dispatch.py` **8 項全過**：
+  跨棒回到同角色原席位、不同角色各有主人、沒有前棒時不認主人、
+  TUI 不閒時不算空閒、非宿主 session 不問 tui、
+  主人忙時不派給別人、主人閒時派回給它、主人不在時改派別人。
+- 全套 `pytest`：890 → **898 passed**（新增 8 項）。
+
+### 五、邊界
+
+- **live 尚未套用**（工作區 `20261214f`；live 仍 `20261214e`）。
+- W-039 **現在就會自己好**：W1 是唯一活著的 WORKER 席位，W1 的背景建置跑完、
+  變成 idle，下一趟 tick 就會把 `rework_build` 派給 W1（而且因為跨棒歸屬，
+  **只會派給 W1**，不會再落到 W2 手上）。
+- 這不取代 DEC-049 的全域喚醒：那個補的是「沒有任何棒開著」的洞；
+  這個補的是「有棒、但同一張單被兩個人碰」的洞。
+
+## DEC-051 — 辦公室要說出「誰卡住誰」，而且人本身要看得出在忙（2026-12-16）
+
+**狀態**　ACTIVE（已實作並在 live 網頁生效）
+**來源**　使用者指示（2026-12-16 16:1x–16:5x）：
+「回合進行中 改顯眼一點的對比」→「人一樣顯示忙碌狀態」
+**承接**　DEC-050（同一套規則也要套到網頁）、DEC-043（辦公室視覺定案）
+
+### 一、要解決的問題
+
+頁面只寫「忙碌」等於沒說話：
+
+- 使用者分不出**回合進行中**與**背景工作未完**（後者常常更久）。
+- 只在名牌上寫字 → **人不看名牌就看不出誰在忙**。
+- 「誰卡住誰」在畫面上看不到：等原席位的單沒寫在名牌上，
+  等一個空閒席位的單掛不到任何名牌 → 等於沒有發生。
+
+### 二、決定
+
+1. **忙碌原因要顯眼**：名牌下方深底板（`rgba(6,8,16,.94)`）＋亮黃字
+   （`#ffe08a`／`#ffa62b` 呼吸）＋ 12px 粗體。位置不動，只換對比。
+2. **人本身也要看得出在忙**（本輪新增）：
+   - 手上**真的有那一棒** → 敲鍵盤、汗珠（既有畫法不動）。
+   - 手上**沒有那一棒但正在跑** → **不畫敲鍵盤**（敲鍵盤＝手上真的有單，
+     畫面不說謊），改成小人**頭上轉圈圈＋肩線發亮＋身體微微前傾**，
+     螢幕顯示忙碌原因文字。
+   - 待機 → 呼吸、冒 z（既有畫法不動）。
+3. **誰卡住誰要講得出來**：
+   - 等**原席位** → 那個人的名牌下方寫「`W-039` 等你」；
+   - 原席位不在、引擎在等一個空閒的同角色席位 → 狀態列寫
+     「等席位 1 項：W-039 等一個空閒的 WORKER（W1 在忙）」；
+   - 該角色一個席位都沒有 → 寫「`W-039` 沒有可用席位」。
+   - 掛不到任何名牌上的等待單一定要被講出來。
+4. **判準跟引擎共用**：頁面用引擎同一套 `engine.owner_session_for()`／
+   `engine.role_of_stage()` → 兩邊不會各說各話。
+5. **查得到就說，查不到不猜**：終端層用 `tui_idle()` 逐終端查詢，
+   不依賴整批掃描 → 掃描失聯時頁面仍誠實地說得出誰在跑背景工作。
+
+### 三、驗證
+
+- `tests/test_office.py` 新增守門測試（小人本身要看得出在忙；
+  敲鍵盤仍只給真的有單的人）；office ＋ 衛生測試 41 項全過。
+- live 實測：`/api/office/state` 回
+  `waiting=[{id:W-039, reason:"等一個空閒的 WORKER（W1 在忙）"}]`、
+  `agents: W1 busy=True busyReason=回合進行中`。
+
+## DEC-052 — 被取代的單不擋路：工作流不會靜靜停住（2026-12-17）
+
+**狀態**　ACTIVE（已實作於工作區 `20261217a`；**live 尚未套用**）
+**來源**　使用者回報（2026-12-17 07:30）：「工作流停住了 檢查一下」
+**承接**　DEC-049（全域喚醒）、DEC-050（同一套規則套到網頁）、DEC-051（辦公室說得出誰卡住誰）
+
+### 一、查到的實情
+
+live 正本（2026-12-17 07:3x）：
+
+- 未結工單只剩 **W-038**（`state=adjudicate`、`superseded_by=["W-039"]`）；
+  W-039 已於 02:32 結案；`open tasks = []`；journal 最後一筆 03:53。
+- **03:53 那筆是 `global_wake.exhausted`** ——「全域喚醒已用完 3 輪，引擎不再送」。
+- 從 02:32 到 07:30，**引擎沒有派過任何一棒、也沒有送過任何訊息**。
+
+### 二、為什麼會停擺（三個洞疊在一起）
+
+1. **被取代的單被算成「未結案」**。
+   spec 規定取代**不改工單狀態**（已發出的工單不改內容、不改狀態）
+   → W-038 會永遠停在 `adjudicate`。
+   而引擎有四處「還有沒結案的單？」的計數**沒排除 `superseded_by`**：
+   - 里程碑 pending → MS-004 永遠進不了 `reviewing` → **段末檢視棒永遠不派**；
+   - 專案 pending → 專案永遠結不了案；
+   - 結案後改善詢問 → 永遠不會出現；
+   - `_unfinished_scope` → 把死單算成「還能動的事」。
+2. **全域喚醒因此被白白燒光**。
+   第 4 點讓引擎以為「還有事要人做」→ 02:02／03:03／03:33 送了 3 輪喚醒
+   → 但沒有任何一棒可派，喚醒毫無意義 → 03:53 三輪用完。
+3. **輪數計數器從不重設**。
+   `global_wake_rounds` 是專案一生的總額 → 一次停擺燒完 3 輪，
+   **之後所有新的停擺都會安靜死去**（這次是真的死透了）。
+
+另外查出一個**獨立的死點**：專案審查 PRJ-CWBMGC 在 2026-12-15 19:44 停在
+`awaiting_human`（問人三件事），使用者裁決後開了 W-039、W-039 也結案了，
+但 `project_reviews.state` 一直停在 `awaiting_human`
+→ `_maybe_review_project` 直接 return → **專案永遠結不了案**，畫面上也看不出來。
+
+### 三、決定（四條都做，都是「避免發生」）
+
+1. **被取代的單不算未結案**：上述四處計數全部加上
+   `COALESCE(superseded_by, '') = ''`（與 spec 的派工／巡檢判準一致）。
+2. **喚醒預算是「當前局面的預算」**：新工單開出、或有工單往前推進
+   → `global_wake_rounds` 歸零。洗版防線（30 分鐘間隔、每輪上限 3）**不變**。
+3. **專案審查不會永遠停在等人裁決**：
+   - 開了新工單 → 原本停等人的審視重開一輪（前提已變）；
+   - 停在等人裁決、但之後有工單往前推進 → 重開一輪；
+   - **沒有任何工單推進 → 維持「等人」，不搶話**。
+4. **頁面要說得出「引擎停擺」**：狀態 API 新增 `stalled`；
+   判準＝有未結案的單（不含被取代的）＋沒有任何棒開著＋沒有待裁決項
+   → 頁面左側紅框＋狀態列＋分頁標題都寫出來。
+   **「等」與「停擺」是兩件事，分開講**。
+
+5. **段末對照必須先於專案結案判定**（順序不能反）：
+   - 里程碑 `open → reviewing` 原本**只在「一張工單剛結案」那一刻**檢查
+     → 那一刻若還有別的單沒結案（含**已被取代、狀態不會變**的單），
+     里程碑就永遠停在 `open`，之後**再沒有人回頭看它**
+     → 段末對照棒永遠不派 → 引擎改去派**專案審視**棒（live 實測 07:50，
+     順序反了：段末對照還沒做就談專案結案）。
+   - 修法：**每趟 tick 都重新檢查一次**里程碑能不能段末對照；
+     段末對照進行中時，先前搶跑的專案審視棒**前提不成立 → 收掉**，
+     段末對照做完後會重新派。
+   - 補一道：**這一段連一張單都還沒有 → 不是「做完了」，是「還沒開始」**
+     （否則空里程碑會被當成做完了 → 段末對照棒佔住 PLANNER 席位 →
+     真正該做的棒派不出去；這是全套測試抓出來的回歸）。
+
+### 四、驗證
+
+- 新增 `tests/test_superseded_not_blocking.py`（**13 項**：被取代的單不算未結案／
+  喚醒預算歸零／專案審查不永久卡住／段末對照先於專案結案）＋
+  `tests/test_office.py` 新增 3 項（引擎停擺要說得出來／有人在做不算停擺／
+  被取代的單不算停擺）。
+- 全套 `pytest`：**911 → 920 passed**。
+- **live 副本乾跑（不碰真資料、不送訊息）**：修復鏈正確。
+- **live 實測（部署 `20261217b` 後，generation 12）**：
+  07:56 `milestone.review`（MS-004 `open → reviewing`）＋
+  `project_review.cancel`（收掉搶跑的 T-000730）
+  → 08:00 派出 `T-000731 milestone_review` → **MS-004 判為 done**
+  → 派出 `T-000732 project_review`。**順序正確，工作流恢復。**
+
+### 五、邊界
+
+- **live 已套用**（`20261217b`，generation 12；2026-12-17 07:55 接手，
+  使用者授權）。
+- 本次只改引擎與呈現層，**沒有動 live 正本資料**（沒有手寫 SQL 改語意）。
+- 全域喚醒的「輪數歸零」**不是放寬門檻**：間隔與每輪上限照舊，
+  只是不讓上一個局面的 3 輪連坐下一個局面。

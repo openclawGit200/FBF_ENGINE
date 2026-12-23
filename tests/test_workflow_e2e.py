@@ -283,8 +283,8 @@ class TestWorkLifecycleRunsToClosed(Harness):
         self.submit(workflow.DESIGN, self.design_payload(), "ses_thinker")
         solutions = workflow.current_solutions(self.conn, "W-001")
         approaches = [sol.get("approach") for sol in solutions]
-        self.assertIn("做法甲", approaches)
-        self.assertIn("做法乙", approaches)
+        self.assertTrue(any(a.startswith("做法甲") for a in approaches), approaches)
+        self.assertTrue(any(a.startswith("做法乙") for a in approaches), approaches)
         # **案號**（PLANNER 選案用）取代 context 欄：解法在正本裡有案號
         self.assertEqual(len(solutions), 2)
 
@@ -664,10 +664,10 @@ class TestIssueLifecycleRunsToClosed(Harness):
 
         self._submit_issue(issue_id, workflow.ISSUE_DESIGNING, {
             "solutions": [
-                {"subagent_context_id": "icx-a", "approach": "甲", "cost": "低",
+                {"subagent_context_id": "icx-a", "approach": "甲：改 app/web/search.html", "cost": "低",
                  "change_scope": "小", "effort": "少", "risk": "低",
                  "verifiable_by": "跑測試", "reuses": "無"},
-                {"subagent_context_id": "icx-b", "approach": "乙", "cost": "高",
+                {"subagent_context_id": "icx-b", "approach": "乙：改 app/web/view.html", "cost": "高",
                  "change_scope": "大", "effort": "多", "risk": "中",
                  "verifiable_by": "跑測試", "reuses": "無"},
             ], "handoff": HANDOFF}, "ses_thinker")
@@ -698,10 +698,10 @@ class TestIssueLifecycleRunsToClosed(Harness):
         for _ in range(2):
             self._submit_issue(issue_id, workflow.ISSUE_DESIGNING, {
                 "solutions": [
-                    {"subagent_context_id": "icx-a", "approach": "甲", "cost": "低",
+                    {"subagent_context_id": "icx-a", "approach": "甲：改 app/web/search.html", "cost": "低",
                      "change_scope": "小", "effort": "少", "risk": "低",
                      "verifiable_by": "跑測試", "reuses": "無"},
-                    {"subagent_context_id": "icx-b", "approach": "乙", "cost": "高",
+                    {"subagent_context_id": "icx-b", "approach": "乙：改 app/web/view.html", "cost": "高",
                      "change_scope": "大", "effort": "多", "risk": "中",
                      "verifiable_by": "跑測試", "reuses": "無"},
                 ], "handoff": HANDOFF}, "ses_thinker")
@@ -732,10 +732,10 @@ class TestIssueLifecycleRunsToClosed(Harness):
         # 第一次交件（正常）→ 進入對策中
         used_message = self._submit_issue(issue_id, workflow.ISSUE_DESIGNING, {
             "solutions": [
-                {"subagent_context_id": "icx-a", "approach": "甲", "cost": "低",
+                {"subagent_context_id": "icx-a", "approach": "甲：改 app/web/search.html", "cost": "低",
                  "change_scope": "小", "effort": "少", "risk": "低",
                  "verifiable_by": "跑測試", "reuses": "無"},
-                {"subagent_context_id": "icx-b", "approach": "乙", "cost": "高",
+                {"subagent_context_id": "icx-b", "approach": "乙：改 app/web/view.html", "cost": "高",
                  "change_scope": "大", "effort": "多", "risk": "中",
                  "verifiable_by": "跑測試", "reuses": "無"},
             ], "handoff": HANDOFF}, "ses_thinker")

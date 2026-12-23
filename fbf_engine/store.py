@@ -114,15 +114,6 @@ def resolve_inside(project_root: str, relative: str) -> str:
     return target
 
 
-def relative_inside(project_root: str, absolute: str) -> str:
-    """把絕對路徑轉回專案根內的相對路徑（用 `/` 分隔）。"""
-    root = os.path.realpath(os.path.abspath(os.path.expanduser(project_root)))
-    target = os.path.realpath(os.path.abspath(absolute))
-    if target != root and not target.startswith(root + os.sep):
-        raise PathEscape("路徑不在專案根目錄內：%s" % absolute)
-    return os.path.relpath(target, root).replace("\\", "/")
-
-
 def file_fingerprint(absolute: str) -> Tuple[int, str]:
     """回傳 (大小, SHA-256)。檔案不存在或讀不到就丟 OSError。"""
     digest = hashlib.sha256()
@@ -205,6 +196,11 @@ CREATE TABLE IF NOT EXISTS requirements (
     -- 層級**屬於需求**（success_criterion 的一部分）→ GRILL 訪談時問清楚、
     -- 隨需求**凍結**（已確認後不得改 → 見 mcp_server 的 WHERE confirmed_at IS NULL）。
     validation_layers TEXT NOT NULL DEFAULT '[]',
+    -- **事前驗尸**（2026-12-12 DEC-031）：JSON 陣列，固定 3 筆
+    -- {"cause": 死因, "mitigation": 對策}。
+    -- GRILL 訪談時 PLANNER 倒推的死因與跟人談出來的對策；
+    -- **需求確認前必須齊備**（見 fbf.py 的 requirement confirm 守衛）。
+    premortem         TEXT NOT NULL DEFAULT '[]',
     created_at        TEXT NOT NULL
 );
 
@@ -230,6 +226,71 @@ CREATE TABLE IF NOT EXISTS roles (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_session ON roles(session_id)
     WHERE session_id IS NOT NULL AND session_id <> '';
+
+--- **席位釋放請求**（2026-12-04，DEC-023）。
+---
+--- **為什麼需要這張表**：席位被別的 session 占住時，`fbflow_register` 會回
+--- `ROLE-SLOT-TAKEN`，而唯一的出口是「人去跑 `fbf.py role release`」——
+--- **人要離開螢幕，流程就停在那裡**（實測：連續兩次認領都被擋住）。
+---
+--- 這張表記錄「session 請人釋放」這件事：誰請的、請哪個席位、為什麼、
+--- 問題送到哪個通道、人回了什麼、引擎最後做了什麼。
+---
+--- **請求 ≠ 執行**：session 只能**建立請求**（MCP 工具 `fbflow_request_seat_release`），
+--- 真正的釋放由引擎在**收到人的同意**之後才做（見 `engine._process_seat_release_requests`）。
+--- 這是「人類命令不掛在 session 可見的 MCP 工具上」那條規則的守住方式：
+--- session 拿不到釋放權，只能敲門。
+CREATE TABLE IF NOT EXISTS seat_release_requests (
+    id                TEXT PRIMARY KEY,          -- SR-001
+    role              TEXT NOT NULL,
+    short_name        TEXT NOT NULL,
+    requester_session TEXT NOT NULL,             -- 請的人（host 綁定的 session id）
+    reason            TEXT NOT NULL,             -- 為什麼要釋放（人要看的）
+    status            TEXT NOT NULL DEFAULT 'pending',  -- pending/approved/denied/expired
+    ask_channel       TEXT,                      -- host_terminal / opencode_native
+    ask_target        TEXT,                      -- 問題送到哪（終端 handle 或 session id）
+    asked_at          TEXT,
+    reply_text        TEXT,                      -- 人回的原文（稽核用）
+    decided_at        TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_seat_release_pending
+    ON seat_release_requests(role, short_name) WHERE status = 'pending';
+
+-- ---------------------------------------------------------------- 產能諮詢
+--
+-- **為什麼需要這張表**（2026-12-04 DEC-025）：
+-- 引擎看到「席位閒著 + 待做的單全都卡在前置依賴」時，**只寫 journal 不夠**——
+-- journal 是給事後查的，**當下沒有人看見**。live 實測（2026-12-04 17:56）：
+-- 巡檢報了「席位 PLANNER、THINKER 閒著，產能白放」，但 **THINKER 與 PLANNER
+-- 各自一個小時以上沒有下一棒**，也沒有人問「要不要多開席位」。
+--
+-- 所以：**引擎要主動敲 PLANNER 的門，讓 PLANNER 去問人**。
+--
+-- 這張表記錄那一次敲門：閒置的是哪些席位、被卡的是哪些單、問了什麼、
+-- 人（透過 PLANNER）回了什麼、引擎最後做了什麼。
+--
+-- **提問 ≠ 執行**：PLANNER 只能**問**（MCP 工具 `fbflow_report_capacity`），
+-- 真正的「多開席位」由引擎在**收到人的同意之後**才做
+-- （見 `engine._apply_capacity_decision`）——跟 DEC-023 的席位釋放同一個形狀：
+-- **session 拿不到釋放權，只能敲門。**
+CREATE TABLE IF NOT EXISTS capacity_advisories (
+    id                TEXT PRIMARY KEY,          -- CA-001
+    task_id           TEXT,                      -- 派給 PLANNER 的那一棒
+    idle_roles        TEXT NOT NULL DEFAULT '[]',-- 閒著的席位（角色名清單）
+    blocked_works     TEXT NOT NULL DEFAULT '[]',-- 卡在前置依賴的工單
+    question          TEXT NOT NULL,             -- 問了什麼（人要看的）
+    status            TEXT NOT NULL DEFAULT 'pending',  -- pending/answered/expired
+    decision          TEXT,                      -- 人（透過 PLANNER）的回覆
+    decision_note     TEXT,                      -- 回覆的原文（稽核用）
+    decided_at        TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+-- **同時只允許一張待回覆的諮詢**：多張只會讓人收到一串重複的問題。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_capacity_advisory_pending
+    ON capacity_advisories(status) WHERE status = 'pending';
 
 CREATE TABLE IF NOT EXISTS milestones (
     id           TEXT PRIMARY KEY,               -- MS-001
@@ -689,6 +750,9 @@ MIGRATIONS = [
     # 既有專案的資料庫是舊 schema 建的 → 第一次用到就會炸 → 必須有遷移。
     # 舊資料一律空陣列 → 舊工單不受新 gate 影響（gate 只作用在**新交件**）。
     ("requirements", "validation_layers", "TEXT NOT NULL DEFAULT '[]'"),
+    # **事前驗尸**（2026-12-12 DEC-031）：見 SCHEMA 的說明。
+    # 舊資料一律空陣列 → **已確認的需求不受影響**（gate 只作用在新確認）。
+    ("requirements", "premortem", "TEXT NOT NULL DEFAULT '[]'"),
     ("works", "validation_layers", "TEXT NOT NULL DEFAULT '[]'"),
     ("works", "layer_ownership", "TEXT NOT NULL DEFAULT '{}'"),
     ("checks", "layer", "TEXT"),
@@ -1011,7 +1075,3 @@ def record_decision(conn: sqlite3.Connection, scan_id: str, action: str,
          json.dumps(list(gaps or []), ensure_ascii=False), action,
          json.dumps(detail or {}, ensure_ascii=False), now()))
     return int(cur.lastrowid)
-
-
-def rows_to_dicts(rows: Iterable[sqlite3.Row]) -> List[Dict[str, Any]]:
-    return [dict(r) for r in rows]

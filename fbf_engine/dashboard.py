@@ -855,18 +855,3 @@ class DashboardServer:
     @property
     def url(self) -> str:
         return "http://%s:%d/" % (self.host, self.port)
-
-
-def serve(project_root: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
-          block: bool = True) -> DashboardServer:
-    """起儀表板。`block=True` 時留在前景（Ctrl-C 停）。"""
-    server = DashboardServer(project_root, host, port)
-    server.start()
-    if not block:
-        return server
-    try:
-        while True:
-            time.sleep(3600)
-    except KeyboardInterrupt:
-        server.stop()
-    return server

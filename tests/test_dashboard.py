@@ -86,10 +86,10 @@ class DashboardHarness(unittest.TestCase):
     def design_payload(self, **over):
         payload = {
             "solutions": [
-                {"priority": "fastest", "approach": "做法甲", "cost": "低",
+                {"priority": "fastest", "approach": "做法甲：改 app/web/search.html 與 app/web/search.js", "cost": "低",
                  "change_scope": "小", "effort": "少", "risk": "低",
                  "verifiable_by": "跑測試"},
-                {"priority": "best", "approach": "做法乙", "cost": "高",
+                {"priority": "best", "approach": "做法乙：改 app/web/view.html 與 app/web/view.js", "cost": "高",
                  "change_scope": "大", "effort": "多", "risk": "中",
                  "verifiable_by": "跑測試"},
             ],

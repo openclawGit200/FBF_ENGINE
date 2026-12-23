@@ -74,7 +74,12 @@ class TestHumanConfirmsTheDraftVersion(_MCPProject):
         result = srv.call_tool(
             "fbflow_requirement_draft",
             {"text": "做出可驗收的產物", "criterion": "產物存在且雜湊相符",
-             "validation_layers": ["logic"]},
+             "validation_layers": ["logic"],
+             "premortem": [
+                 {"cause": "死因一", "mitigation": "對策一"},
+                 {"cause": "死因二", "mitigation": "對策二"},
+                 {"cause": "死因三", "mitigation": "對策三"},
+             ]},
             {"_meta": {mcp_server.META_SESSION_KEY: "ses_planner"}})
         self.assertTrue(result.get("ok"), result)
         return result["data"]["requirement"]

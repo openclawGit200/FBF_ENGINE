@@ -55,6 +55,58 @@ version: r1
 「被取代需求底下的工單是否也標成已取代」——沒標的話，舊單還會被派工做白工，
 專案也結不了案。
 
+## 席位被別人占住時 {#stage-seat-request}
+
+`fbflow_register` 回 **`ROLE-SLOT-TAKEN`**＝這個席位現在是別的 session 的。
+**不要自己去跑 CLI 釋放**：釋放出去的空位會在幾十秒內被引擎的自動認領搶回
+（綁成終端 handle）→ 你再 register 還是被擋（2026-12-04 實測連續兩次）。
+
+**正確做法：敲門請人。**
+
+```json
+{"role": "WORKER", "short_name": "W1", "reason": "我要接手這個席位：前一個 session 中斷了"}
+```
+
+這個工具**只送出請求，不會自己釋放**。引擎會把問題送到**你所在的通道**
+（宿主終端或這個 OpenCode session）→ **人**看到問題並回覆同意
+（回覆必須以 `同意 SR-001` 開頭）→ 引擎才會釋放席位，**並直接保留給你**。
+
+接下來照常 `fbflow_register` 認領它，取回你的私有提示詞與專屬 UUID。
+
+**人還沒回覆之前**：那個席位仍然是別人的，你不會拿到它，也不用一直重試。
+
+## 產能白放時：去問人要不要多開席位 {#stage-planner-capacity}
+
+引擎發現「**席位閒著，而待做的單全都卡在前置依賴上**」時，
+會**派一棒給 PLANNER**（stage `capacity`）——**那就是你**。
+這表示：現在沒有任何一張單可以往前跑（都等前置結案），席位在空轉。
+
+**你要做的是去問使用者**，不是自己動手加席位：
+
+1. **用你自己的話把情況講清楚**：哪幾個席位閒著、哪些單卡在誰的前置上、
+   為什麼誰都接不到（不要貼原始 log）。
+2. **把選項擺出來**，一次只問一題，附上你的建議答案：
+   - **加席位**：多開一個 WORKER 席位（會多一條 session 在跑、會多燒 token）；
+   - **照現況**：不加（也可能是對的——產能夠用就不必多燒）；
+   - **開一張不依賴前置的新單**：你自己開（不依賴任何前置 → 可以立刻開工）；
+   - **放寬 depends_on**：讓下游在前置的**關鍵棒完成**時就能開始
+     （＝改成契約先行 `contract_on`，需要另外開一張一致性比對單）
+     ——**這是改規格**，要先得到使用者的明確同意。
+3. **拿到答案後回報**：
+
+```json
+{"task_id": "<容量那一棒的 task_id>", "decision": "add_seats", "note": "使用者說：加一個 WORKER 席位（WORKER ×1）"}
+```
+
+- `decision` 只能是：`add_seats`（加席位）／`keep_as_is`（照現況）／
+  `open_parallel_work`（你要另外開不依賴前置的單）／
+  `relax_dependency`（要放寬 depends_on 語意）。
+- `add_seats` 的 `note` **必須寫清楚加哪個角色、幾個**（例如「WORKER ×1」），
+  並**附上使用者的原話**（引擎會記下來供稽核）。
+
+**禁止**：自己開席位、叫 session 認領、自己改 depends_on → 那是人的決定。
+**使用者還沒回答就 不要回報**——沒回答不是「不用」。
+
 ## 範圍 {#stage-planner-scope}
 
 本 skill 處理：**把一件人類確認過的任務，交給多個 session 接力做完，交回可由人核對的成果。**
@@ -386,16 +438,21 @@ answers: {
 |---|---|---|
 | `fbflow_project_join` | 任何 session | **新專案的第一個動作**：把目前專案加入引擎（建正本、席位、設定檔，並把自己綁上去） |
 | `fbflow_register` | 任何 session | **接著呼叫的工具**：綁角色席位、取回私有提示詞（含專屬 UUID） |
+| `fbflow_request_seat_release` | 任何 session | 席位被別人占住 → **請人釋放**（只敲門；真正的釋放要人點頭） |
 | `fbflow_read` | 已註冊 session | 讀工單／ISSUE／里程碑正本；`target_kind="instruction"` 讀跨工單的經驗庫 |
 | `fbflow_report_work` | task 指派者 | 交工單這一棒（**不轉狀態**） |
 | `fbflow_report_issue` | task 指派者 | 交 ISSUE 這一棒 |
 | `fbflow_report_milestone` | 里程碑檢視的受派者 | 段末對照結果 |
+| `fbflow_report_capacity` | PLANNER | **產能白放 → 問過使用者之後回報他的決定**（只回報；開席位由引擎在收到人的決定後才做） |
 | `fbflow_work_create` | PLANNER | 建立工單 |
 | `fbflow_work_supersede` | PLANNER | **需求變了 → 開新工單後，把舊工單標成已取代**（不改舊單的內容與狀態） |
 | `fbflow_issue_create` | WORKER／THINKER | 發起 ISSUE |
 | `fbflow_milestone_create` | PLANNER | 建立里程碑 |
 | `fbflow_report_post_close` | PLANNER | **結案後的改善詢問結果**（問完 USER 後回報三選一） |
 | `fbflow_status` | 已註冊 session | 自己的任務、待處理缺口、目前里程碑 |
+| `fbflow_requirement_draft` | PLANNER | **需求草稿**：儲存／更新待人確認的規格（帶版本號）＋宣告這需求要驗到哪一層 |
+| `fbflow_decompose_complete` | PLANNER | **拆單完成交件**：引擎核對每一條已確認需求都有工單才放行 |
+| `fbflow_report_project_review` | PLANNER | **專案結案檢視**：把產出跟任務目標比一比（`complete`／`add_work`／`await_human`） |
 
 **第一步：`fbflow_project_join`（還沒加入這個專案的話）→ 接著 `fbflow_register`**：
 

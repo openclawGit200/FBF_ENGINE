@@ -27,14 +27,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import (compact, hostact, hostterm, platform, project, prompts, receipts,  # noqa: E501
-               store, workflow)
+from . import (claude_command, compact, hostact, hostterm, opencode_command,  # noqa: E501
+               paths, platform, project, prompts, receipts, store, workflow)
 
 #: outbox 狀態。詞彙沿用既有 INFORM 通道（v1 專案的 `workflow_outbox` 表），
 #: 讓兩套系統對同一件事的描述一致：
@@ -103,6 +104,56 @@ def _age_minutes(timestamp: Optional[str]) -> float:
     except ValueError:
         return 0.0
     return max(0.0, (time.time() - time.mktime(moment)) / 60.0)
+
+
+def _parse_seat_request(note: str) -> Tuple[str, int]:
+    """**從人的回覆裡讀出「要加哪個角色、幾個席位」**（2026-12-04 DEC-025）。
+
+    **形狀**：`"WORKER ×1"`、`"WORKER x2"`、`"WORKER"`（→ 1 個）、`"worker 兩個"`。
+    讀不出角色 → 回 `("", 0)`（呼叫端要把它變成一句清楚的錯誤訊息）。
+
+    **為什麼要解析自由文字**：PLANNER 是 agent，它把人的話轉述過來，
+    轉述的形式無法完全預期 → 這裡接受幾種常見寫法，
+    但**只認得出角色與數量，其他一律當沒說**（寧可問清楚，不要猜錯了開錯席位）。
+
+    **數字要比對「×N」而不是抓到第一個數字**（2026-12-04）：
+    人的回覆裡常夾帶別的編號——例如「使用者說：加一個 WORKER，
+    另外 W-001 那張也要看一下」→ **第一個數字是 001，不是數量**。
+    → 所以：**先找「×N／xN／乘 N」這種明確的數量寫法**，
+    找不到才退回中文數量詞，最後才用裸數字。
+    """
+    text = str(note or "").strip()
+    if not text:
+        return "", 0
+    role = ""
+    for candidate in ("WORKER", "PLANNER", "THINKER"):
+        if re.search(r"\b%s\b" % candidate, text, re.IGNORECASE):
+            role = candidate
+            break
+    if not role:
+        return "", 0
+    # **先找明確的數量寫法**（×2、x3、乘 4）——它不會跟別的編號混淆。
+    match = re.search(r"[×xX*＊]\s*(\d+)", text)
+    if not match:
+        match = re.search(r"乘\s*(\d+)", text)
+    if match:
+        try:
+            return role, max(1, int(match.group(1)))
+        except ValueError:
+            return role, 1
+    # **中文數量詞**。
+    for pattern, count in ((r"(三|3)\s*個", 3), (r"(兩|2|二)\s*個", 2),
+                            (r"(double|two)", 2), (r"(triple|three)", 3)):
+        if re.search(pattern, text, re.IGNORECASE):
+            return role, count
+    # **最後才用裸數字**——而且要排除看起來像工單編號的（W-001、CA-002…）。
+    bare = re.search(r"(?<![A-Za-z-])(\d+)(?![A-Za-z-])", text)
+    if bare:
+        try:
+            return role, max(1, int(bare.group(1)))
+        except ValueError:
+            return role, 1
+    return role, 1
 
 
 def _dict_list(value: Any) -> List[Dict[str, Any]]:
@@ -197,6 +248,14 @@ class _StaleSubmission(Exception):
 #: 三次還改不過來，通常是契約理解錯了，要人介入。
 MAX_STAGE_REJECTIONS = 3
 
+#: 同一張單、同一棒，被「逾時收掉」幾次就**停止自動重派**（改標待人裁決）。
+#:
+#: 為什麼要有這個上限（2026-12-14 DEC-032）：歸屬鎖會把重派**送回原席位**，
+#: 壞掉的 session（context locked）就會一直吃到自己派給自己的單子，
+#: 單子原地打轉、既不前進也沒人知道 → 這裡用「同一張單自上次交件後被收掉 3 次」
+#: 當安全閥：停自動重派、標待人裁決（人工出口）。
+STALLED_REDISPATCH_LIMIT = 3
+
 #: **角色完全沒動靜多久**（秒）→ 引擎收掉那一棒並重派。
 #:
 #: 這是「最後一個會讓單子靜靜卡住的洞」：其他重派路徑都假設角色會回應。
@@ -241,6 +300,30 @@ AWAITING_TOO_LONG_MINUTES = 240
 #: live 實測 W-010 的 build 棒跑了 100 分鐘 → 後面 4 張單全部排隊等它。
 #: 這裡把它變成**可量測、可回報**的東西（`_oversized_work_problems`）。
 WORK_SIZE_LIMIT_MINUTES = 30
+
+#: **產能諮詢**（2026-12-04 DEC-025）：席位閒著、單子卡在前置依賴 →
+#: 引擎派一棒給 PLANNER 去問人「要不要多開席位」。
+#:
+#: 人（透過 PLANNER）可以回覆的決定——**只認這四種**，
+#: 其他一律拒（不要讓 session 塞自由文字進來自己解讀）。
+CAPACITY_DECISIONS = {"add_seats", "keep_as_is", "open_parallel_work",
+                       "relax_dependency"}
+
+#: **同一個問題不要反覆問**：人回覆過之後多久內不再主動敲門（分鐘）。
+#:
+#: 為什麼要有冷卻：人被問一次還不動，引擎每 30 秒再問一次 → 變成騷擾，
+#: 而且人會開始忽略引擎的訊息（比不問更糟）。
+CAPACITY_COOLDOWN_MINUTES = 30
+
+#: **沒人回覆的產能諮詢多久之後自己過期**（分鐘）。
+#:
+#: 為什麼要過期：諮詢棒是「敲門」，不會用 `fbflow_report_work` 交件
+#: → 在逾時回收那條路徑上它必然看起來像「不回應」。
+#: 而它也不能永遠 pending：**有一張 pending，引擎就不會再問第二次**
+#: → 那個產能問題會被這張沒人管的諮詢**永久擋住**。
+#:
+#: 過期 ≠ 放棄：過期之後（冷卻期也過了）引擎才會再問一次。
+CAPACITY_ADVISORY_EXPIRE_MINUTES = 120
 
 #: 一張單自上次交件之後被「逾時收掉重派」幾次，就算「根本沒在試」（巡檢用）。
 #:
@@ -306,6 +389,34 @@ WAKE_UP_SECONDS = 30 * 60
 #: 同一棒最多喚醒幾次（避免一直叫）。
 MAX_WAKE_UPS = 3
 
+# ---------------------------------------------------------------- 全域喚醒
+#
+#: **全域喚醒**：所有席位都沒在動、而單子還沒結案 → 送 `/FBF_ENGINE_MCP`
+#: 給**每一個**席位，讓它們自己回來讀正本、認領席位、重新開工
+#: （使用者要求 2026-12-15）。
+#:
+#: **它補的是哪個洞**：單棒喚醒（`_wake_up_idle_roles`）只在「**有一棒開著**」
+#: 時才會推一把。如果所有棒都交完了、單子卻卡在某個狀態（例如等 owner 派工），
+#: 就**沒有任何一棒存在** → 單棒喚醒機制完全看不到這個洞 → 整個系統靜靜停住。
+#:
+#: **門檻故意保守**：全域喚醒會同時打擾所有席位，代價比其他喚醒大，
+#: 所以門檻比單棒喚醒更嚴（也更難洗版）。
+GLOBAL_WAKE_IDLE_SECONDS = 10 * 60
+
+#: 兩次全域喚醒之間至少隔多久（秒）——**洗版防線**。
+GLOBAL_WAKE_REPEAT_SECONDS = 30 * 60
+
+#: 全域喚醒最多做幾輪（防洗版的最後一道牆）。
+#: 用完之後引擎**不再送**，而是在巡檢裡回報「全域喚醒已用完，等人處理」。
+GLOBAL_WAKE_MAX_ROUNDS = 3
+
+#: **全域喚醒送出去的指令**（斜線指令本身）。
+#:
+#: 指令名只有一份（`opencode_command.COMMAND_NAME`）→ 指令檔改名時這裡跟著對。
+#: 送的是**指令本身、沒有說明文字**：斜線指令必須是「訊息開頭、單獨一行」
+#: 才會被宿主當指令執行（多一行說明，指令就失效了）。
+GLOBAL_WAKE_COMMAND = "/" + opencode_command.COMMAND_NAME
+
 #: 兩次喚醒之間至少隔多久（秒）。
 #:
 #: ⚠️ **這是「已經開始催之後」的間隔**，不是「閒置多久才開始催」
@@ -365,7 +476,55 @@ MAX_REJECTION_SUMMARY = 30
 #:
 #: **改了引擎就要換版本號**：新版靠它判斷「持有者是不是舊版」並強制接手 ✓
 #: （同版本不會搶 → 舊行程會一直霸著租約，新程式碼永遠載入不了 ✓）。
-ENGINE_VERSION = "20261202e"
+ENGINE_VERSION = "20261217b"
+
+
+def role_of_stage(kind: str, stage: str) -> str:
+    """這一棒是**哪個角色**的活（回歸屬鎖用）。"""
+    if kind == "work":
+        return (workflow.WORK_STATES.get(stage) or {}).get("role") or ""
+    return (workflow.ISSUE_STATES.get(stage) or {}).get("role") or ""
+
+
+def owner_session_for(conn: sqlite3.Connection, kind: str, target_id: str,
+                       stage: str, role: str = "") -> str:
+    """**這張單在「這個角色」上一次的承接席位**（跨棒也算）。
+
+    「這個角色」＝**這一棒的角色**。例：`rework_build` 的角色是 WORKER →
+    找這張單**上一次由 WORKER 做的棒**（通常是 `build`）→ 那個席位就是主人。
+
+    ## 為什麼跨棒也算（2026-12-16 live 實測）
+
+    舊規則只認「**同一棒**」（build 重派回 build 的主人）。
+    結果：W-039 的 build 棒在 W1 手上**還在跑背景工作**時，
+    `rework_build` 因為「沒有同棒前例」→ **沒有主人** → 被派給 W2
+    → **同一張單同時兩個 WORKER 在做**，而且 W2 手上沒有 build 的任何前因後果。
+
+    改成「同一角色跨棒」之後：`rework_build` 的主人是 W1
+    → W1 忙 → **這張單等它**，不派給別人 ✓；
+    W1 不在了（關掉／被釋放）→ 鎖失效，改派別人 ✓。
+
+    ⚠️ **跨角色不跨**：驗收棒（THINKER）跟施工棒（WORKER）是不同角色 → 各自有主人。
+
+    **模組層級的函式**：辦公室頁面（`office.py`）要顯示「這張單在等誰」，
+    必須跟引擎用**同一套**判準——畫面不能說謊。
+    """
+    if not role:
+        role = role_of_stage(kind, stage)
+    column = "work_id" if kind == "work" else "issue_id"
+    if role:
+        row = conn.execute(
+            "SELECT assigned_session FROM tasks WHERE %s = ? AND assigned_role = ?"
+            " ORDER BY created_at DESC, id DESC LIMIT 1" % column,
+            (target_id, role)).fetchone()
+        if row is not None and (row["assigned_session"] or ""):
+            return row["assigned_session"]
+    # **沒有同角色的前棒** → 退回「同一棒」的舊規則。
+    row = conn.execute(
+        "SELECT assigned_session FROM tasks WHERE %s = ? AND stage = ?"
+        " ORDER BY created_at DESC, id DESC LIMIT 1" % column,
+        (target_id, stage)).fetchone()
+    return (row["assigned_session"] or "") if row else ""
 
 
 class Coordinator:
@@ -672,12 +831,242 @@ class Coordinator:
             })
         return out
 
-    def role_rows(self, role: str) -> List[Dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT * FROM roles WHERE role = ? AND status = 'active' "
-            "AND session_id IS NOT NULL AND session_id <> '' ORDER BY short_name",
-            (role,)).fetchall()
-        return [dict(r) for r in rows]
+    # ------------------------------------------------------------ 席位釋放請求
+
+    def request_seat_release(self, requester_session: str, role: str,
+                             short_name: str, reason: str) -> Dict[str, Any]:
+        """**session 請人釋放一個被占住的席位**（2026-12-04，DEC-023）。
+
+        **為什麼需要這條路**：席位被別的 session 占著時，`fbflow_register`
+        只會回 `ROLE-SLOT-TAKEN`，而唯一的出口是「人去跑
+        `fbf.py role release`」——**人要剛好在螢幕前，流程才走得下去**
+        （實測 2026-12-04：連續兩次認領都被擋在同一個席位上）。
+
+        這裡**只建立請求**（敲門），不釋放：
+        - 真正的釋放由引擎在**收到人的同意**之後才做
+          （`_process_seat_release_requests`）。
+        - 這是「人類命令不得掛在 session 可見的 MCP 工具上」的守住方式：
+          session 拿不到釋放權，只能請人。
+        """
+        role = (role or "").strip().upper()
+        short_name = (short_name or "").strip()
+        reason = (reason or "").strip()
+        requester_session = (requester_session or "").strip()
+        if not role or not short_name:
+            return {"ok": False, "code": "CONTENT-MISSING",
+                    "message": "角色與簡稱都要有"}
+        if not reason:
+            return {"ok": False, "code": "reason.missing",
+                    "message": "要寫原因：人要知道為什麼要釋放這個席位"}
+        with store.tx(self.conn):
+            seat = self.conn.execute(
+                "SELECT * FROM roles WHERE role = ? AND short_name = ?",
+                (role, short_name)).fetchone()
+            if seat is None:
+                return {"ok": False, "code": "ROLE-SLOT-NOT-FOUND",
+                        "message": "沒有這個角色席位：%s／%s" % (role, short_name)}
+            holder = seat["session_id"] or ""
+            if holder == requester_session:
+                return {"ok": False, "code": "SEAT-OWNED",
+                        "message": "這個席位已經是你的了，不用請人釋放。"}
+            if not holder:
+                return {"ok": False, "code": "SEAT-FREE",
+                        "message": "這個席位現在是空的——直接呼叫 fbflow_register "
+                                   "認領即可，不用請人釋放。"}
+            pending = self.conn.execute(
+                "SELECT * FROM seat_release_requests"
+                " WHERE role = ? AND short_name = ? AND status = 'pending'",
+                (role, short_name)).fetchone()
+            if pending is not None:
+                return {"ok": True, "request_id": pending["id"],
+                        "status": pending["status"],
+                        "asked_at": pending["asked_at"] or "",
+                        "role": role, "short_name": short_name, "holder": holder,
+                        "note": "這個席位已經有一個待處理的釋放請求（%s），沿用它。"
+                                % pending["id"]}
+            request_id = store.next_id(self.conn, "seat_release", "SR", 3)
+            now = store.now()
+            self.conn.execute(
+                "INSERT INTO seat_release_requests(id, role, short_name,"
+                " requester_session, reason, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+                (request_id, role, short_name, requester_session, reason, now, now))
+            store.journal(self.conn, "seat.release.request", request_id,
+                          session_id=requester_session,
+                          detail={"role": role, "short_name": short_name,
+                                  "holder": holder, "reason": reason})
+        return {"ok": True, "request_id": request_id, "status": "pending",
+                "role": role, "short_name": short_name, "holder": holder,
+                "note": "請求已建立。引擎會把問題送到 %s 的通道，"
+                        "人回覆同意之後才會真的釋放這個席位。"
+                        % self._seat_release_channel_label(requester_session)}
+
+    def seat_release_requests(self, status: str = "") -> List[Dict[str, Any]]:
+        """席位釋放請求（**人看得到的那一份**）。"""
+        sql = "SELECT * FROM seat_release_requests"
+        args: List[Any] = []
+        if status:
+            sql += " WHERE status = ?"
+            args.append(status)
+        sql += " ORDER BY id"
+        return [dict(r) for r in self.conn.execute(sql, args)]
+
+    def _seat_release_channel(self, session_id: str) -> Tuple[str, str]:
+        """請人的問題要走哪個通道？
+
+        - 請求人是**宿主終端**（`term_…`）→ 問題直接打進那個終端。
+        - 請求人是 **OpenCode session**（`ses_…`）→ 走 OpenCode 原生通道
+          （那個 session 本來就在某個終端裡跑，問題會出現在那個終端上）。
+
+        兩條路都讀得回「使用者輸入」→ 才算人的回覆。
+        """
+        if platform.is_host_handle(session_id):
+            return ("host_terminal", session_id)
+        return ("opencode_native", session_id)
+
+    def _seat_release_channel_label(self, session_id: str) -> str:
+        channel, _ = self._seat_release_channel(session_id)
+        return {"host_terminal": "宿主終端", "opencode_native": "OpenCode session"}[channel]
+
+    def _seat_release_question(self, req: Dict[str, Any]) -> str:
+        """問人的那段話。
+
+        **要人回的那句一定要放在開頭**：核對時只認「開頭是『同意 SR-001』」
+        的回覆 → 這段問題自己帶著「同意 SR-001」也不會被誤判成同意 ✓。
+        """
+        holder = self.conn.execute(
+            "SELECT session_id FROM roles WHERE role = ? AND short_name = ?",
+            (req["role"], req["short_name"])).fetchone()
+        holder_id = (holder["session_id"] if holder else "") or "（查不到）"
+        return (
+            "【請人裁決｜席位釋放 %s】\n"
+            "席位 %s／%s 目前由 %s 占著。\n"
+            "請求人：%s\n理由：%s\n\n"
+            "若同意釋放，請在這個終端輸入下面這句（**必須是訊息的開頭**）：\n"
+            "同意 %s\n"
+            "若不同意，請輸入：\n"
+            "拒絕 %s\n\n"
+            "（人回覆之後，引擎才會釋放這個席位，並保留給請求人；"
+            "在回覆之前什麼都不會動。）"
+            % (req["id"], req["role"], req["short_name"], holder_id,
+               req["requester_session"], req["reason"], req["id"], req["id"]))
+
+    def _ask_human_for_seat_release(self, req: Dict[str, Any],
+                                    report: Dict[str, Any]) -> None:
+        """把「請人裁決」的問題送進請求人的通道。"""
+        request_id = req["id"]
+        channel, target = self._seat_release_channel(req["requester_session"])
+        text = self._seat_release_question(req)
+        try:
+            if channel == "host_terminal":
+                platform.send_hostterm(self.root,
+                                       {"session_id": target, "delivery_handle": target},
+                                       text, cli="", wait_submit=30)
+            else:
+                platform.send_opencode(self.root, target, text, workdir=self.root,
+                                       binary=self.binary, wait=False,
+                                       endpoint=self.endpoint)
+        except platform.DispatchError as exc:
+            report["errors"].append("%s: 問題送不進通道：%s" % (request_id, exc))
+            return
+        with store.tx(self.conn):
+            now = store.now()
+            self.conn.execute(
+                "UPDATE seat_release_requests SET ask_channel = ?, ask_target = ?,"
+                " asked_at = ?, updated_at = ? WHERE id = ?",
+                (channel, target, now, now, request_id))
+        store.journal(self.conn, "seat.release.ask", request_id,
+                      detail={"channel": channel, "target": target})
+        report.setdefault("seat_release_asked", []).append(request_id)
+
+    def _seat_release_reply(self, req: Dict[str, Any]) -> Tuple[str, str]:
+        """讀通道裡的回覆 → `('approved' | 'denied' | 'none', 原文)`。
+
+        **只有使用者輸入、而且開頭是「同意 SR-001」／「拒絕 SR-001」才算數。**
+        agent 自己的回覆不算——它一定會回答那個問題（DEC-023 的信任邊界）。
+        """
+        request_id = req["id"]
+        channel = req.get("ask_channel") or ""
+        target = req.get("ask_target") or ""
+        texts: List[str] = []
+        if channel == "host_terminal":
+            for item in hostterm.user_messages(target):
+                texts.append(str(item.get("text") or ""))
+        elif channel == "opencode_native":
+            try:
+                texts.extend(receipts.user_texts(
+                    receipts.session_messages(self.endpoint, target, self.binary)))
+            except Exception:
+                texts = []
+        for raw in reversed(texts):
+            line = raw.strip()
+            if line.startswith("同意 %s" % request_id):
+                return ("approved", line[:500])
+            if line.startswith("拒絕 %s" % request_id):
+                return ("denied", line[:500])
+        return ("none", "")
+
+    def _apply_seat_release(self, req: Dict[str, Any], approved: bool,
+                            reply: str, report: Dict[str, Any]) -> None:
+        """**人核准之後，引擎才動席位**。
+
+        核准時做**兩件事、中間不留空位**：
+        1. 釋放席位（作廢舊 session 的 open task、清掉沒送出的派工）；
+        2. **直接把席位綁給請求人**。
+
+        為什麼不能「只釋放、留給 session 自己搶」：
+        空出來的席位會在**下一拍**被自動認領填回那個終端 handle
+        （實測 2026-12-04：釋放後 17 秒就被搶回，session 再次被擋）。
+        """
+        request_id = req["id"]
+        role = req["role"]
+        short_name = req["short_name"]
+        requester = req["requester_session"]
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE seat_release_requests SET status = ?, reply_text = ?,"
+                " decided_at = ?, updated_at = ? WHERE id = ?",
+                ("approved" if approved else "denied", reply, store.now(),
+                 store.now(), request_id))
+        if not approved:
+            store.journal(self.conn, "seat.release.denied", request_id,
+                          session_id=requester, detail={"reply": reply})
+            report.setdefault("seat_release_denied", []).append(request_id)
+            return
+        released = self.release_role(
+            role, short_name,
+            reason="人已同意釋放（%s）" % request_id, actor="human")
+        agent = platform.agent_opencode
+        if platform.is_host_handle(requester):
+            host_agent = self._host_agent_of(requester)
+            agent = host_agent or platform.agent_claude
+        bound = self.bind_role(role, short_name, requester, agent=agent,
+                               project_code=store.get_setting(self.conn, "project_code", ""))
+        store.journal(self.conn, "seat.release.approved", request_id,
+                      session_id=requester,
+                      detail={"role": role, "short_name": short_name,
+                              "released": released.get("released_session", ""),
+                              "bound": bound.get("ok", False),
+                              "reply": reply})
+        report.setdefault("seat_release_approved", []).append(request_id)
+
+    def _process_seat_release_requests(self, report: Dict[str, Any]) -> None:
+        """**問人 → 讀回覆 → 執行**（2026-12-04，DEC-023）。
+
+        這是「人核准」真正發生的地方，**每一趟 tick 都會走一次**。
+        """
+        for req in self.seat_release_requests("pending"):
+            try:
+                if not req.get("asked_at"):
+                    self._ask_human_for_seat_release(req, report)
+                else:
+                    verdict, reply = self._seat_release_reply(req)
+                    if verdict == "approved":
+                        self._apply_seat_release(req, True, reply, report)
+                    elif verdict == "denied":
+                        self._apply_seat_release(req, False, reply, report)
+            except Exception as exc:          # 單筆失敗不拖垮這一趟
+                report["errors"].append("%s: %s" % (req.get("id"), exc))
 
     def _current_milestone(self) -> Optional[Dict[str, Any]]:
         row = self.conn.execute(
@@ -794,6 +1183,7 @@ class Coordinator:
 
         live_handles = {row.get("handle") or "" for row in sessions}
         self._rebind_by_title(sessions, live_handles)
+        self._release_dead_seats(live_handles)
 
         for row in sessions:
             handle = row.get("handle") or ""
@@ -802,6 +1192,14 @@ class Coordinator:
             parsed = platform.parse_seat_title(row.get("pane_title") or "")
             # **不是本專案的 session → 不碰**（跨專案誤綁的防線）
             if not self._session_in_project(row, parsed):
+                continue
+            # **這個終端裡的 agent 用 session id 認身分 → 席位綁給它的 handle 沒用**
+            # （實測 2026-12-04：OpenCode 終端被 auto-enroll 綁成 W1，
+            #  那個 session 的 `fbflow_register` 永遠被 `ROLE-SLOT-TAKEN` 擋，
+            #  而它其實就是唯一能用那個席位的人。）
+            # 這種終端**不參與自動認領**——席位留空，等它自己呼叫 `fbflow_register`。
+            agent_identity = str(row.get("agent_identity") or "").strip().lower()
+            if agent_identity and agent_identity not in platform.HANDLE_IDENTITY_AGENTS:
                 continue
             # 已經綁到別的角色 → 不改綁，但**把 tab 標題補成新格式**
             #（帶專案名），這樣宿主重啟後才有專案段的證據可對位。
@@ -834,7 +1232,7 @@ class Coordinator:
                 self.conn.execute(
                     "UPDATE roles SET session_id = ?, agent = ?, status = 'active',"
                     " updated_at = ? WHERE role = ? AND short_name = ?",
-                    (handle, platform.agent_claude, store.now(), slot["role"], slot["short_name"]))
+                    (handle, agent_identity or platform.agent_claude, store.now(), slot["role"], slot["short_name"]))
                 store.journal(self.conn, "role.bind", "%s/%s" % (slot["role"], slot["short_name"]),
                               session_id=handle, detail={"auto_enroll": "host_cli",
                                                          "pane_title": row.get("pane_title") or ""})
@@ -879,6 +1277,16 @@ class Coordinator:
             current = slot["session_id"] or ""
             if current in live_handles:
                 continue                      # 還活著，不動
+            # **只換綁「終端 handle → 終端 handle」**（2026-12-04，DEC-023）。
+            #
+            # 席位現在綁的可能是 **MCP session id**（`ses_…`）——那是某個
+            # OpenCode session 自己認領的席位（`fbflow_register` 的結果）。
+            # 那個 id **本來就不在宿主清單裡**（它不是終端 handle），
+            # 拿「不在清單裡」當「handle 死了」的證據 → 會把別人認領的席位
+            # 搶回終端 handle（實測 2026-12-04：席位被搶走，那個 session
+            # 當場失去席位，`fbflow_register` 從此被擋）。
+            if not platform.is_host_handle(current):
+                continue                      # 不是 handle → 不是「handle 死了」
             label = self._seat_title(slot["role"], slot["short_name"])
             # 候選：先看「本專案」的標題，再看舊格式（沒有專案段）。
             # **每個候選都要過 `_session_in_project`**——跨專案同名標題時，
@@ -935,6 +1343,84 @@ class Coordinator:
             bound += 1
         return bound
 
+    def _release_dead_seats(self, live_handles: set) -> int:
+        """**席位的終端已經不在宿主裡 → 自動釋放**（2026-12-15 DEC-042）。
+
+        病根（live 實測 2026-12-15，W-034）：W3 的終端被關掉之後，
+        `roles` 表還記著那個 handle → 席位變成**孤兒席位**。接著：
+
+        1. 它名下那棒 open task 讓派工閘門 `_seat_is_free` 認為它「忙」；
+        2. 歸屬鎖（DEC-032）看到「歸屬席位還在但忙」→ 判 `owner_busy` →
+           這一棒**只等它、不派給別人**；
+        3. 兩條疊起來 = 那一棒**永遠不會有人做**，也沒有任何錯誤訊息
+           （實測：W-034 靜靜卡了 2 小時 43 分，只有一筆 `health.problem`）。
+
+        `_rebind_by_title` 只救得回「宿主裡還有同標題 session」的情形；
+        **終端被整個關掉**時沒有候選 → 死 handle 會永遠留在 roles 表裡。
+
+        這裡補上那一半：**handle 不在宿主清單 → 當成席位已死**，
+        釋放它、作廢名下 open task、清掉沒送出的派工 → 下一趟 tick
+        就會為受影響的工單改派給還活著的席位。
+
+        **保守起見只釋放「名下有 open task」的席位**：
+        閒置但缺席的席位不會擋住任何流程，留著不動（它的終端若回來，
+        `_rebind_by_title` 仍會依標題換綁）。
+
+        **還要「連續兩趟都看不到」才釋放**：
+        宿主掃描可能瞬時不完整（某個 CLI 沒回來）→ 一次不見就釋放是誤傷。
+        第一趟只記錄（journal `role.seat_missing`），第二趟仍不見才釋放。
+        """
+        rows = self.conn.execute(
+            "SELECT role, short_name, session_id FROM roles"
+            " WHERE session_id IS NOT NULL AND session_id <> ''").fetchall()
+        released = 0
+        for slot in rows:
+            handle = slot["session_id"] or ""
+            # **不是終端 handle → 是 MCP session id**，本來就不在宿主清單裡，
+            # 不能拿「不在清單裡」當「死了」的證據（與 `_rebind_by_title` 同理）。
+            if not platform.is_host_handle(handle):
+                continue
+            if handle in live_handles:
+                continue                     # 還活著，不動
+            pending = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE assigned_session = ?"
+                " AND status = 'open'", (handle,)).fetchone()["n"]
+            if not pending:
+                continue                     # 閒置缺席：不擋流程，留著
+            flag = "seat_missing:%s" % handle
+            seen = self.conn.execute(
+                "SELECT value FROM counters WHERE name = ?", (flag,)).fetchone()
+            if seen is None or int(seen["value"]) < 1:
+                # **第一次不見 → 只記錄，不釋放**（掃描可能瞬時不完整）。
+                with store.tx(self.conn):
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO counters(name, value) VALUES (?, 1)",
+                        (flag,))
+                    store.journal(
+                        self.conn, "role.seat_missing",
+                        "%s/%s" % (slot["role"], slot["short_name"]),
+                        session_id=handle,
+                        detail={"previous_session": handle,
+                                "open_tasks": pending})
+                continue
+            result = self.release_role(
+                slot["role"], slot["short_name"],
+                reason="宿主終端已消失（引擎自動釋放）：%s" % handle,
+                actor="engine")
+            if result.get("ok"):
+                released += 1
+                with store.tx(self.conn):
+                    self.conn.execute(
+                        "DELETE FROM counters WHERE name = ?", (flag,))
+                    store.journal(
+                        self.conn, "role.release.dead",
+                        "%s/%s" % (slot["role"], slot["short_name"]),
+                        session_id=handle,
+                        detail={"previous_session": handle,
+                                "cancelled_open_tasks": pending,
+                                "live_handles": len(live_handles)})
+        return released
+
     def _seat_candidates(self, role: str) -> List[Dict[str, Any]]:
         """這個角色**有哪些席位**，依派工優先序排好。
 
@@ -974,6 +1460,138 @@ class Coordinator:
             if self._seat_is_free(row["role"], row["session_id"]):
                 return row
         return None
+
+    # ------------------------------------------------------- 歸屬鎖（2026-12-14 DEC-032）
+
+    def _owner_session(self, kind: str, target_id: str, stage: str) -> str:
+        """**這張單在「這個角色」上一次的承接席位**（跨棒也算）。
+
+        見模組層級的 `owner_session_for()`——辦公室頁面也要用同一套判準
+        （畫面不能說謊：引擎等誰，頁面就要顯示等誰）。
+        """
+        return owner_session_for(self.conn, kind, target_id, stage)
+
+    def _owner_session_legacy(self, kind: str, target_id: str, stage: str) -> str:
+        """**舊規則：只認「同一棒」**（保留給對照與除錯用）。
+
+        ⚠️ 這是 2026-12-14 DEC-032 的原樣：**跨棒不算歸屬**。
+        live 實測 2026-12-16 證實它會讓「同一張單同時兩個 WORKER 在做」
+        → 現在改用 `owner_session_for()`（同角色跨棒）。
+        """
+        column = "work_id" if kind == "work" else "issue_id"
+        row = self.conn.execute(
+            "SELECT assigned_session FROM tasks WHERE %s = ? AND stage = ?"
+            " ORDER BY created_at DESC, id DESC LIMIT 1" % column,
+            (target_id, stage)).fetchone()
+        return (row["assigned_session"] or "") if row else ""
+
+    def _seat_row(self, session_id: str, role: str = "") -> Optional[Dict[str, Any]]:
+        """這個 session **現在還是這台機器上的席位嗎**（歸屬鎖能不能續）。"""
+        if not session_id:
+            return None
+        row = self.conn.execute(
+            "SELECT session_id, role, short_name, workdir, status FROM roles"
+            " WHERE session_id = ?", (session_id,)).fetchone()
+        if row is None:
+            return None
+        if (row["status"] or "") != "active":
+            return None
+        if role and (row["role"] or "").upper() != role.upper():
+            return None
+        return dict(row)
+
+    def _owner_lock_state(self, kind: str, target_id: str, stage: str) -> str:
+        """這張單的**歸屬鎖現在是什麼狀態**。
+
+        - `""`：沒有歸屬（第一次派這一棒）或歸屬席位空閒 → 照一般規則。
+        - `owner_busy`：歸屬席位**還在**，但它現在忙 → **這一棒等它**，不派給別人。
+        - `owner_gone`：歸屬席位**已經不在**（解綁／換綁／換人）→ 鎖失效，照一般規則挑人。
+        """
+        owner = self._owner_session(kind, target_id, stage)
+        if not owner:
+            return ""
+        role = self._role_of_stage(kind, stage)
+        if not role or role == "initiator":
+            return ""            # 沒有席位可挑的棒（ISSUE 的驗證棒交給原發起者）
+        seat = self._seat_row(owner, role)
+        if seat is None:
+            return "owner_gone"
+        if self._seat_is_free(seat["role"], owner):
+            return ""
+        return "owner_busy"
+
+    def _role_of_stage(self, kind: str, stage: str) -> str:
+        """這一棒是**哪個角色**的活（回歸屬鎖用）。"""
+        return role_of_stage(kind, stage)
+
+    def _pick_session_for_stage(self, role: str, kind: str, target_id: str,
+                                stage: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """選這一棒交給誰。回傳 `(席位, 歸屬鎖狀態)`。
+
+        **歸屬鎖（2026-12-14 DEC-032）**：同一張單的**同一棒**重派時，
+        優先回到**上一棒做的那個席位**——因為它手上已經有前因後果
+        （做過的檔案、踩過的坑、退件理由）。換人重做＝整包重做一遍。
+
+        回傳的歸屬鎖狀態：
+
+        - `""`：沒有歸屬（第一次派這一棒）→ 照一般規則挑人。
+        - `owner_used`：派給了**歸屬席位**（它還在且空閒）。
+        - `owner_busy`：歸屬席位**還在但忙著** → `(None, …)`，
+          **這一棒等它**，絕不派給別人（那正是「兩席接力重做」的成因）。
+        - `owner_gone`：歸屬席位**已經不在**（解綁／換綁／換人）→ 鎖失效，
+          照一般規則挑人（人換了，不算重複開工）。
+        """
+        owner = self._owner_session(kind, target_id, stage)
+        if owner:
+            seat = self._seat_row(owner, role)
+            if seat is not None:
+                if self._seat_is_free(seat["role"], owner):
+                    return seat, "owner_used"
+                return None, "owner_busy"
+            return self._pick_free_session(role), "owner_gone"
+        return self._pick_free_session(role), ""
+
+    def _journal_owner_lock(self, kind: str, target_id: str, stage: str,
+                            owner: str, state: str) -> None:
+        """歸屬鎖的決定要**留得下來**（journal 是唯一不被覆蓋的紀錄）。
+
+        `owner_busy` 是**會反覆發生**的狀態（每一趟 tick 都會再撞一次）
+        → 用 counters 去重，只記第一次（否則 journal 會被洗爆——
+        live 實測已經有 dispatch.verify 一天灌 12104 筆的問題）。
+        `owner_used`／`owner_gone` 是一次性事件 → 每次都記。
+        """
+        op = {"owner_busy": "dispatch.owner_locked",
+              "owner_used": "dispatch.owner_kept",
+              "owner_gone": "dispatch.owner_released"}[state]
+        flag = "owner_lock_journaled:%s:%s:%s:%s" % (kind, target_id, stage, state)
+        with store.tx(self.conn):
+            if state == "owner_busy":
+                seen = self.conn.execute(
+                    "SELECT COUNT(*) AS n FROM counters WHERE name = ?",
+                    (flag,)).fetchone()["n"]
+                if seen:
+                    return
+                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
+                                  " ON CONFLICT(name) DO NOTHING", (flag,))
+            store.journal(self.conn, op, target_id, session_id=owner,
+                          detail={"kind": kind, "stage": stage, "owner_session": owner,
+                                  "state": state})
+
+    def _notify_owner_locked(self, kind: str, target_id: str, stage: str,
+                             report: Dict[str, Any]) -> None:
+        """**這張單被歸屬鎖住 → 等原席位，不派人**（要讓人看得懂它為什麼不動）。"""
+        owner = self._owner_session(kind, target_id, stage)
+        label = "工單" if kind != "issue" else "ISSUE"
+        role = self._role_of_stage(kind, stage)
+        message = ("%s %s 在 %s 仍歸屬席位 %s（同一個角色上一棒是它做的）：等它空閒再派，"
+                   "不派給其他席位 —— 換人重做等於整包重做（DEC-032），"
+                   "而且原席位還在跑這張單的活時派給別人＝同一張單兩個人同時做"
+                   "（DEC-050）。"
+                   % (label, target_id, stage, owner or "?"))
+        self._journal_owner_lock(kind, target_id, stage, owner, "owner_busy")
+        report.setdefault("deferred_dispatch", []).append(
+            {"kind": kind, "target": target_id, "state": stage,
+             "role": role, "owner_locked": True})
 
     def _seat_presence(self, session_id: str) -> str:
         """這個 session 現在忙不忙（`busy`／`idle`／`unknown`）。
@@ -1018,11 +1636,38 @@ class Coordinator:
             return False
         inflight = self.conn.execute(
             "SELECT COUNT(*) AS n FROM tasks WHERE assigned_session = ?"
-            " AND status = 'open'", (session_id,)).fetchone()["n"]
+            " AND status = 'open' AND stage <> ?", (session_id, workflow.STAGE_CAPACITY)
+        ).fetchone()["n"]
         if inflight:
             return False
         presence = self._seat_presence(session_id)
-        return presence != hostterm.BUSY
+        if presence == hostterm.BUSY:
+            return False
+        # **第三道：真的閒著嗎？**（2026-12-16 live 實測）
+        #
+        # 宿主 agent 狀態（`agent list` 的 `state`）只描述**回合**——回合結束就是 `done`，
+        # 即使那個 agent 還在等自己的背景工作（背景 bash／子代理）。
+        # live 實測：W-039 的 build 棒交件後，W1 的向量建置還在背景跑，
+        # 引擎看它「回合結束」→ 以為它閒著 → **把同一張單派給另一個 WORKER**。
+        #
+        # `tui-idle` 描述的是**終端還有沒有活** → 那一層看得到。
+        #
+        # ⚠️ **只問「宿主掃描確實認得」的終端**：
+        # - 掃描認得 → 這個 handle 真的存在 → 值得問；
+        # - 掃描不認得 → 我們對這個終端一無所知 → 不問、也不猜
+        #   （問了也只拿回一個錯的答案，代價還是一整次 CLI 呼叫）。
+        # 只對**宿主終端**問（OpenCode 的 session 沒有這個 handle）。
+        if platform.is_host_handle(session_id) and self._host_knows(session_id) \
+                and hostterm.tui_idle(session_id) == hostterm.BUSY:
+            return False
+        return True
+
+    def _host_knows(self, session_id: str) -> bool:
+        """宿主這一趟的掃描認得這個終端嗎？"""
+        for row in self._host_sessions():
+            if str(row.get("handle") or "") == session_id:
+                return True
+        return False
 
     def _seat_block_reason(self, role: str) -> str:
         """派不出去的原因（給人看）：`""`／`no_seat`／`busy`。
@@ -1171,6 +1816,9 @@ class Coordinator:
         # 結案檢視會在所有工單都結案時**重新派**（`_maybe_review_project`），
         # 所以收掉它不會漏掉判定。
         self._cancel_stale_project_review(work_id)
+        # **新工單＝新局面** → 全域喚醒的輪數預算歸零（2026-12-17）。
+        # 否則上一個局面的 3 輪會連坐這個局面 → 新的停擺永遠喚不醒。
+        self._reset_global_wake_budget()
         return work_id
 
     def _guard_validation_layers(self, requirement: Any,
@@ -1269,6 +1917,44 @@ class Coordinator:
                               actor="engine",
                               detail={"reason": "專案有了新工單 %s" % work_id,
                                       "stage": workflow.STAGE_PROJECT_REVIEW})
+                cancelled.append(task_id)
+            # **專案審查停在「等人裁決」→ 開了新工單就要重開一輪**（2026-12-17 修）。
+            #
+            # live 實測：PRJ-CWBMGC 在 2026-12-15 19:44 停在 `awaiting_human`
+            # （問人三件事），使用者裁決後開了 W-039 → W-039 已結案。
+            # 但 `project_reviews.state` 一直停在 `awaiting_human`
+            # → `_maybe_review_project` 直接 return → **專案永遠結不了案**，
+            # 而且畫面上看不出任何異狀。
+            #
+            # 為什麼開新工單就能重開：那張檢視單的**前提**是「所有工單都結案了」，
+            # 現在有新工單 → 前提不成立（跟上面收掉檢視單是同一個理由）。
+            # 人既然用「開新工單」表達了新的局面 → 舊的裁決問題交給下一輪審視重問。
+            row = self.conn.execute(
+                "SELECT state FROM project_reviews WHERE id = ?",
+                (project.review_id(self.conn),)).fetchone()
+            if row is not None and row["state"] == workflow.PR_AWAITING:
+                self.conn.execute(
+                    "UPDATE project_reviews SET state = ?, updated_at = ? WHERE id = ?",
+                    (workflow.PR_REOPENED, store.now(), project.review_id(self.conn)))
+                store.journal(self.conn, "project_review.reopen", project.review_id(self.conn),
+                              actor="engine",
+                              detail={"reason": "專案有了新工單 %s → 原「等人裁決」的前提已變，"
+                                                "重開一輪專案審視" % work_id})
+        return cancelled
+
+    def _cancel_project_review_task(self, reason: str) -> List[str]:
+        """收掉開著的「專案結案檢視」棒（前提不成立）。"""
+        cancelled: List[str] = []
+        with store.tx(self.conn):
+            for row in self.conn.execute(
+                    "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
+                    (workflow.STAGE_PROJECT_REVIEW,)).fetchall():
+                task_id = row["id"]
+                self.conn.execute(
+                    "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                    (store.now(), task_id))
+                store.journal(self.conn, "project_review.cancel", task_id, actor="engine",
+                              detail={"reason": reason, "stage": workflow.STAGE_PROJECT_REVIEW})
                 cancelled.append(task_id)
         return cancelled
 
@@ -1442,12 +2128,6 @@ class Coordinator:
         return {"ok": True, "role": role, "short_name": short_name,
                 "session_id": session_id, "project_code": project_code}
 
-    def role_slot(self, role: str, short_name: str) -> Optional[Dict[str, Any]]:
-        row = self.conn.execute(
-            "SELECT * FROM roles WHERE role = ? AND short_name = ?",
-            (role, short_name)).fetchone()
-        return dict(row) if row else None
-
     def session_engine_status(self, session_id: str) -> Dict[str, Any]:
         """**這個 session 連的引擎是不是舊版？**
 
@@ -1558,15 +2238,18 @@ class Coordinator:
                                 (task_id,)).fetchone()
         return (row["stage"] if row else "") or ""
 
-    def submit_work(self, task_id: str, work_id: str, expected_version: int,
-                    session_id: str, stage: str, payload: Dict[str, Any],
-                    message_id: str = "") -> Dict[str, Any]:
-        """session 交件。**這裡只寫 submission，不改狀態。**
+    def _submit(self, kind: str, task_id: str, target_id: str, expected_version: int,
+                session_id: str, stage: str, payload: Dict[str, Any],
+                message_id: str = "") -> Dict[str, Any]:
+        """寫一筆 submission（**不改狀態**）——工單與 ISSUE 共用同一條。
 
         同一組 (task_id, session_id, stage, expected_version) 重送 →
         回傳原本的 submission ID（冪等）。
 
         `stage` 可以留空 → 依 `task_id` 查出這一棒（提示詞不帶狀態）。
+
+        `kind` 只決定兩件事：掛在 `work_id` 還是 `issue_id`、
+        以及 journal 要不要多記 `expected_version`（工單有、ISSUE 沒有）。
         """
         stage = self._stage_of_task(task_id, stage)
         if not stage:
@@ -1581,54 +2264,44 @@ class Coordinator:
                         "idempotent": True,
                         "gaps": json.loads(existing["gaps"] or "[]")}
             submission_id = store.next_id(self.conn, "submissions", "S", 6)
+            is_work = kind == "work"
             self.conn.execute(
                 "INSERT INTO submissions(id, task_id, work_id, issue_id, expected_version,"
                 " session_id, stage, payload, message_id, status, gaps, created_at, updated_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (submission_id, task_id, work_id, None, int(expected_version), session_id,
+                (submission_id, task_id, target_id if is_work else None,
+                 None if is_work else target_id, int(expected_version), session_id,
                  stage, json.dumps(payload or {}, ensure_ascii=False), message_id,
                  SUB_PENDING, "[]", store.now(), store.now()))
+            detail: Dict[str, Any] = {"task_id": task_id, "stage": stage}
+            if is_work:
+                detail["expected_version"] = expected_version
             store.journal(self.conn, "submission.create", submission_id,
-                          session_id=session_id,
-                          detail={"task_id": task_id, "stage": stage,
-                                  "expected_version": expected_version})
+                          session_id=session_id, detail=detail)
             return {"submission_id": submission_id, "status": SUB_PENDING,
                     "idempotent": False, "gaps": []}
+
+    def submit_work(self, task_id: str, work_id: str, expected_version: int,
+                    session_id: str, stage: str, payload: Dict[str, Any],
+                    message_id: str = "") -> Dict[str, Any]:
+        """session 交件（工單）。**這裡只寫 submission，不改狀態。**"""
+        return self._submit("work", task_id, work_id, expected_version, session_id,
+                            stage, payload, message_id)
 
     def submit_issue(self, task_id: str, issue_id: str, expected_version: int,
                      session_id: str, stage: str, payload: Dict[str, Any],
                      message_id: str = "") -> Dict[str, Any]:
-        stage = self._stage_of_task(task_id, stage)
-        if not stage:
-            raise ValueError("查不到 task %s 的 stage，請帶 stage 或確認 task_id" % task_id)
-        with store.tx(self.conn):
-            existing = self.conn.execute(
-                "SELECT * FROM submissions WHERE task_id = ? AND session_id = ?"
-                " AND stage = ? AND expected_version = ?",
-                (task_id, session_id, stage, int(expected_version))).fetchone()
-            if existing is not None:
-                return {"submission_id": existing["id"], "status": existing["status"],
-                        "idempotent": True,
-                        "gaps": json.loads(existing["gaps"] or "[]")}
-            submission_id = store.next_id(self.conn, "submissions", "S", 6)
-            self.conn.execute(
-                "INSERT INTO submissions(id, task_id, work_id, issue_id, expected_version,"
-                " session_id, stage, payload, message_id, status, gaps, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (submission_id, task_id, None, issue_id, int(expected_version), session_id,
-                 stage, json.dumps(payload or {}, ensure_ascii=False), message_id,
-                 SUB_PENDING, "[]", store.now(), store.now()))
-            store.journal(self.conn, "submission.create", submission_id,
-                          session_id=session_id, detail={"task_id": task_id, "stage": stage})
-            return {"submission_id": submission_id, "status": SUB_PENDING,
-                    "idempotent": False, "gaps": []}
+        """session 交件（ISSUE）。**這裡只寫 submission，不改狀態。**"""
+        return self._submit("issue", task_id, issue_id, expected_version, session_id,
+                            stage, payload, message_id)
 
     # ------------------------------------------------------------ tick
 
     def tick(self) -> Dict[str, Any]:
         """一趟協調。回傳這一趟做了什麼（給 CLI 與測試看）。"""
         report: Dict[str, Any] = {"applied": [], "stale": [], "unverified": [],
-                                  "expired": [], "rejected": [], "dispatched": [],
+                                  "expired": [], "expired_capacity": [],
+                                  "rejected": [], "dispatched": [],
                                   "deferred": [], "deferred_dispatch": [],
                                   "milestones": [], "awaiting": [],
                                   "project_reviews": [], "errors": []}
@@ -1642,6 +2315,11 @@ class Coordinator:
         # host 裡現在開著的 session，都登入 roles 表（auto-enroll）——
         # 這樣 host 裡的 Claude Code / OpenCode session 都能當執行平台用。
         self._enroll_host_sessions()
+
+        # 0-0) **席位釋放請求**：session 敲門 → 引擎問人 → 人回覆 → 引擎才動席位。
+        #      放在 auto-enroll 之後：核准時引擎會**直接綁給請求人**，
+        #      不留空位（留空會被下一拍的自動認領搶走）。
+        self._process_seat_release_requests(report)
 
         # 0) 專案啟動三段（第 2、3 段；第 1 段是人類 join 三個席位）：
         #    沒已確認需求 → 派 GRILL（釐清＋複述＋問同意），**不建工單**；
@@ -1688,6 +2366,11 @@ class Coordinator:
         self._wake_up_idle_roles(report)
         self._expire_stalled_tasks(report)
 
+        # 1d-2) **全域喚醒**：沒有任何一棒開著、但單子還沒結案、
+        # 而且所有席位都沒在動 → 喚醒所有席位（2026-12-15 使用者要求）。
+        # 排在喚醒／逾時收掉之後 → 那兩套先有機會把局面救回來。
+        self._global_wake_all_sessions(report)
+
         # 1e) **巡檢**：哪張單有問題 → 引擎自己說（journal＋報告）。
         self._run_health_check(report)
 
@@ -1697,8 +2380,48 @@ class Coordinator:
         # 2b) ISSUE 派工（PLANNER 處理 → 關聯工單 → 發起者驗證／退回）
         self._dispatch_issues(report)
 
+        # 2c) **產能諮詢**（2026-12-04 DEC-025）：席位閒著、單子卡在前置依賴
+        # → **主動敲 PLANNER 的門，讓它去問人要不要多開席位**。
+        # （光有巡檢報告不夠：journal 是給事後查的，當下沒有人看見。）
+        #
+        # **位置很重要：排在派工之後**（2026-12-04）。
+        # 這一棒會**佔住 PLANNER 的席位**（它要去問人）→ 如果排在派工前面，
+        # PLANNER 就先被諮詢棒占住 → **真正的驗收棒派不出去**。
+        # 實測（守門測試 test_dependency_and_scoped_acceptance）：
+        # 諮詢棒搶席位 → PLANNER 的 acceptance_design 棒找不到待辦。
+        # → **先派正事，產能閒置才有餘裕去問。**
+        self._dispatch_capacity_advisory(report)
+
+        # 2d) **沒人回覆的產能諮詢自己過期**（2026-12-04 DEC-025）：
+        # 諮詢棒不是「要交的活」→ 不會被逾時回收那條路徑收掉
+        # → 要自己過期，否則它會永久擋住「再問一次」。
+        self._expire_capacity_advisories(report)
+
         # 3) 里程碑檢視
+        # 3-0) **每趟都重新檢查一次里程碑還能不能段末對照**（2026-12-17 修）。
+        #
+        # 原本 `_maybe_review_milestone()` 只在「一張工單剛結案」那一刻呼叫
+        # → 那一刻若還有別的單沒結案（含**已被取代、狀態不會變**的單），
+        # 里程碑就永遠停在 `open`，之後**再沒有人回頭看它**
+        # → 段末對照棒永遠不派。
+        #
+        # live 實測 2026-12-17 07:50：MS-004 的單都做完了，
+        # 但引擎改去派了**專案審視**棒（順序反了：段末對照還沒做就談專案結案）。
+        for row in self.conn.execute(
+                "SELECT id FROM milestones WHERE state = ?", (workflow.MS_OPEN,)).fetchall():
+            self._maybe_review_milestone(row["id"])
         self._review_milestones(report)
+        # 3-0b) **段末對照還沒做 → 先前搶跑的專案審視棒要收掉**（2026-12-17 修）。
+        #
+        # 專案審視的前提是「所有單都結案了、段末對照也做完了」。
+        # 若段末對照還在進行中，先前那根專案審視棒的前提就不成立
+        # → 收掉它（跟 `_cancel_stale_project_review` 同一個道理），
+        # 段末對照做完後 `_maybe_review_project` 會重新派。
+        if self.conn.execute(
+                "SELECT COUNT(*) AS n FROM milestones WHERE state = ?",
+                (workflow.MS_REVIEWING,)).fetchone()["n"]:
+            self._cancel_project_review_task(
+                "還有里程碑在段末對照中 → 專案結案判定的前提不成立")
 
         # 3b) **專案結案檢視**（與里程碑無關）：
         #     所有單據都結案了 → 通知 PLANNER 對照產出與任務目標 → 判定結案。
@@ -1744,6 +2467,7 @@ class Coordinator:
                                       "model_id": receipt.get("model_id"),
                                       "context_id": receipt.get("context_id"),
                                       "finish": receipt.get("finish"),
+                                      "reason_detail": receipt.get("reason_detail") or "",
                                       "platform_detail": receipt.get("detail") or {}})
         if receipt is not None and not receipt.get("verified"):
             if receipt.get("permanent"):
@@ -1890,14 +2614,6 @@ class Coordinator:
                                        "detail": detail})
         report["expired"].append(submission["id"])
 
-    def _clear_awaiting_flags(self, target_id: str, is_issue: bool) -> None:
-        if is_issue:
-            self.conn.execute(
-                "UPDATE issues SET awaiting_human = 0, awaiting_reason = NULL,"
-                " updated_at = ? WHERE id = ?", (store.now(), target_id))
-        else:
-            self._clear_awaiting(target_id)
-
     # ------------------------------------------------------------ 工作單套用
 
     def _apply_work_submission(self, submission: Dict[str, Any], task: sqlite3.Row,
@@ -2040,6 +2756,9 @@ class Coordinator:
             self._create_task_for_state(work["id"], target, self.conn, bump=False)
         elif target == workflow.CLOSED:
             self._maybe_review_milestone(work.get("milestone_id"))
+        # **有進展 → 局面變了 → 全域喚醒預算歸零**（2026-12-17）。
+        # 沒有這條：一次停擺燒完 3 輪 → 之後所有新的停擺都喚不醒。
+        self._reset_global_wake_budget()
 
     # ------------------------------------------------------------ ISSUE 套用
 
@@ -2273,9 +2992,20 @@ class Coordinator:
         else:
             # **只派給現在能接單的席位**（2026-11-27 使用者裁決）：
             # 席位有人但正在忙 → 這張 ISSUE 等下一趟 tick，不塞進別人的回合。
-            assigned = self._pick_free_session(role)
+            #
+            # **歸屬鎖（2026-12-14 DEC-032）**：同一張 ISSUE 的同一棒重派時，
+            # 回到上一棒做的那個席位 → 不用讓另一席從頭再做一遍。
+            assigned, lock = self._pick_session_for_stage(role, "issue", issue_id, state)
             if assigned is None:
+                if lock == "owner_busy":
+                    self._journal_owner_lock("issue", issue_id, state,
+                                             self._owner_session("issue", issue_id, state),
+                                             "owner_busy")
                 return None
+            if lock in ("owner_used", "owner_gone"):
+                self._journal_owner_lock("issue", issue_id, state,
+                                         self._owner_session("issue", issue_id, state),
+                                         lock)
             session_id = assigned["session_id"]
             assigned_role = role
         if not session_id:
@@ -2412,6 +3142,10 @@ class Coordinator:
                 report["dispatched"].append({"issue": issue["id"], "task": task_id})
             else:
                 role = (workflow.ISSUE_STATES.get(state) or {}).get("role") or ""
+                # **歸屬鎖（DEC-032）**：仍歸屬某席位、那席位現在忙 → 等它。
+                if self._owner_lock_state("issue", issue["id"], state) == "owner_busy":
+                    self._notify_owner_locked("issue", issue["id"], state, report)
+                    continue
                 if role and role != "initiator":
                     # **席位忙 ≠ 沒人接手**（2026-11-27 使用者裁決「一張一張派」）：
                     # 忙 → 等下一趟 tick；沒人認領席位 → 才要出聲找人。
@@ -2481,9 +3215,13 @@ class Coordinator:
         try:
             result = verify(self.endpoint, submission["session_id"], message_id,
                              task["id"], dispatched_at, submitted_at, self.binary)
-        except Exception:
+        except Exception as exc:
+            # **把例外寫出來**（2026-12-04 live 實測）：舊版只寫「回執查詢失敗」
+            # → 「程式壞了」跟「平台查不到」長得一樣 → 流程靜靜卡住，
+            # 日誌裡只有 `unverified`，看不出真正原因是程式炸了。
             return {"verified": False, "reason": receipts.UNVERIFIED,
-                    "reason_detail": "回執查詢失敗"}
+                    "reason_detail": "回執查詢失敗：%s: %s"
+                                     % (type(exc).__name__, exc)}
         if isinstance(result, dict):
             result.setdefault("permanent", False)
         return result
@@ -2561,6 +3299,18 @@ class Coordinator:
             # **每一次退件都留下 LOG**（使用者規則 2026-11-24）：
             # 退件單據的完整副本、退件原因、為了哪個欄位退件、退的是誰的件。
             self._write_rejection_log(submission_id, gaps, details or [])
+        if status in (SUB_APPLIED, SUB_REJECTED, SUB_STALE):
+            # **角色有回應 → 逾時連續計數歸零**（2026-12-14 DEC-032 的安全閥）。
+            # 連續被收掉 3 次才停，是要抓「一直不交件」；
+            # 交件被退件**也是回應**（它有在做事，只是做得不對）→ 不該被算進去。
+            row = self.conn.execute(
+                "SELECT work_id, issue_id FROM submissions WHERE id = ?",
+                (submission_id,)).fetchone()
+            if row is not None:
+                if row["work_id"]:
+                    self._reset_stall_streak("work", row["work_id"])
+                elif row["issue_id"]:
+                    self._reset_stall_streak("issue", row["issue_id"])
 
     def _write_rejection_log(self, submission_id: str, gaps: List[str],
                              details: List[Dict[str, Any]]) -> None:
@@ -2757,7 +3507,8 @@ class Coordinator:
 
     def _notify_awaiting_human(self, kind: str, target_id: str, state: str,
                                 reason_code: str, count: int,
-                                report: Dict[str, Any]) -> None:
+                                report: Dict[str, Any],
+                                what: str = "被退件") -> None:
         """**引擎自己把單子停等人裁決 → 要問人，不是靜靜停住**（2026-12-01）。
 
         live 實測 17:04：W-010 因退件上限被標 `submit_rejected`，
@@ -2768,10 +3519,10 @@ class Coordinator:
         寫進訊息裡（跟 DEC-014 決策 6 同一個原則：訊息必須說清楚下一步）。
         """
         label = "工單" if kind != "issue" else "ISSUE"
-        message = ("%s %s 在 %s 被退件 %d 次，引擎已停止派工等人裁決。"
+        message = ("%s %s 在 %s %s %d 次，引擎已停止派工等人裁決。"
                    "放行指令：`python3 fbf.py --project <專案路徑> awaiting resolve"
                    " --id %s --action revise --reason \"<理由>\"`"
-                   % (label, target_id, state, count, target_id))
+                   % (label, target_id, state, what, count, target_id))
         flag = "awaiting_notified:%s:%s:%s" % (kind, target_id, state)
         with store.tx(self.conn):
             seen = self.conn.execute(
@@ -2786,10 +3537,26 @@ class Coordinator:
                                       "rejections": count, "message": message})
         report["errors"].append(message)
 
-    def _redispatch_after_rejection(self, work: Dict[str, Any], task: sqlite3.Row,
-                                    gaps: List[str], scan_id: str,
-                                    report: Dict[str, Any],
-                                    detail: str = "",
+    def _mark_awaiting_stalled(self, kind: str, target_id: str, task: sqlite3.Row,
+                               streak: int, report: Dict[str, Any]) -> None:
+        """**連續逾時收掉達上限 → 標待人裁決**（2026-12-14 DEC-032 的安全閥）。
+
+        與退件上限（`MAX_STAGE_REJECTIONS`）同一個形狀：流程轉不出去時，
+        不要無限期繞圈 —— 停下來、寫 journal、**把可執行的下一步說給人聽**。
+        """
+        table = "works" if kind == "work" else "issues"
+        state = task["stage"] or ""
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE %s SET awaiting_human = 1, awaiting_reason = ?,"
+                " updated_at = ? WHERE id = ?" % table,
+                ("stalled_limit", store.now(), target_id))
+        self._notify_awaiting_human(kind, target_id, state, "stalled_limit",
+                                     streak, report, what="被逾時收掉")
+
+    def _redispatch_stage_rejection(self, kind: str, target: Dict[str, Any],
+                                    task: sqlite3.Row, gaps: List[str], scan_id: str,
+                                    report: Dict[str, Any], detail: str = "",
                                     details: Optional[List[Dict[str, str]]] = None
                                     ) -> None:
         """退件後**重新派一棒**（同一階段、同一角色），並把缺什麼講清楚。
@@ -2799,19 +3566,55 @@ class Coordinator:
         沒有重新派工，沒有人知道要重交，工單就靜靜停在原地、沒有錯誤訊息。
 
         退件次數有上限（不允許無限繞圈）：超過就標待人處理。
+
+        工單與 ISSUE 走同一條流程，差別只有目的地：哪張表、哪句訊息、
+        以及用哪一個派工函式（`_create_task_for_state` 對
+        `_create_task_for_issue_state`）。
         """
-        count = self._rejection_count("work", work["id"], work["state"])
+        is_work = kind == "work"
+        target_id = target["id"]
+        state = target["state"]
+        count = self._rejection_count(kind, target_id, state)
         if count > MAX_STAGE_REJECTIONS:
             with store.tx(self.conn):
                 self.conn.execute(
-                    "UPDATE works SET awaiting_human = 1, awaiting_reason = ?,"
-                    " updated_at = ? WHERE id = ?",
-                    ("submit_rejected", store.now(), work["id"]))
-            report["errors"].append(
-                "工單 %s 在 %s 階段退件 %d 次，標待人處理"
-                % (work["id"], work["state"], count))
-            self._notify_awaiting_human("work", work["id"], work["state"],
-                                         "submit_rejected", count, report)
+                    "UPDATE %s SET awaiting_human = 1, awaiting_reason = ?,"
+                    " updated_at = ? WHERE id = ?"
+                    % ("works" if is_work else "issues"),
+                    ("submit_rejected", store.now(), target_id))
+                # **收掉那一棒 → 釋放席位**（2026-12-14 DEC-033）。
+                #
+                # **為什麼要收**：這張單現在**等人裁決**，不是「還在等角色交件」。
+                # 留著開著的 task 會讓那個席位看起來「手上還有單」→
+                # 依「一張一張派」，**其他單的同一個角色就都派不出去**。
+                #
+                # live 實測（2026-12-14 17:24～18:17）：W-031 的 verify 棒退件
+                # 達上限 → task 留著開著 → THINKER 席位被占住 → W-030 的 verify 棒
+                # 整整等了一小時，最後靠人裁決 + `_heal_rejected_tasks` 才自癒。
+                #
+                # **收掉不會丟失工作**：那一棒交過的內容都在正本與 rejection_log，
+                # 人裁決之後引擎會**重新派同一棒**（版本 +1，角色重讀正本再交）。
+                if task is not None and task["id"]:
+                    self.conn.execute(
+                        "UPDATE tasks SET status = 'cancelled', updated_at = ?"
+                        " WHERE id = ?", (store.now(), task["id"]))
+                    store.journal(self.conn, "task.awaiting_decision", task["id"],
+                                  session_id=task["assigned_session"],
+                                  detail={"kind": kind, "target_id": target_id,
+                                          "state": state, "rejections": count,
+                                          "reason": "submit_rejected"})
+            if is_work:
+                report["errors"].append(
+                    "工單 %s 在 %s 階段退件 %d 次，標待人處理"
+                    "（那一棒已收掉、席位已釋放；裁決後會重派同一棒）"
+                    % (target_id, state, count))
+            else:
+                report["errors"].append(
+                    "ISSUE %s 退件 %d 次，標待人處理"
+                    "（那一棒已收掉、席位已釋放；裁決後會重派同一棒）"
+                    % (target_id, count))
+            self._notify_awaiting_human(kind, target_id, state,
+                                        "submit_rejected", count, report)
             return
 
         # 舊的那一棒收掉（角色改交新的 task）
@@ -2820,11 +3623,14 @@ class Coordinator:
                 "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
                 (store.now(), task["id"]))
 
-        note = self._rejection_note(gaps, "work", detail, details)
-        task_id = self._create_task_for_state(
-            work["id"], work["state"], self.conn, bump=False, note=note)
+        note = self._rejection_note(gaps, kind, detail if is_work else "", details)
+        if is_work:
+            task_id = self._create_task_for_state(target_id, state, self.conn,
+                                                  bump=False, note=note)
+        else:
+            task_id = self._create_task_for_issue_state(target_id, state, note=note)
         if task_id:
-            report["dispatched"].append({"work": work["id"], "task": task_id,
+            report["dispatched"].append({kind: target_id, "task": task_id,
                                          "note": "rejected"})
         else:
             # **席位忙 → 這一趟派不出去 → 退件理由不能跟著消失**
@@ -2835,7 +3641,17 @@ class Coordinator:
             # → 它交出同樣的東西再被退一次 → 白繞一圈。
             # （逾時重派那一路本來就有存，見 `_redispatch_stalled_task`；
             #  **退件這一路漏了** → 兩條路徑不一致，資訊在延後中遺失。）
-            self._stash_pending_note("work", work["id"], note)
+            self._stash_pending_note(kind, target_id, note)
+
+    def _redispatch_after_rejection(self, work: Dict[str, Any], task: sqlite3.Row,
+                                    gaps: List[str], scan_id: str,
+                                    report: Dict[str, Any],
+                                    detail: str = "",
+                                    details: Optional[List[Dict[str, str]]] = None
+                                    ) -> None:
+        """工單退件後重新派一棒（流程見 `_redispatch_stage_rejection`）。"""
+        self._redispatch_stage_rejection("work", work, task, gaps, scan_id, report,
+                                         detail, details)
 
     def _redispatch_issue_after_rejection(self, issue: Dict[str, Any], task: sqlite3.Row,
                                           gaps: List[str], scan_id: str,
@@ -2843,32 +3659,8 @@ class Coordinator:
                                           details: Optional[List[Dict[str, str]]] = None
                                           ) -> None:
         """ISSUE 退件後重新派一棒（理由與工單同一套）。"""
-        count = self._rejection_count("issue", issue["id"], issue["state"])
-        if count > MAX_STAGE_REJECTIONS:
-            with store.tx(self.conn):
-                self.conn.execute(
-                    "UPDATE issues SET awaiting_human = 1, awaiting_reason = ?,"
-                    " updated_at = ? WHERE id = ?",
-                    ("submit_rejected", store.now(), issue["id"]))
-            report["errors"].append(
-                "ISSUE %s 退件 %d 次，標待人處理" % (issue["id"], count))
-            self._notify_awaiting_human("issue", issue["id"], issue["state"],
-                                         "submit_rejected", count, report)
-            return
-
-        with store.tx(self.conn):
-            self.conn.execute(
-                "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                (store.now(), task["id"]))
-        note = self._rejection_note(gaps, "issue", "", details)
-        task_id = self._create_task_for_issue_state(
-            issue["id"], issue["state"], note=note)
-        if task_id:
-            report["dispatched"].append({"issue": issue["id"], "task": task_id,
-                                         "note": "rejected"})
-        else:
-            # 同上（2026-11-30，補引擎缺口①）：派不出去 → 退件理由先存起來。
-            self._stash_pending_note("issue", issue["id"], note)
+        self._redispatch_stage_rejection("issue", issue, task, gaps, scan_id, report,
+                                         "", details)
 
     # ------------------------------------------------------------ 派工
 
@@ -2935,9 +3727,26 @@ class Coordinator:
 
         # **只派給現在能接單的席位**（2026-11-27 使用者裁決）：
         # 席位有人但正在忙 → 這張單等下一趟 tick（`_dispatch_pending` 會再來）。
-        assigned = self._pick_free_session(role)
+        #
+        # **歸屬鎖（2026-12-14 DEC-032）**：同一張單的**同一棒**重派時，
+        # 回到上一棒做的那個席位 → 它手上有前因後果（做過的檔案、踩過的坑），
+        # 不用讓另一席整包重做一遍。
+        assigned, lock = self._pick_session_for_stage(role, "work", work_id, state)
         if assigned is None:
+            if lock == "owner_busy":
+                # 歸屬席位還在、但它現在忙 → **這一棒等它**，不派給別人。
+                # （派給別人＝兩席接力重做，就是 DEC-032 記的那個病。）
+                self._journal_owner_lock("work", work_id, state,
+                                         self._owner_session("work", work_id, state),
+                                         "owner_busy")
             return None
+        if lock in ("owner_used", "owner_gone"):
+            # `owner_used`：回到原席位（這就是防重複開工的那一下）。
+            # `owner_gone`：歸屬席位已經不在（解綁／換綁）→ 鎖失效，改派別人。
+            # 這**不算**重複開工：原來那個人已經不在這台機器上了。
+            self._journal_owner_lock("work", work_id, state,
+                                     self._owner_session("work", work_id, state),
+                                     lock)
         # **延後派工的說明**：之前因為席位忙沒派出去、說明先存在正本裡
         # → 這一棒補派時要把它帶上（資訊不因為延後而遺失）。
         stashed = self._peek_pending_note(conn, "work", work_id)
@@ -3003,7 +3812,7 @@ class Coordinator:
 
     def _enqueue_outbox(self, conn: sqlite3.Connection, task_id: str, kind: str,
                         session_id: str, role: str, target_id: str, text: str) -> int:
-        if kind != "compact":
+        if kind not in ("compact", "global_wake"):
             # **收合提示詞不加收尾規則**：宿主終端那一路的 payload 是
             # **斜線指令本身**（現在只剩 `/compact`；`/clear` 已拿掉，
             # 它會清空對話、把 session 的專屬 UUID 一起清掉），
@@ -3011,6 +3820,9 @@ class Coordinator:
             # 「訊息開頭、單獨一行」才會被宿主當指令執行（官方文件：
             # a command is only recognized at the start of your message）→
             # 多一行說明，指令就失效了。
+            #
+            # **全域喚醒同理**：payload 是 `/FBF_ENGINE_MCP` 指令本身，
+            # 加任何說明都會讓它變成普通文字。
             text += "\n\n" + workflow.SESSION_IDLE_RULE
         cur = conn.execute(
             "INSERT INTO outbox(task_id, kind, recipient_session, recipient_role, target_id,"
@@ -3117,6 +3929,278 @@ class Coordinator:
             " AND COALESCE(r.superseded_by,'')='' AND NOT EXISTS"
             " (SELECT 1 FROM works w WHERE w.requirement_id=r.id"
             " AND COALESCE(w.superseded_by,'')='') ORDER BY r.id")]
+
+    # ----------------------------------------- 產能諮詢（DEC-025）
+
+    def _dispatch_capacity_advisory(self, report: Dict[str, Any]) -> None:
+        """**席位閒著 + 單子卡住 → 派一棒給 PLANNER，讓它去問人**（2026-12-04）。
+
+        **為什麼要這條**（live 實測 2026-12-04 17:56）：
+        巡檢**早就報了**「席位 PLANNER、THINKER 閒著，待做的單全都卡在前置工單
+        沒結案→ 產能白放」——但 **journal 是給事後查的，當下沒有人看見**。
+        結果：兩個席位各自閒了一個多小時，**沒有任何人問「要不要多開席位」**。
+
+        → 所以光有「量測」不夠，**要有人去敲門**。
+        這裡派的那一棒就是敲門：PLANNER 拿到提示詞 → **去問人**
+        「要不要多開一個 WORKER 席位／要不要放寬 depends_on／要不要開不依賴前置的單」
+        → 用 `fbflow_report_capacity` 回報人的決定 → 引擎才執行。
+
+        **守衛（不靠提示詞自覺）**：
+        - 已有 pending 的諮詢 → 不重派（人只該收到一個問題）。
+        - 沒有閒置席位、或沒有卡住的單 → 不派（沒有要問的）。
+        - 上一張諮詢剛被回覆過（冷卻期內）→ 不派（同一個問題不要反覆問）。
+        - PLANNER 席位沒有空閒的 → 等下一輪（它自己正忙著）。
+
+        **這裡不做「多開席位」**：那是**人的決定**，引擎只負責問。
+        """
+        # 已經有一張在等人回覆 → 不再問第二次。
+        if self.conn.execute(
+                "SELECT COUNT(*) AS n FROM capacity_advisories WHERE status = 'pending'"
+        ).fetchone()["n"]:
+            return
+        idle_roles = self._idle_roles()
+        if not idle_roles:
+            return
+        blocked = self._blocked_by_dependencies()
+        if not blocked:
+            return
+        # **冷卻**：剛回覆過的（尤其人說「不要」）不要馬上再問同一個問題。
+        last = self.conn.execute(
+            "SELECT decided_at FROM capacity_advisories"
+            " WHERE status = 'answered' ORDER BY id DESC LIMIT 1").fetchone()
+        if last and last["decided_at"]:
+            if _age_minutes(last["decided_at"]) < CAPACITY_COOLDOWN_MINUTES:
+                return
+        assigned = self._pick_free_session("PLANNER")
+        if assigned is None:
+            return  # PLANNER 沒席位、或正在忙 → 下一輪再試
+        # **PLANNER 自己也不能有待辦**（2026-12-04）。
+        #
+        # **為什麼**：這一棒會**佔住 PLANNER 的席位**（它要去問人）→
+        # 如果 PLANNER 手上本來就有一張單等著做，佔住它的結果是
+        # **那一張單永遠派不出去**。
+        # 實測（守門測試 test_dependency_and_scoped_acceptance）：
+        # 諮詢棒搶在前面 → PLANNER 的 acceptance_design 棒找不到待辦 → 流程卡住。
+        #
+        # → **先派正事，產能閒置才有餘裕去問。**
+        if not self._seat_is_idle("PLANNER", assigned["session_id"]):
+            return
+        question = ("席位 %s 閒著，但待做的單（%s）全都卡在前置工單沒結案"
+                    "→ 沒有能並行做的單，產能白放。要不要多開席位？"
+                    % ("、".join(idle_roles), "、".join(blocked[:8])))
+        with store.tx(self.conn):
+            task_id = store.next_id(self.conn, "tasks", "T", 6)
+            advisory_id = store.next_id(self.conn, "capacity_advisories", "CA", 3)
+            self.conn.execute(
+                "INSERT INTO tasks(id, work_id, issue_id, milestone_id, stage,"
+                " assigned_session, assigned_role, status, created_at, updated_at)"
+                " VALUES (?,?,NULL,NULL,?,?,?, 'open', ?, ?)",
+                (task_id, None, workflow.STAGE_CAPACITY,
+                 assigned["session_id"], "PLANNER", store.now(), store.now()))
+            self.conn.execute(
+                "INSERT INTO capacity_advisories(id, task_id, idle_roles, blocked_works,"
+                " question, status, created_at, updated_at)"
+                " VALUES (?,?,?,?,?, 'pending', ?, ?)",
+                (advisory_id, task_id, json.dumps(idle_roles), json.dumps(blocked),
+                 question, store.now(), store.now()))
+            text = prompts.render_capacity_prompt(task_id, advisory_id, self.root,
+                                                   idle_roles, blocked, question)
+            self._enqueue_outbox(self.conn, task_id, "dispatch",
+                                 assigned["session_id"], "PLANNER", advisory_id, text)
+            store.journal(self.conn, "capacity.advisory", advisory_id,
+                          session_id=assigned["session_id"],
+                          detail={"task_id": task_id, "idle_roles": idle_roles,
+                                  "blocked_works": blocked, "question": question})
+        report["dispatched"].append({"capacity_advisory": advisory_id, "task": task_id})
+
+    def capacity_advisories(self, status: str = "") -> List[Dict[str, Any]]:
+        """**產能諮詢的紀錄**（2026-12-04 DEC-025）。
+
+        給人看「現在有沒有人在問產能的事、等誰回覆」用的
+        （避免問題送出去沒有人看見——那正是這條路徑要修的洞）。
+        """
+        sql = "SELECT * FROM capacity_advisories"
+        args: List[Any] = []
+        if status:
+            sql += " WHERE status = ?"
+            args.append(status)
+        rows = self.conn.execute(sql + " ORDER BY id", args).fetchall()
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["idle_roles"] = json.loads(item.get("idle_roles") or "[]")
+            item["blocked_works"] = json.loads(item.get("blocked_works") or "[]")
+            result.append(item)
+        return result
+
+    def _expire_capacity_advisories(self, report: Dict[str, Any]) -> None:
+        """**沒人回覆的產能諮詢自己過期**（2026-12-04 DEC-025）。
+
+        **為什麼需要**：諮詢棒是「敲門」，**不會**用 `fbflow_report_work` 交件
+        → 在逾時回收那條路徑上它必然看起來像「不回應」。
+        但它也不能永遠 pending：**有一張 pending，引擎就不會再問第二次**
+        → 問題會被這張沒人管的諮詢**永久擋住**。
+
+        → 所以它自己過期：過期後（且冷卻期也過了）引擎才會再問一次。
+
+        **為什麼不是「一直等」**：人被問過一次就忘了（很常見）→ 一直等下去
+        等於這個問題永遠沒被解決。過期重問，比卡死好。
+        """
+        rows = self.conn.execute(
+            "SELECT id, task_id, created_at FROM capacity_advisories"
+            " WHERE status = 'pending'").fetchall()
+        for row in rows:
+            if _age_minutes(row["created_at"]) < CAPACITY_ADVISORY_EXPIRE_MINUTES:
+                continue
+            with store.tx(self.conn):
+                self.conn.execute(
+                    "UPDATE capacity_advisories SET status='expired', updated_at=?"
+                    " WHERE id=?", (store.now(), row["id"]))
+                if row["task_id"]:
+                    self.conn.execute(
+                        "UPDATE tasks SET status='cancelled', updated_at=?"
+                        " WHERE id=? AND status='open'",
+                        (store.now(), row["task_id"]))
+                store.journal(self.conn, "capacity.expired", row["id"],
+                              detail={"task_id": row["task_id"] or "",
+                                      "reason": "沒有人回覆產能諮詢"})
+            report["expired_capacity"].append(row["id"])
+
+    def report_capacity(self, task_id: str, session_id: str, decision: str,
+                             note: str = "") -> Dict[str, Any]:
+        """**PLANNER 回報人的決定**（人問過了、答案回來了）。
+
+        `decision` 是人（透過 PLANNER）的答案：
+        - `add_seats`：要加席位（`note` 寫明加哪個角色、幾個，例如「WORKER ×1」）。
+        - `keep_as_is`：不加，照現況走（**最常見的答案**——人可能覺得產能夠用）。
+        - `open_parallel_work`：要 PLANNER 另外開一張**不依賴前置**的單。
+        - `relax_dependency`：要**放寬 depends_on 語意**（spec 變更 → 人的裁決）。
+
+        **這裡只做「加席位」**：放寬 spec 與開新單都是 PLANNER／人的判斷，
+        引擎把它記下來（journal）讓人看得見，但不自己動 spec。
+        """
+        decision = str(decision or "").strip()
+        if decision not in CAPACITY_DECISIONS:
+            raise ValueError("decision 必須是：" + "／".join(sorted(CAPACITY_DECISIONS)))
+        # **先驗證、後消耗**（2026-12-04）。
+        #
+        # **為什麼**：諮詢是**一次性的機會**——回覆之後它就 answered，
+        # 引擎要等冷卻期才會再問一次。
+        # 如果先標成 answered 才發現「note 寫不清要加哪個角色」，
+        # **這次機會就被白白消耗掉了**，人明明答了，引擎卻當成沒答。
+        # → 所以：**先確認這次回覆能不能執行**，不行就**原地退回**，
+        # 讓 PLANNER 問清楚再回一次。
+        if decision == "add_seats":
+            role, count = _parse_seat_request(note)
+            if not role:
+                raise ValueError(
+                    "要加席位的話，note 必須寫清楚加哪個角色、幾個"
+                    "（例如「WORKER ×1」）——這次回覆沒有消耗掉，"
+                    "請問清楚再回一次")
+        with store.tx(self.conn):
+            task = self.conn.execute(
+                "SELECT * FROM tasks WHERE id=? AND stage=? AND assigned_session=?",
+                (task_id, workflow.STAGE_CAPACITY, session_id)).fetchone()
+            if task is None:
+                raise ValueError("找不到這個 session 的產能諮詢任務")
+            # **過期 ≠ 有人回覆過**（2026-12-05 使用者裁決）。
+            #
+            # 舊版只查 `status='pending'` → 查不到就一律說「已經有人回覆過了」。
+            # live 實測（2026-12-04 23:55）：PLANNER 用 `fbflow_report_capacity`
+            # 回報人的答案（keep_as_is），引擎卻回「這張產能諮詢已經有人回覆過了」
+            # ——但**根本沒有人回覆過**，那張 advisory 是 `expired`（兩小時沒人理）。
+            # → PLANNER 因此誤判「這筆結掉了」，人的決定**沒有留下任何紀錄**。
+            #
+            # 現在**照實際狀態分開講**：
+            # - `answered` → 真的有人回覆過了。
+            # - `expired`  → 沒有人回覆過，只是**過期**；而且**不准補報**
+            #   （過期的單子不開放補報：引擎會在冷卻期後重新發起一張新的）。
+            advisory = self.conn.execute(
+                "SELECT * FROM capacity_advisories WHERE task_id=?"
+                " ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+            if advisory is None:
+                raise ValueError("找不到這張產能諮詢")
+            if advisory["status"] == "answered":
+                raise ValueError(
+                    "這張產能諮詢已經有人回覆過了（決策：%s）"
+                    % (advisory["decision"] or "（沒寫）"))
+            if advisory["status"] == "expired":
+                raise ValueError(
+                    "這張產能諮詢已經**過期**——它沒有被回覆過（過期不等於有人回覆）。"
+                    "過期的單子不開放補報——引擎會在冷卻期過後重新發起一張新的，"
+                    "請在那張新的上面回報。")
+            if advisory["status"] != "pending":
+                raise ValueError("這張產能諮詢現在是 %s，不能回報"
+                                % (advisory["status"] or "（不明）"))
+            self.conn.execute(
+                "UPDATE capacity_advisories SET status='answered', decision=?,"
+                " decision_note=?, decided_at=?, updated_at=? WHERE id=?",
+                (decision, str(note or ""), store.now(), store.now(), advisory["id"]))
+            self.conn.execute(
+                "UPDATE tasks SET status='done', updated_at=? WHERE id=?",
+                (store.now(), task_id))
+            store.journal(self.conn, "capacity.decision", advisory["id"],
+                          session_id=session_id,
+                          detail={"decision": decision, "note": str(note or ""),
+                                  "idle_roles": json.loads(advisory["idle_roles"] or "[]"),
+                                  "blocked_works": json.loads(advisory["blocked_works"] or "[]")})
+        result = self._apply_capacity_decision(advisory["id"], decision, str(note or ""))
+        return result
+
+    def _apply_capacity_decision(self, advisory_id: str, decision: str,
+                                  note: str) -> Dict[str, Any]:
+        """**照人的決定做事**（`add_seats` → 建立空席位）。
+
+        **為什麼引擎可以直接建席位**：席位本來就**該由人建**
+        （`fbf.py role add` 的註解寫得很清楚），而**人已經明確說了要加**——
+        這裡只是把那個決定**落地**，不是引擎自己決定要不要加人。
+        建立的席位**沒有綁定任何 session** → 仍然要有人（或 session 的
+        `fbflow_register`）去認領它。
+        """
+        created: List[str] = []
+        if decision == "add_seats":
+            role, count = _parse_seat_request(note)
+            if not role:
+                raise ValueError(
+                    "要加席位的話，note 必須寫清楚加哪個角色、幾個"
+                    "（例如「WORKER ×1」）")
+            with store.tx(self.conn):
+                for _ in range(max(1, count)):
+                    short_name = self._next_free_short_name(role)
+                    self.conn.execute(
+                        "INSERT INTO roles(role, short_name, session_id, agent, status,"
+                        " project_code, workdir, created_at, updated_at)"
+                        " VALUES (?,?,NULL,?, 'active', ?, '', ?, ?)",
+                        (role, short_name, "opencode",
+                         store.get_setting(self.conn, "project_code", ""),
+                         store.now(), store.now()))
+                    store.journal(self.conn, "role.slot", "%s/%s" % (role, short_name),
+                                  actor="capacity.advisory",
+                                  detail={"advisory_id": advisory_id})
+                    created.append("%s/%s" % (role, short_name))
+        return {"advisory_id": advisory_id, "decision": decision,
+                "created_seats": created,
+                "note": ("已建立空席位 %s（還沒有人認領；要有 session 呼叫 "
+                         "fbflow_register 認領才會開工）" % "、".join(created)
+                         if created else
+                         "已記錄你的決定；引擎不動 spec、不自己開新單。")}
+
+    def _next_free_short_name(self, role: str) -> str:
+        """**這個角色下一個沒被占用的簡稱**（W1、W2、W3…）。
+
+        **前綴取自角色**（WORKER→W、PLANNER→P、THINKER→T）——
+        跟人建立席位時的習慣一致（`fbf.py role add --role WORKER --short-name W1`）。
+
+        已存在的簡稱（含已釋放、還開著的）都不重複 → 席位編號一路累加，
+        不會出現「W1 釋放後又冒出另一個 W1」。
+        """
+        prefix = {"WORKER": "W", "PLANNER": "P", "THINKER": "T"}.get(role, "X")
+        used = {str(row["short_name"]) for row in self.conn.execute(
+            "SELECT short_name FROM roles WHERE role = ?", (role,)).fetchall()}
+        index = 1
+        while ("%s%d" % (prefix, index)) in used:
+            index += 1
+        return "%s%d" % (prefix, index)
 
     def complete_decompose(self, task_id: str, session_id: str) -> None:
         with store.tx(self.conn):
@@ -3347,7 +4431,18 @@ class Coordinator:
             #
             # → 起算點取「最晚的那個前置結案時間」與「最後一次提交／最後更新」
             #   之中**最新**的那個 → 剛解除封鎖的單不會被誤報成停滯。
-            floor = row["last_sub"] or row["updated_at"] or row["created_at"]
+            #
+            # **2026-12-05 修掉「取錯值」的 bug**：舊版寫成
+            # `floor = last_sub or updated_at or created_at`
+            # —— `or` 取的是**第一個非空**，也就是**最舊**的那個
+            # （與上面註解寫的「最新」**正好相反**）。
+            # live 實測（PRJ-M3MRFT）：W-006 在 21:59 交過件（last_sub）、
+            # 07:51 才被重新派棒（updated_at）→ 舊版取 21:59 →
+            # 報「停在 adjudicate 已 **597 分鐘**沒有任何提交」，
+            # 真相是那一棒**才剛派出去 4 分鐘**（人根本沒來得及做）。
+            # → 改成**取最新**（max）。
+            floor = max(row["last_sub"] or "", row["updated_at"] or "",
+                        row["created_at"] or "")
             for dep_closed in self._predecessor_close_times(row["depends_on"]):
                 if dep_closed > (floor or ""):
                     floor = dep_closed
@@ -3515,23 +4610,6 @@ class Coordinator:
 
     # ------------------------------------- 席位閒著、單卻都卡在前置依賴
 
-    def _works_blocked_for_role(self, role: str) -> List[str]:
-        """「等這個角色、但現在誰都接不到」的工單（前置沒結案）。
-
-        這些單**不是**沒人要做，是被 `depends_on` 鎖住 → **不能並行**。
-        """
-        blocked: List[str] = []
-        for row in self.conn.execute(
-                "SELECT id, state, depends_on FROM works WHERE state <> ?"
-                " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0",
-                (workflow.CLOSED,)).fetchall():
-            if self._role_of_work(row["state"]) != role:
-                continue
-            if not self._waiting_predecessors(row["id"], row["depends_on"]):
-                continue
-            blocked.append(str(row["id"]))
-        return blocked
-
     def _seat_blocked_problems(self) -> List[Dict[str, Any]]:
         """**席位閒著、但所有待做的單都卡在前置依賴上 → 問人**（2026-12-01）。
 
@@ -3565,13 +4643,7 @@ class Coordinator:
                       and self._seat_is_idle(seat["role"], seat["session_id"])]
         if not idle_roles:
             return []
-        blocked: List[str] = []
-        for row in self.conn.execute(
-                "SELECT id, state, depends_on FROM works WHERE state <> ?"
-                " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0",
-                (workflow.CLOSED,)).fetchall():
-            if self._waiting_predecessors(row["id"], row["depends_on"]):
-                blocked.append(str(row["id"]))
+        blocked = self._blocked_by_dependencies()
         if not blocked:
             # 真的沒單可做 → 等新單，不是問題。
             return []
@@ -3586,6 +4658,39 @@ class Coordinator:
             "idle_roles": idle_roles,
             "blocked_works": blocked,
             "age_minutes": 0}]
+
+    def _blocked_by_dependencies(self) -> List[str]:
+        """**卡在前置依賴上、所以誰都接不到的工單**（2026-12-04 DEC-025）。
+
+        **為什麼要抽成共用**：巡檢（`_seat_blocked_problems`）要報它，
+        產能諮詢（`_dispatch_capacity_advisory`）也要拿它當「被卡的單」清單。
+        兩邊**必須用同一套判準** → 否則會出現「巡檢說卡住、但諮詢說沒卡住」
+        這種自相矛盾（live 實測 2026-12-04 17:56：兩邊讀的是同一件事）。
+
+        判準：前置工單還沒結案 → 這張單現在誰都接不到
+        （與 `_dispatch_pending` 的 depends_on 判斷同義）。
+        """
+        blocked: List[str] = []
+        for row in self.conn.execute(
+                "SELECT id, state, depends_on FROM works WHERE state <> ?"
+                " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0",
+                (workflow.CLOSED,)).fetchall():
+            if self._waiting_predecessors(row["id"], row["depends_on"]):
+                blocked.append(str(row["id"]))
+        return blocked
+
+    def _idle_roles(self) -> List[str]:
+        """**現在真的閒著（手上沒有可接的單）的席位角色**（2026-12-04 DEC-025）。
+
+        與 `_seat_blocked_problems` 用同一套判準（`_seat_is_idle`）。
+        """
+        seats = self.conn.execute(
+            "SELECT role, session_id FROM roles"
+            " WHERE status = 'active' AND session_id IS NOT NULL"
+            " AND session_id <> ''").fetchall()
+        return [seat["role"] for seat in seats
+                if seat["role"] and seat["session_id"]
+                and self._seat_is_idle(seat["role"], seat["session_id"])]
 
     # --------------------------------- 契約先行（DUMMY）缺一致性比對
 
@@ -3678,6 +4783,32 @@ class Coordinator:
                 "SELECT MAX(ts) AS t FROM journal WHERE op = 'post_close.answered'"
                 " AND target_id = ?", (target_id,)).fetchone()
         return (row["t"] or "") if row else ""
+
+    def _stall_streak(self, kind: str, target_id: str) -> int:
+        """這張單**連續**被逾時收掉幾次（自上次成功交件或人工放行之後算起）。
+
+        為什麼要另外記一個連續計數（DEC-032 的安全閥）：
+        `journal` 裡的 stalled 紀錄是永久的，靠它算「自上次交件後幾次」，
+        人工放行之後**不會歸零** → 放行完馬上又被同一個門檻絆住。
+        所以另外記一個可重置的連續計數：交件成功重置、人工放行重置。
+        """
+        row = self.conn.execute(
+            "SELECT value FROM counters WHERE name = ?",
+            ("stall_streak:%s:%s" % (kind, target_id),)).fetchone()
+        return int(row["value"]) if row else 0
+
+    def _bump_stall_streak(self, kind: str, target_id: str) -> int:
+        name = "stall_streak:%s:%s" % (kind, target_id)
+        with store.tx(self.conn):
+            self.conn.execute(
+                "INSERT INTO counters(name, value) VALUES (?, 1)"
+                " ON CONFLICT(name) DO UPDATE SET value = value + 1", (name,))
+        return self._stall_streak(kind, target_id)
+
+    def _reset_stall_streak(self, kind: str, target_id: str) -> None:
+        with store.tx(self.conn):
+            self.conn.execute("UPDATE counters SET value = 0 WHERE name = ?",
+                              ("stall_streak:%s:%s" % (kind, target_id),))
 
     def _stalls_since_last_report(self, kind: str, target_id: str) -> Tuple[int, str]:
         """這張單**自上次交件之後**被「逾時收掉重派」了幾次（以及最後一次的時間）。"""
@@ -3861,6 +4992,11 @@ class Coordinator:
                 report["dispatched"].append({"work": work["id"], "task": task_id})
             else:
                 role = (workflow.WORK_STATES.get(stage) or {}).get("role") or ""
+                # **歸屬鎖（DEC-032）**：這張單仍歸屬某席位、那席位現在忙 →
+                # **等它**，不是「沒人接手」（別去叫人多開一個 session）。
+                if self._owner_lock_state("work", work["id"], stage) == "owner_busy":
+                    self._notify_owner_locked("work", work["id"], stage, report)
+                    continue
                 # **分兩種情形**（2026-11-27 使用者裁決「一張一張派」）：
                 # - `busy`：席位有人，但正在忙 → **不用找人**，等下一趟 tick。
                 # - `no_seat`：根本沒人認領席位 → **要出聲**，沒有人知道要開 session。
@@ -3912,6 +5048,30 @@ class Coordinator:
         self.conn.execute("INSERT INTO counters(name, value) VALUES (?, ?)"
                           " ON CONFLICT(name) DO UPDATE SET value = excluded.value",
                           (name, int(value)))
+
+    def _reset_global_wake_budget(self) -> None:
+        """**把全域喚醒的輪數預算歸零**（2026-12-17 修 live 永久靜默）。
+
+        **原本的 bug**：輪數計數器 `global_wake_rounds` 一旦用滿 3 輪，
+        **永遠不會再重設** → 那一次停擺之後，引擎再也無法用全域喚醒救場，
+        之後任何新的停擺都會安靜死去（live 實測 2026-12-17 03:53 之後）。
+
+        **什麼時候該歸零**：**局面變了**就該給新的預算。
+        - 開了新工單 → 新的局面（要人做新的事）；
+        - 有工單往前推進（套用了一份交件）→ 有進展，之前的停擺已不同。
+
+        這不是放寬門檻：洗版防線（GLOBAL_WAKE_REPEAT_SECONDS 30 分鐘間隔、
+        每輪最多送一次）**照舊**；歸零只是讓「上一個局面的 3 輪」不會
+        連坐「下一個局面」。
+        """
+        if not self._counter_value("global_wake_rounds"):
+            return
+        with store.tx(self.conn):
+            self._counter_set("global_wake_rounds", 0)
+            # 「用完了」那條留痕旗標也要一起清 → 否則下次用完又不會寫 journal。
+            self._counter_set("global_wake_exhausted_logged", 0)
+            store.journal(self.conn, "global_wake.budget_reset", "",
+                          detail={"reason": "局面變了（新工單／有進展）→ 喚醒預算歸零"})
 
     # ------------------------------------------------------------ 宿主活動
 
@@ -4238,7 +5398,8 @@ class Coordinator:
             return False
         inflight = self.conn.execute(
             "SELECT COUNT(*) AS n FROM tasks WHERE assigned_session = ?"
-            " AND status = 'open'", (session_id,)).fetchone()["n"]
+            " AND status = 'open' AND stage <> ?", (session_id, workflow.STAGE_CAPACITY)
+        ).fetchone()["n"]
         if inflight:
             return False
         for row in self.conn.execute(
@@ -4306,6 +5467,196 @@ class Coordinator:
             other = self.conn.execute(sql, params).fetchone()
             stamps.append(other["ts"] or "")
         return max(stamps)
+
+    # ------------------------------------------------------------ 全域喚醒
+
+    def _seat_is_quiet(self, seat: Dict[str, Any], now: float,
+                       host_sessions: List[Dict[str, Any]]) -> Tuple[bool, str]:
+        """**這個席位現在「沒在動」嗎？**（全域喚醒用）
+
+        回傳 `(是不是沒在動, 原因)`。**只有 `True` 才能算沒在動**。
+
+        判「有在動」的來源（保守優先，寧可少喚醒）：
+
+        1. **宿主 presence 說 busy** → 有人正在跑 → 不算沒在動。
+        2. **宿主活動判型是活著的**（等模型／跑工具／收合）→ 不算沒在動。
+        3. 引擎側的活動基準（journal／outbox／task）離現在太近 → 不算沒在動。
+
+        **查不到（unknown）→ 門檻加倍**：Claude 席位的 transcript 常常讀不到，
+        這時寧可晚點喚醒，也不要誤判成「沒在動」而吵醒所有人。
+        """
+        session_id = seat["session_id"] or ""
+        presence = hostterm.presence_of_handle(host_sessions, session_id)
+        if presence == hostterm.BUSY:
+            return False, "busy"
+        activity = self._host_activity(session_id)
+        state = str(activity.get("state") or hostact.STATE_UNKNOWN)
+        if hostact.is_alive(state):
+            return False, state
+        baseline = self._activity_baseline(
+            self._session_last_activity(session_id), activity)
+        if not baseline:
+            # **完全沒有活動基準** → 不知道它閒置多久 → 不喚醒（不猜）。
+            return False, "no-baseline"
+        threshold = GLOBAL_WAKE_IDLE_SECONDS
+        if state == hostact.STATE_UNKNOWN or presence == hostterm.UNKNOWN:
+            threshold *= UNKNOWN_ACTIVITY_MULTIPLIER
+        if now - baseline < threshold:
+            return False, "recent"
+        return True, "idle"
+
+    def _global_wake_command_ready(self, seat: Dict[str, Any]) -> bool:
+        """**這個席位的宿主認得 `/FBF_ENGINE_MCP` 嗎？**
+
+        認不得就不送——送過去只是一行普通文字，那是噪音，不是喚醒。
+
+        - Claude Code：使用者層級 `~/.claude/commands/FBF_ENGINE_MCP.md`。
+        - OpenCode：`~/.config/opencode/command/FBF_ENGINE_MCP.md`。
+        - 認不出來的宿主 → 兩個地方都看。
+        """
+        agent = (seat["agent"] or "").lower()
+        if agent == "claude":
+            return claude_command.command_exists()
+        if agent == "opencode":
+            target = os.path.join(opencode_command.command_dir(paths.config_path()),
+                                  opencode_command.COMMAND_FILENAME)
+            return os.path.isfile(target)
+        if claude_command.command_exists():
+            return True
+        target = os.path.join(opencode_command.command_dir(paths.config_path()),
+                              opencode_command.COMMAND_FILENAME)
+        return os.path.isfile(target)
+
+    def _unfinished_scope(self) -> Tuple[int, int]:
+        """**還沒結案的東西有幾件？**（全域喚醒用）
+
+        回傳 `(session 還能動的件數, 只能等人裁決的件數)`。
+
+        算進去的層級：
+
+        - **工單**：狀態不是 `closed`。`awaiting_human = 1` → 只能等人。
+        - **專案審查**：`project_reviews.state` 不是 `closed`。
+          `reviewing` → 還能動；`awaiting_human` → 只能等人。
+
+        **為什麼要把「等人裁決」分開**：session 動不了的事不該用喚醒去推——
+        只有人能做 → 喚醒只會讓 session 醒來說「我在等」→ 那是噪音，
+        而且會燒 token。這跟「停擺」是兩件事。
+
+        專案輪次（`project_codes`）**不單獨算**：那一輪還開著是背景，
+        真正還能動的是「工單」與「專案審查」。
+        """
+        actionable = 0
+        waiting = 0
+        for row in self.conn.execute(
+                "SELECT awaiting_human FROM works WHERE state <> 'closed'"
+                " AND COALESCE(superseded_by, '') = ''"):
+            if int(row["awaiting_human"] or 0):
+                waiting += 1
+            else:
+                actionable += 1
+        for row in self.conn.execute(
+                "SELECT state FROM project_reviews WHERE state <> 'closed'"):
+            if str(row["state"] or "") == "awaiting_human":
+                waiting += 1
+            else:
+                actionable += 1
+        return actionable, waiting
+
+    def _global_wake_all_sessions(self, report: Dict[str, Any]) -> None:
+        """**所有席位都沒在動、單子還沒結案 → 喚醒所有人**（2026-12-15 使用者要求）。
+
+        ## 補的是哪個洞
+
+        單棒喚醒（`_wake_up_idle_roles`）只在「**有一棒開著**」時才推一把。
+        如果所有棒都交完了、單子卻卡在某個狀態（例如 `adjudicate` 等 owner 派工），
+        就**沒有任何一棒存在** → 單棒喚醒機制完全看不到這個洞 →
+        整個系統靜靜停住，而且沒有任何錯誤訊息。
+
+        ## 觸發條件（全部成立才送）
+
+        1. **還沒結案**：有工單的狀態不是 `closed`。
+        2. **沒有任何開著的棒**：有開著的棒 → 單棒喚醒機制更精準，由它負責
+           （避免同一個角色被兩套機制重複打擾）。
+        3. **所有席位都沒在動**：每一個席位都判定為閒置
+           （`busy`／等模型／跑工具 → 都不算沒在動）。
+        4. **洗版防線**：距上次全域喚醒夠久，而且總輪數還沒用完。
+
+        ## 送出的是什麼
+
+        **斜線指令本身**（`/FBF_ENGINE_MCP`）→ 走逐字輸入，
+        沒有 agent 回覆可等 → 不做回執核對（跟收合同一套做法）。
+        指令檔不存在 → 不送（送出去只是普通文字）。
+        """
+        now = time.time()
+        actionable, waiting = self._unfinished_scope()
+        if not actionable:
+            # **剩下的事全都在等人裁決 → 不喚醒**：session 動不了，
+            # 只有人能動 → 喚醒只是燒 token（這是「等裁決」不是「停擺」）。
+            return
+        open_tasks = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").fetchone()["n"]
+        if int(open_tasks or 0):
+            # **有棒開著 → 單棒喚醒機制負責**，這裡不插嘴。
+            return
+        seats = self.conn.execute(
+            "SELECT session_id, role, agent FROM roles WHERE status = 'active'"
+            " AND session_id IS NOT NULL AND session_id <> ''").fetchall()
+        if not seats:
+            return
+        host_sessions = self._host_sessions()
+        for seat in seats:
+            quiet, why = self._seat_is_quiet(dict(seat), now, host_sessions)
+            if not quiet:
+                report["global_wake"] = {"state": "skipped", "reason": why,
+                                         "session": seat["session_id"] or ""}
+                return
+        rounds = self._counter_value("global_wake_rounds")
+        if rounds >= GLOBAL_WAKE_MAX_ROUNDS:
+            report["global_wake"] = {"state": "exhausted", "rounds": rounds}
+            # **只留痕一次**：輪數用完之後每趟 tick 都會走到這裡 →
+            # 每趟都寫 journal 就變成洗版。用計數器當「已經講過了」的旗標。
+            if not self._counter_value("global_wake_exhausted_logged"):
+                with store.tx(self.conn):
+                    self._counter_set("global_wake_exhausted_logged", 1)
+                    store.journal(self.conn, "global_wake.exhausted", "",
+                                  detail={"rounds": rounds, "max": GLOBAL_WAKE_MAX_ROUNDS,
+                                          "message": "全域喚醒已用完 %d 輪，引擎不再送；"
+                                                     "請人檢查席位或模型端" % rounds})
+            return
+        last = self._counter_value("global_wake_at")
+        if last and now - float(last) < GLOBAL_WAKE_REPEAT_SECONDS:
+            return
+        targets = []
+        skipped = []
+        for seat in seats:
+            if self._global_wake_command_ready(dict(seat)):
+                targets.append(seat)
+            else:
+                skipped.append({"session": seat["session_id"] or "",
+                                "role": seat["role"] or "",
+                                "reason": "宿主沒有 /%s 指令檔" % opencode_command.COMMAND_NAME})
+        if not targets:
+            report["global_wake"] = {"state": "no-command", "skipped": skipped}
+            return
+        anchor_base = "%s:%d" % (GLOBAL_WAKE_COMMAND, rounds)
+        with store.tx(self.conn):
+            self._counter_set("global_wake_rounds", rounds + 1)
+            self._counter_set("global_wake_at", int(now))
+            for seat in targets:
+                session_id = seat["session_id"] or ""
+                anchor = "GW%s" % hashlib.sha1(
+                    ("%s:%s" % (session_id, anchor_base)).encode("utf-8")).hexdigest()[:12]
+                self._enqueue_outbox(self.conn, anchor, "global_wake", session_id,
+                                     seat["role"] or "", session_id,
+                                     GLOBAL_WAKE_COMMAND)
+            store.journal(self.conn, "global_wake.request", "",
+                          detail={"command": GLOBAL_WAKE_COMMAND, "round": rounds + 1,
+                                  "sessions": [s["session_id"] or "" for s in targets],
+                                  "skipped": skipped,
+                                  "actionable": actionable, "waiting": waiting})
+        report["global_wake"] = {"state": "sent", "round": rounds + 1,
+                                 "sessions": [s["session_id"] or "" for s in targets],
+                                 "skipped": skipped}
 
     def _nudge_compact(self, report: Dict[str, Any]) -> None:
         """**session 沒有工作可以做 → 叫它收合上下文（/compact）。**
@@ -4467,6 +5818,17 @@ class Coordinator:
             if not tasks:
                 continue
             task = tasks[0]
+            # **產能諮詢棒不是「一張要做的單」**（2026-12-04 DEC-025）。
+            #
+            # **為什麼要排除**：這一棒是「敲門問人」，不是「角色要交的活」→
+            # 角色**不會**用 `fbflow_report_work` 交件 → 它在這條路徑上
+            # 必然看起來像「不回應」→ 會被收掉。
+            # 而收掉之後，諮詢紀錄仍是 pending → **引擎再也不會問第二次**
+            # （有一張 pending 就停）→ **那個產能問題永遠卡住**。
+            #
+            # → 讓它自己過期（`_expire_capacity_advisories`），不要用這條路徑收。
+            if task["stage"] == workflow.STAGE_CAPACITY:
+                continue
             # 等人裁決的單子不動（那不是「忘了回應」）。
             if task["work_id"]:
                 work = workflow.load_work(self.conn, task["work_id"])
@@ -4521,13 +5883,27 @@ class Coordinator:
             if idle < limit:
                 continue
             minutes = int(idle // 60)
+            kind, target_id = target_kind_of(task)
+            streak = 0
+            if kind in ("work", "issue"):
+                streak = self._bump_stall_streak(kind, target_id)
             with store.tx(self.conn):
                 self.conn.execute(
                     "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
                     (store.now(), task["id"]))
                 store.journal(self.conn, "task.stalled", task["id"],
                               session_id=task["assigned_session"],
-                              detail={"role": role, "idle_minutes": minutes})
+                              detail={"role": role, "idle_minutes": minutes,
+                                      "stall_streak": streak})
+            if streak >= STALLED_REDISPATCH_LIMIT:
+                # **安全閥（2026-12-14 DEC-032）**：這張單連續被逾時收掉 N 次 →
+                # 引擎**不再自動重派**，標待人裁決（走人工出口）。
+                #
+                # 為什麼一定要有：歸屬鎖會把重派**送回原席位**，
+                # 壞掉的 session（context locked）就會一直吃到自己派給自己的單，
+                # 單子原地打轉、既不前進也沒有人知道 → 必須有人喊停。
+                self._mark_awaiting_stalled(kind, target_id, task, streak, report)
+                continue
             note = ("【逾時】這一棒派了 %d 分鐘都沒交件（角色 %s 沒有動靜），"
                     "引擎把它收掉、重新派一棒。請用上面的 task_id 重新交件，"
                     "先 fbflow_read 重讀工單再照「現在這一棒」的欄位交。"
@@ -4632,6 +6008,33 @@ class Coordinator:
         """
         row = self.conn.execute(
             "SELECT * FROM project_reviews WHERE id = ?", (project.review_id(self.conn),)).fetchone()
+        if row is not None and row["state"] == workflow.PR_AWAITING:
+            # **停在「等人裁決」，但之後局面又變了 → 重開一輪**（2026-12-17 修 live 停擺）。
+            #
+            # live 實測：PRJ-CWBMGC 在 2026-12-15 19:44 停在 `awaiting_human`
+            # （問人三件事）→ 使用者裁決後開了 W-039 → W-039 已結案。
+            # 但 review 的 state 一直停在 `awaiting_human` → 這裡直接 return
+            # → **專案永遠結不了案**，而畫面上看不出任何異狀。
+            #
+            # 判準：**有人裁決過、之後又有工單往前推進** → 舊的裁決問題已經被
+            # 新局面取代 → 交給下一輪審視重問（PLANNER 需要時會再喊等人）。
+            # 沒有任何工單推進 → 那就是真的在等人 → 不動（不搶話）。
+            moved = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM works WHERE updated_at > ?",
+                (row["updated_at"] or "",)).fetchone()["n"]
+            if not moved:
+                return                  # 真的在等人裁決 → 不搶話
+            with store.tx(self.conn):
+                self.conn.execute(
+                    "UPDATE project_reviews SET state = ?, updated_at = ? WHERE id = ?",
+                    (workflow.PR_REOPENED, store.now(), project.review_id(self.conn)))
+                store.journal(self.conn, "project_review.reopen", project.review_id(self.conn),
+                              actor="engine",
+                              detail={"reason": "停在等人裁決，但之後有 %d 張單往前推進"
+                                             " → 原問題已被新局面取代，重開一輪" % moved})
+                row = self.conn.execute(
+                    "SELECT * FROM project_reviews WHERE id = ?",
+                    (project.review_id(self.conn),)).fetchone()
         if row is not None and row["state"] in (workflow.PR_CLOSED, workflow.PR_AWAITING):
             return                      # 已結案／停等人 → 不再派
         # **state=reviewing 但沒有開著的檢視單 → 重新派一輪**：
@@ -4643,8 +6046,11 @@ class Coordinator:
         total = self.conn.execute("SELECT COUNT(*) AS n FROM works").fetchone()["n"]
         if not total:
             return
+        # **已被取代的單不算未結案**（2026-12-17）：取代不改狀態 →
+        # 一張被取代的單會永遠停在舊狀態 → 專案永遠結不了案。
         pending = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE state <> ?",
+            "SELECT COUNT(*) AS n FROM works WHERE state <> ?"
+            " AND COALESCE(superseded_by, '') = ''",
             (workflow.CLOSED,)).fetchone()["n"]
         if pending:
             return
@@ -4944,12 +6350,36 @@ class Coordinator:
                     if not isinstance(item, dict):
                         continue
                     try:
+                        # **驗證層級必須透傳**（2026-12-17 修，live 兩輪都卡在這裡）。
+                        #
+                        # 病根：`create_work` 的守衛 `_guard_validation_layers()`
+                        # 會擋掉「沒宣告驗證層級」的呼叫（需求宣告要驗哪幾層，
+                        # 切單時不能自己決定）→ 但這條路**沒把層級帶進來**
+                        # → 每一次 `add_work` 都拋 ValueError
+                        # → 專案審查的「補工單」動作在這個專案**結構性失敗**。
+                        #
+                        # 修法：優先取呼叫端指定的 `validation_layers`；
+                        # 沒指定就**預設為需求宣告的層**（那是需求已經確認過的
+                        # 層級，不是這裡新決定的）→ 同一個呼叫就會成功。
+                        layers = item.get("validation_layers")
+                        if layers is None:
+                            requirement = self.conn.execute(
+                                "SELECT validation_layers FROM requirements WHERE id = ?",
+                                (str(item.get("requirement_id") or ""),)).fetchone()
+                            layers = None
+                            if requirement is not None:
+                                try:
+                                    layers = json.loads(requirement["validation_layers"] or "[]")
+                                except (TypeError, ValueError):
+                                    layers = None
                         work_id = self.create_work(
                             str(item.get("title") or ""),
                             str(item.get("requirement_id") or ""),
                             str(item.get("content") or ""),
                             list(item.get("expected_outputs") or []),
-                            str(item.get("milestone_id") or ""), depends_on=item.get("depends_on"))
+                            str(item.get("milestone_id") or ""), depends_on=item.get("depends_on"),
+                            validation_layers=layers,
+                            layer_ownership=item.get("layer_ownership"))
                     except ValueError as exc:
                         return {"ok": False, "code": "work.create_failed",
                                 "message": str(exc)}
@@ -5017,8 +6447,11 @@ class Coordinator:
         # 就發出「結案後的改善詢問」——時序錯了。
         #
         # 所以判斷「真的結束了」要看**當下**：所有工單都 closed、沒有待人裁決的。
+        # **已被取代的單不算未結案**（2026-12-17）：取代不改狀態 →
+        # 一張被取代的單會永遠停在舊狀態 → 結案後的改善詢問永遠不會出現。
         pending = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE state <> ?",
+            "SELECT COUNT(*) AS n FROM works WHERE state <> ?"
+            " AND COALESCE(superseded_by, '') = ''",
             (workflow.CLOSED,)).fetchone()["n"]
         if pending:
             return None
@@ -5224,8 +6657,24 @@ class Coordinator:
                                 (milestone_id,)).fetchone()
         if row is None or row["state"] != workflow.MS_OPEN:
             return
+        # **這一段連一張單都還沒有 → 不是「做完了」，是「還沒開始」**。
+        # 沒有這道：每趟重新檢查時，空的里程碑會被當成「沒有未結案的單」
+        # → 立刻進 reviewing → 派出段末對照棒 → 佔住 PLANNER 的席位
+        # → 真正該做的棒派不出去（live 實測 2026-12-17 的測試回歸）。
+        has_work = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?",
+            (milestone_id,)).fetchone()["n"]
+        if not has_work:
+            return
+        # **已被取代的單不算「未結案」**（2026-12-17 修 live 停擺）。
+        #
+        # 取代不改工單狀態（spec：已發出的工單不改內容、不改狀態），
+        # 所以一張被 W-039 取代的 W-038 會永遠停在 `adjudicate`。
+        # 若這裡不排除它 → 里程碑永遠等不到「這段都做完了」
+        # → 段末檢視棒永遠不派 → 整條工作流靜靜停住（live 實測 2026-12-17）。
         pending = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ? AND state <> ?",
+            "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ? AND state <> ?"
+            " AND COALESCE(superseded_by, '') = ''",
             (milestone_id, workflow.CLOSED)).fetchone()["n"]
         if pending:
             return
@@ -5373,9 +6822,16 @@ class Coordinator:
                 for work in self.conn.execute(
                     "SELECT id,state FROM works WHERE milestone_id=? AND COALESCE(superseded_by,'')=''",
                     (milestone_id,)):
-                    if work["state"] != workflow.CLOSED or workflow.compute_verdict(self.conn, work["id"]) != "pass":
+                    # **人的裁決在這一層生效**（2026-12-15 DEC-038）：
+                    # `gate_satisfied` 除了總判 pass，也認「人裁決收掉這張單」
+                    # 與「每條未達標的 required check 都有人的門檻核准」。
+                    # 沒有這一層，人已經拍板了、引擎卻說沒通過 → 整段卡死
+                    # （live 實例 W-030，見 spec「人的裁決在結案層生效」）。
+                    ok, why = workflow.gate_satisfied(self.conn, work["id"])
+                    if not ok:
                         return {"ok": False, "code": "traceability.incomplete",
-                                "message": "工單尚未結案或缺少通過證據：" + work["id"]}
+                                "message": "工單尚未結案或缺少通過證據：%s（%s）"
+                                           % (work["id"], why)}
                 new_state, bump_review = workflow.MS_DONE, True
             else:
                 # add_work：最多兩次補工檢視，之後只能 await_human
@@ -5568,7 +7024,7 @@ class Coordinator:
             # `failed` 可重試而再走一次送出路徑 → 又變回 `unknown` → 每 30 秒
             # 敲一次宿主 CLI（實測：outbox 3 累積 40+ 次 dispatch.verify）。
             # 把 failed 也納入 → 這筆就地停住，不再打擾平台。
-            if item["kind"] in ("wakeup", "compact") and item["recipient_session"] \
+            if item["kind"] in ("wakeup", "compact", "global_wake") and item["recipient_session"] \
                     and previous_status in (OUT_QUEUED, OUT_UNKNOWN, OUT_SENDING,
                                             OUT_FAILED):
                 holder = self.conn.execute(
@@ -5605,6 +7061,11 @@ class Coordinator:
                 # 查不到就會一直重送（每 30 秒再壓縮一次）。
                 # 所以 compact 類**不做回執核對**，送出即視為送達；
                 # 「收合有沒有真的發生」交給 compact ledger／宿主紀錄判定。
+                needs_delivery_check = False
+            if item["kind"] == "global_wake":
+                # **全域喚醒也是斜線指令**（`/FBF_ENGINE_MCP`）：
+                # 指令本身沒有「這一棒交件」的回執 → 拿回執核對會永遠查不到
+                # → 查不到就重送 → 變成洗版。送出即視為送達。
                 needs_delivery_check = False
             # 先標 sending（避免重複送）
             with store.tx(self.conn):
@@ -5780,7 +7241,8 @@ class Coordinator:
                     endpoint=self.endpoint,
                     # **收合走逐字輸入**：斜線指令只有這樣才會被宿主當指令執行
                     # （bracketed paste 會把它變成普通訊息）。
-                    verbatim=item["kind"] == "compact")
+                    # **全域喚醒同理**（`/FBF_ENGINE_MCP`）。
+                    verbatim=item["kind"] in ("compact", "global_wake"))
                 if recipient:
                     sent_sessions.add(recipient)
                 # **送達狀態映射（2026-12-01 修）**
@@ -5801,6 +7263,9 @@ class Coordinator:
                               else OUT_SUBMITTED)
                 if item["kind"] == "compact":
                     # 指令送出去了就算送達（沒有回覆可等）→ 不會被重送。
+                    status = OUT_DELIVERED
+                if item["kind"] == "global_wake":
+                    # 同上：斜線指令沒有回執可等 → 送出即送達，避免被重送成洗版。
                     status = OUT_DELIVERED
                 # **durable receipt 一起落地** → 之後可以用它重播觀察，
                 # 「送達狀態不明」才收斂得了。
@@ -5947,7 +7412,11 @@ class Coordinator:
                 missing_works.append(requirement["id"])
                 continue
             for work in works:
-                if work["state"] != workflow.CLOSED or workflow.compute_verdict(self.conn, work["id"]) != "pass":
+                # **人的裁決在這一層生效**（2026-12-15 DEC-038）——
+                # 與里程碑續段同一套判定（`workflow.gate_satisfied`）：
+                # 人裁決收掉的單、逐條有人的門檻核准的單，都算過。
+                ok, why = workflow.gate_satisfied(self.conn, work["id"])
+                if not ok:
                     missing_works.append("%s(%s)" % (requirement["id"], work["id"]))
                     break
 
@@ -6057,10 +7526,20 @@ class Coordinator:
                         self.conn.execute(
                             "UPDATE works SET state = ?, updated_at = ? WHERE id = ?",
                             (workflow.REWORK_DESIGN, store.now(), target_id))
+                # **人工放行 → 逾時連續計數歸零**（2026-12-14 DEC-032）：
+                # 人已經看過一眼 → 給它一次全新的機會，不要立刻又被同一個門檻絆住。
+                self._reset_stall_streak("work", target_id)
                 store.record_decision(self.conn, uuid.uuid4().hex[:12],
                                       "awaiting.%s" % action, target_id=target_id,
                                       detail={"reason": reason,
                                               "awaiting_reason": reason_code})
+                # **人的裁決留下 journal 痕跡**（2026-12-15 DEC-038）：
+                # `decisions` 有一筆，但沒有 actor → 沒辦法區分「人裁的」與「代理裁的」。
+                # 這裡補一筆 actor='human' 的 journal，里程碑／專案層就認它。
+                store.journal(self.conn, "work.awaiting_resolved", target_id,
+                              actor="human",
+                              detail={"action": action, "reason": reason,
+                                      "awaiting_reason": reason_code})
                 return {"ok": True, "data": {"target_id": target_id, "action": action}}
             issue = workflow.load_issue(self.conn, target_id)
             if issue is not None:
@@ -6077,6 +7556,8 @@ class Coordinator:
                     self.conn.execute(
                         "UPDATE counters SET value = 0 WHERE name = ?",
                         ("receipt_expires:%s" % target_id,))
+                # 同上：人工放行 → 逾時連續計數歸零。
+                self._reset_stall_streak("issue", target_id)
                 store.record_decision(self.conn, uuid.uuid4().hex[:12],
                                       "awaiting.%s" % action, target_id=target_id,
                                       detail={"reason": reason,

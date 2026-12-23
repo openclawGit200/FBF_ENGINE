@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from typing import Any, Dict, List, Tuple
 
 
@@ -137,3 +138,39 @@ def env_for(password: str) -> Dict[str, str]:
         env["OPENCODE_PASSWORD"] = password
         env["OPENCODE_SERVER_PASSWORD"] = password
     return env
+
+
+def api_get(endpoint: str, path: str, binary: str, run, error,
+            timeout: int = 30) -> Any:
+    """呼叫 OpenCode 官方 API（**一定帶 `--server`**）並解析 JSON。
+
+    presence 與回執核對兩個通道共用這一條。**收輸出的方式不同**
+    （一個用 `capture_output`、一個把大型 JSON 導到暫存檔），
+    所以由呼叫端提供 `run`：
+
+        run(argv, env, timeout) -> (returncode, stdout, stderr)
+
+    `error` 是呼叫端自己的例外型別——presence 與回執要分開判
+    （`PresenceUnknown` 對 `ReceiptUnavailable`）。
+    """
+    try:
+        url, password = require(endpoint)
+    except ServerMissing as exc:
+        raise error(str(exc))
+    argv = cli_argv(binary, url, ["api", "GET", path])
+    try:
+        returncode, stdout, stderr = run(argv, env_for(password), timeout)
+    except subprocess.TimeoutExpired:
+        raise error("OpenCode API 查詢逾時：%s" % path)
+    except OSError as exc:
+        raise error("OpenCode API 查詢失敗：%s" % exc)
+    if returncode != 0:
+        raise error("OpenCode API 查詢失敗（退出碼 %d）：%s"
+                    % (returncode, (stderr or stdout or "")[-300:]))
+    raw = (stdout or "").strip()
+    if not raw:
+        raise error("OpenCode API 回應為空：%s" % path)
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise error("OpenCode API 回應非合法 JSON：%s" % exc)

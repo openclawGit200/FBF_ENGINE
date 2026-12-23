@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -188,6 +189,26 @@ TOOLS: List[Dict[str, Any]] = [
         }, ["role", "short_name"]),
     },
     {
+        "name": "fbflow_request_seat_release",
+        "title": "請人釋放席位",
+        "description": "席位被別的 session 占著、你要接手時，**請人釋放**它。"
+                       "這個工具**只送出請求，不會自己釋放**："
+                       "引擎會把問題送到你的通道（宿主終端或這個 OpenCode session），"
+                       "**人**回覆同意之後，引擎才會釋放席位、並保留給你；"
+                       "之後你再呼叫 `fbflow_register` 認領它。"
+                       "席位是空的話不用呼叫這裡——直接 `fbflow_register`。"
+                       "（為什麼要人點頭：釋放等於宣告「那個 session 不行了」，"
+                       "那是人的判斷，不是機器的。）",
+        "for_roles": None,
+        "allowed": {"role", "short_name", "reason"},
+        "required": ["role", "short_name", "reason"],
+        "inputSchema": _schema({
+            "role": {"type": "string", "enum": ["PLANNER", "THINKER", "WORKER"]},
+            "short_name": _STR,
+            "reason": _STR,
+        }, ["role", "short_name", "reason"]),
+    },
+    {
         "name": "fbflow_read",
         "title": "讀取正本",
         "description": "讀工單／ISSUE／里程碑／需求／工作指示的角色可見正本快照（含 version 與交接）。",
@@ -283,7 +304,10 @@ TOOLS: List[Dict[str, Any]] = [
             "reason": _STR,
             "new_works": {"type": "array",
                           "description": "action=add_work 時要補的工單："
-                                         "[{title, requirement_id, content, expected_outputs}]"},
+                                         "[{title, requirement_id, content, expected_outputs, "
+                                         "validation_layers?, layer_ownership?}]。"
+                                         "**validation_layers 建議填**（這張單要驗哪幾層）；"
+                                         "不填就用該需求宣告的層。"},
             "improvements": {"type": "array",
                              "description": "引擎改善建議（復盤產出）："
                                             "[{target, suggestion, reason}]；沒有就交 []"},
@@ -319,10 +343,12 @@ TOOLS: List[Dict[str, Any]] = [
         "description": "儲存或更新待人確認的需求草稿。更新須提供正本版本。"
                        "**validation_layers 必填**：這需求要驗到哪一層"
                        "（邏輯／鏈路／產出）——層級屬於需求，GRILL 訪談時問清楚、"
-                       "隨需求凍結，PLANNER 不得自行決定。",
+                       "隨需求凍結，PLANNER 不得自行決定。"
+                       "**premortem 必填**：事前驗尸倒推的 3 個死因與對策——"
+                       "需求沒倒推過最致命的死因，就不該被確認。",
         "for_roles": ["PLANNER"],
         "allowed": {"text", "criterion", "validation_layers",
-                    "requirement_id", "expected_version"},
+                    "premortem", "requirement_id", "expected_version"},
         "required": ["text", "criterion"],
         "inputSchema": _schema({
             "text": _STR,
@@ -334,6 +360,18 @@ TOOLS: List[Dict[str, Any]] = [
                                 "output（產出，真產出＋人工看）。"
                                 "含「history 真的回 X」「API 真的收到」字樣的條款"
                                 "**必須**含 chain——引擎會擋。"),
+            },
+            "premortem": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"cause": _STR, "mitigation": _STR},
+                    "required": ["cause", "mitigation"],
+                },
+                "description": ("事前驗尸：**剛好 3 筆**，每筆是"
+                                "{cause: 什麼事會讓這整件事歸零, "
+                                "mitigation: 對策}。對策要能寫進需求或成為"
+                                "要問人的問題——引擎會擋不完整或數量不對的。"),
             },
             "requirement_id": _STR,
             "expected_version": {"type": "integer"}},
@@ -347,6 +385,29 @@ TOOLS: List[Dict[str, Any]] = [
         "allowed": {"task_id"},
         "required": ["task_id"],
         "inputSchema": _schema({"task_id": _STR}, ["task_id"]),
+    },
+    {
+        "name": "fbflow_report_capacity",
+        "title": "回報產能諮詢的答案",
+        "description": "**回報使用者對「要不要多開席位」的決定**（2026-12-04 DEC-025）。"
+                       "引擎看到「席位閒著、待做的單全卡在前置依賴」時會派一棒給 PLANNER，"
+                       "PLANNER **去問使用者**之後，用這個工具把答案帶回來。"
+                       "`decision` 只能是四個："
+                       "`add_seats`（要加席位，note 必須寫明角色與數量，例如「WORKER ×1」）／"
+                       "`keep_as_is`（照現況）／"
+                       "`open_parallel_work`（要另外開一張不依賴前置的單）／"
+                       "`relax_dependency`（要放寬 depends_on 語意＝改規格）。"
+                       "**使用者還沒回答就不要呼叫**——沒回答不是「不用」。",
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "decision", "note"},
+        "required": ["task_id", "decision"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "decision": {"type": "string",
+                         "enum": ["add_seats", "keep_as_is",
+                                  "open_parallel_work", "relax_dependency"]},
+            "note": _STR,
+        }, ["task_id", "decision"]),
     },
     {
         "name": "fbflow_work_create",
@@ -507,14 +568,6 @@ class MCPServer:
                     self._residents[root] = resident
             return coordinator
 
-    def _registry_projects(self) -> List[Dict[str, Any]]:
-        """**永遠是空的**——MCP 根目錄不記任何專案（安裝狀態必須與專案無關）。"""
-        return []
-
-    def _project_of_session(self, session_id: str) -> Optional[Dict[str, Any]]:
-        """不記專案 → 這個 session 屬於哪個專案，由 **host 綁定**決定。"""
-        return None
-
     def resolve_project(self, project_code: str = "",
                         session_id: str = "") -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         """決定這次呼叫屬於哪個專案。回傳 (root, error)。
@@ -632,7 +685,8 @@ class MCPServer:
 
     # ------------------------------------------------------------ 輸入檢查
 
-    def _validate(self, tool: Dict[str, Any], args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _validate(self, tool: Dict[str, Any], args: Dict[str, Any],
+                  params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """型別、欄位白名單、必填、大小。**不合格就不進 workflow。**"""
         if not isinstance(args, dict):
             return fail(CODE_INPUT_INVALID, "參數必須是物件")
@@ -642,6 +696,18 @@ class MCPServer:
                             allowed=sorted(tool["allowed"]))
         for key in tool["required"]:
             if key not in args or args[key] in (None, ""):
+                # **交件類工具缺欄位 → 回「這一棒正確的參數」**（2026-12-05）。
+                #
+                # live 實測（PRJ-M3MRFT）：PLANNER 把 task_id／work_id 塞在
+                # `payload` 裡面 → 舊訊息只講「缺欄位：task_id」→
+                # 模型不知道自己的 task_id 送到哪裡去、也不知道正確值是什麼
+                # → 連續退件 → 整張單停擺。
+                # → 現在直接把**引擎派給它的那一棒提示詞裡的值**給它照抄。
+                # **不放寬任何驗證**：仍然是 CONTENT-MISSING、仍然要它自己改對。
+                if tool["name"] in ("fbflow_report_work", "fbflow_report_issue"):
+                    hint = self._report_param_help(tool["name"], args, params or {})
+                    if hint is not None:
+                        return hint
                 return fail(CODE_CONTENT_MISSING, "缺欄位：%s" % key,
                             required=list(tool["required"]))
         try:
@@ -715,6 +781,109 @@ class MCPServer:
 
     # ------------------------------------------------------------ 工具實作
 
+    def _report_param_help(self, name: str, args: Dict[str, Any],
+                           params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """**交件參數放錯位置時，回「這一棒正確的參數」**（2026-12-05）。
+
+        **病根（live 實測，PRJ-M3MRFT）**：PLANNER 三次 `fbflow_report_work`
+        全被引擎回 `CONTENT-MISSING`「缺欄位：task_id」——
+        但它**有送 task_id**，只是塞在 `payload` 裡面
+        （`{expected_version, message_id, payload:{task_id,work_id,...}, stage}`）。
+
+        **舊訊息為什麼救不了它**：「缺欄位：task_id」只講**引擎缺什麼**，
+        不講**你那個 task_id 送到哪裡去了**、**這張單現在這一棒該用什麼值**
+        → 模型只能猜 → 連續退件 → 整張單停擺。
+
+        **這裡只改錯誤訊息，不改契約、不自動容錯**（使用者 2026-12-05 裁決）：
+        引擎仍然拒收，模型仍然要自己改對再交；但訊息要**把正確值給它**——
+        正確值取自**引擎實際派給它的那一棒提示詞**（outbox 的 dispatch 內容），
+        所以它照抄就對。
+
+        **解析不出來就回 None** → 呼叫端照原本的 CONTENT-MISSING 回應
+        （不因為想幫忙而放寬任何東西）。
+        """
+        try:
+            return self._report_param_help_inner(name, args, params)
+        except Exception:
+            # **這個提示是「額外的好意」，不是必要路徑**——
+            # 它壞掉（資料庫鎖住、連線中斷）**不得**讓整個呼叫變 INTERNAL
+            # （那會把原本清楚的 CONTENT-MISSING 變成看不懂的錯誤）。
+            # → 出錯就回 None，呼叫端照原本的 CONTENT-MISSING 回應。
+            return None
+
+    def _report_param_help_inner(self, name: str, args: Dict[str, Any],
+                                 params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """`_report_param_help` 的實際內容（例外由外層擋）。"""
+        identity = self.identity(params)
+        if not identity.get("ok"):
+            return None
+        session_id = identity["session_id"]
+        root, problem = self.resolve_project("", session_id)
+        if problem:
+            return None
+        coordinator = self.coordinator_for(root)
+        if coordinator is None:
+            return None
+        conn = coordinator.conn
+        task = conn.execute(
+            "SELECT * FROM tasks WHERE assigned_session = ? AND status = 'open'"
+            " ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
+        if task is None:
+            return None
+        row = conn.execute(
+            "SELECT payload FROM outbox WHERE task_id = ? AND kind = 'dispatch'"
+            " ORDER BY id DESC LIMIT 1", (task["id"],)).fetchone()
+        text = row["payload"] if row else ""
+        if not text:
+            # **沒有派工訊息就退到喚醒訊息**——角色也可能是被喚醒的，
+            # 那時它手上的 message_id 來自喚醒訊息。
+            row = conn.execute(
+                "SELECT payload FROM outbox WHERE task_id = ? AND kind = 'wakeup'"
+                " ORDER BY id DESC LIMIT 1", (task["id"],)).fetchone()
+            text = row["payload"] if row else ""
+        if not text:
+            return None
+
+        def _pick(pattern: str) -> str:
+            match = re.search(pattern, text, re.M)
+            return match.group(1).strip() if match else ""
+
+        correct = {
+            "task_id": _pick(r"^task_id:\s*(\S+)\s*$"),
+            "work_id": _pick(r"^work_id:\s*(\S+)\s*$"),
+            "issue_id": _pick(r"^issue_id:\s*(\S+)\s*$"),
+            "expected_version": _pick(r"^expected_version:\s*(\S+)\s*$"),
+            "message_id": _pick(r"^message_id:\s*(\S+)\s*$"),
+        }
+        # **缺哪些欄位，依「這個工具真的有的必填欄位」算**
+        # （`fbflow_report_issue` 沒有 `work_id`、有 `issue_id`；
+        #  用錯清單會叫模型去補一個這個工具根本不接受的欄位）。
+        tool = next((t for t in TOOLS if t["name"] == name), None)
+        if tool is None:
+            return None
+        missing = [key for key in tool["required"]
+                   if key not in args or args[key] in (None, "")]
+        # **`session_uuid` 不列入**：它缺時有專屬訊息（重新認領），
+        #  混在這裡只會模糊焦點。
+        missing = [key for key in missing if key != "session_uuid"]
+        if not missing:
+            return None
+        parts = ["缺欄位：%s" % "、".join(missing),
+                 "**%s 要放在工具呼叫的最上層參數**（`payload` 裡的同名字"
+                 "不算——`payload` 只放這一棒要交的內容）。" % "／".join(missing)]
+        if correct.get("task_id"):
+            pairs = []
+            for key in ("task_id", "work_id", "issue_id", "expected_version",
+                        "message_id"):
+                # **只列這個工具真的有的欄位**（不叫模型去補不存在的欄位）。
+                if key in tool["allowed"] and correct.get(key):
+                    pairs.append("%s=%s" % (key, correct[key]))
+            if pairs:
+                parts.append("這一棒（%s）正確的值是：%s。請照抄後重交。"
+                             % (correct["task_id"], "、".join(pairs)))
+        return fail(CODE_CONTENT_MISSING, "。".join(parts),
+                    missing=missing, correct=correct)
+
     def call_tool(self, name: str, args: Dict[str, Any],
                   params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         params = params or {}
@@ -722,7 +891,7 @@ class MCPServer:
         if tool is None:
             return fail(CODE_NOT_FOUND, "沒有這個工具：%s" % name)
 
-        problem = self._validate(tool, args)
+        problem = self._validate(tool, args, params)
         if problem:
             return problem
 
@@ -838,6 +1007,23 @@ class MCPServer:
             "tools": [t["name"] for t in TOOLS],
             "prompt": prompt,
         })
+
+    def _tool_request_seat_release(self, coordinator: Any, session_id: str,
+                                   args: Dict[str, Any]) -> Dict[str, Any]:
+        """**請人釋放席位**——只建立請求（敲門），不執行釋放。
+
+        真正的釋放在引擎那邊：`_process_seat_release_requests` 會把問題送到
+        通道，等**人**回覆同意才動席位（DEC-023）。
+        這是「人類命令不得掛在 session 可見的 MCP 工具上」的守住方式——
+        session 拿不到釋放權。
+        """
+        result = coordinator.request_seat_release(
+            session_id, str(args["role"]).upper(), str(args["short_name"]),
+            str(args.get("reason") or ""))
+        if not result.get("ok"):
+            return fail(result.get("code", CODE_CONTENT_MISSING),
+                        result.get("message", "請人釋放席位失敗"))
+        return ok(result)
 
     def coordinator_bind(self, coordinator: Any, role: str, short_name: str,
                          session_id: str, agent: str, project_code: str) -> Dict[str, Any]:
@@ -1067,16 +1253,25 @@ class MCPServer:
         conflict = workflow.criterion_layer_conflict(criterion, layers)
         if conflict:
             return fail(CODE_INPUT_INVALID, conflict)
+        # **事前驗尸是硬門檻**（2026-12-12 DEC-031）：
+        # 需求沒被倒推過最致命的死因 → 不准存成待確認的草稿。
+        # 數量固定 3、每筆要有死因與對策（程式擋，不靠提示詞概率）。
+        premortem_raw = args.get("premortem")
+        premortem_problem = workflow.premortem_problem(premortem_raw)
+        if premortem_problem:
+            return fail(CODE_INPUT_INVALID, premortem_problem)
+        premortem = workflow.normalize_premortem(premortem_raw)
         conn = coordinator.conn
         requirement_id = args.get("requirement_id")
+        premortem_json = json.dumps(premortem, ensure_ascii=False)
         with store.tx(conn):
             if requirement_id:
                 cursor = conn.execute(
                     "UPDATE requirements SET text=?, success_criterion=?,"
-                    " validation_layers=?, draft_version=draft_version+1"
+                    " validation_layers=?, premortem=?, draft_version=draft_version+1"
                     " WHERE id=? AND confirmed_at IS NULL AND draft_version=?",
                     (text, criterion, json.dumps(layers, ensure_ascii=False),
-                     requirement_id, args.get("expected_version")))
+                     premortem_json, requirement_id, args.get("expected_version")))
                 if cursor.rowcount != 1:
                     return fail(CODE_WORK_REJECTED, "草稿版本已變更或已確認")
             else:
@@ -1084,10 +1279,11 @@ class MCPServer:
                 while conn.execute("SELECT 1 FROM requirements WHERE id=?", (requirement_id,)).fetchone():
                     requirement_id = store.next_id(conn, "requirements", "R", 3)
                 conn.execute("INSERT INTO requirements(id,text,success_criterion,"
-                             "validation_layers,created_at,draft_version)"
-                             " VALUES(?,?,?,?,?,1)",
+                             "validation_layers,premortem,created_at,draft_version)"
+                             " VALUES(?,?,?,?,?,?,1)",
                              (requirement_id, text, criterion,
-                              json.dumps(layers, ensure_ascii=False), store.now()))
+                              json.dumps(layers, ensure_ascii=False),
+                              premortem_json, store.now()))
             row = conn.execute("SELECT * FROM requirements WHERE id=?", (requirement_id,)).fetchone()
             return ok({"requirement": dict(row)})
 
@@ -1098,6 +1294,22 @@ class MCPServer:
         except ValueError as exc:
             return fail(CODE_WORK_REJECTED, str(exc))
         return ok({"task_id": args["task_id"]})
+
+    def _tool_report_capacity(self, coordinator: Any, session_id: str,
+                              args: Dict[str, Any]) -> Dict[str, Any]:
+        """**PLANNER 把使用者的答案帶回來**（2026-12-04 DEC-025）。
+
+        **session 拿不到「開席位的權力」**：這個工具只是**回報**——
+        真正建席位的是引擎，而且**只在人明確同意之後**才做
+        （跟 DEC-023 的席位釋放同一個形狀：只能敲門，不能自己開門）。
+        """
+        try:
+            result = coordinator.report_capacity(
+                str(args["task_id"]), session_id, str(args["decision"]),
+                str(args.get("note") or ""))
+        except ValueError as exc:
+            return fail(CODE_WORK_REJECTED, str(exc))
+        return ok(result)
 
     def _tool_work_create(self, coordinator: Any, session_id: str,
                           args: Dict[str, Any]) -> Dict[str, Any]:

@@ -121,15 +121,6 @@ def session_root(session_id: str) -> str:
     return _load_bindings().get(session_id, "")
 
 
-def unbind_session(session_id: str) -> None:
-    """解除綁定（專案被刪掉或 session 換工單時用）。"""
-    if not session_id:
-        return
-    data = _load_bindings()
-    if data.pop(session_id, None) is not None:
-        _save_bindings(data)
-
-
 # ---------------------------------------------------------------- 加入
 
 def generate_code(conn: sqlite3.Connection) -> str:

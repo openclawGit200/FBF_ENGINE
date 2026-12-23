@@ -33,7 +33,6 @@ SERVER_NAME = "fbf-engine"
 #: 專案層設定要帶的環境變數：指向該專案自己的目錄
 ENV_PROJECT_ROOT = "FBF_PROJECT_ROOT"
 
-
 def mcp_root() -> str:
     """MCP 自己的根目錄（安裝位置）。**不是任何專案的根。**"""
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

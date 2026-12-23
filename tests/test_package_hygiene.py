@@ -18,6 +18,8 @@ import os
 import re
 import unittest
 
+from tests import is_sidecar
+
 #: 套件根目錄（本檔的上上一層）。
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -37,7 +39,11 @@ FORBIDDEN = (
     ("舊表格名", r"escalations"),
     ("包外模組路徑", r"\bimpl[\\/]"),
     ("失效套件路徑", r"docs[\\/]V2[\\/]"),
-    ("其他專案的工具名", r"\bORCA\b"),
+    # 原先這裡擋過「其他專案的工具名（ORCA）」。
+    # 2026-12-23 決定改掉：ORCA 是這套引擎的**宿主基礎**（提供終端 handle、
+    # `ORCA_TERMINAL_HANDLE` 身分、`/FBF_ENGINE_MCP` 指令檔與全域喚醒），
+    # 文件與程式碼都應該明說，而不是繞著字面量寫。
+    # 散布時要避免的是「**這台機器／某個專案**的東西」，不是宿主平台的名字。
 )
 
 #: 文件裡反引號包住的字串——可能是套件內的路徑。
@@ -70,6 +76,10 @@ def package_files():
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for name in files:
             if name in SKIP_FILES:
+                continue
+            # AppleDouble 副作用檔（`._README.md`）不是套件內容——它是磁碟格式的
+            # 副產品，掃它等於掃垃圾（見 `tests.is_sidecar`）。
+            if is_sidecar(name):
                 continue
             path = os.path.join(base, name)
             if _is_binary(path):

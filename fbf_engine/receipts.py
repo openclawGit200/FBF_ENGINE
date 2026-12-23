@@ -55,19 +55,13 @@ class ReceiptUnavailable(Exception):
 
 
 def _ok(**kwargs: Any) -> Dict[str, Any]:
-    result = {"verified": True, "reason": "", "platform": "", "message_id": "",
-              "session_id": "", "model_id": "", "context_id": "", "finish": "",
-              "detail": {}}
-    result.update(kwargs)
-    return result
+    """已核對的結果（形狀見 `hostterm.receipt_result`）。"""
+    return hostterm.receipt_result(True, "", **kwargs)
 
 
 def _fail(reason: str, **kwargs: Any) -> Dict[str, Any]:
-    result = {"verified": False, "reason": reason, "platform": "", "message_id": "",
-              "session_id": "", "model_id": "", "context_id": "", "finish": "",
-              "detail": {}}
-    result.update(kwargs)
-    return result
+    """未核對的結果（形狀見 `hostterm.receipt_result`）。"""
+    return hostterm.receipt_result(False, reason, **kwargs)
 
 
 def to_epoch(value: Any) -> Optional[float]:
@@ -186,6 +180,36 @@ def _text_of(message: Dict[str, Any]) -> str:
     return "\n".join(chunks)
 
 
+def session_messages(endpoint: str, session_id: str,
+                      binary: str = "opencode") -> List[Dict[str, Any]]:
+    """某個 OpenCode session 的訊息清單（**公開**包裝 `_session_messages`）。
+
+    給「問人」這條路用（DEC-023）：把請求送進 session 之後，
+    要讀得回**使用者**回了什麼，才知道人同不同意。
+    """
+    return _session_messages(endpoint, session_id, binary)
+
+
+def user_texts(messages: List[Dict[str, Any]]) -> List[str]:
+    """訊息清單裡**使用者輸入**的文字。
+
+    **只算使用者，不算 agent**：把問題送進 session，agent 一定會看到，
+    也一定會回答。若把 agent 的回覆當成「人的同意」，
+    等於讓 session 自己核准自己要的釋放（DEC-023 的信任邊界）。
+    """
+    out: List[str] = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        info = _info(message)
+        if str(info.get("type") or "") != "user":
+            continue
+        text = _text_of(message)
+        if text.strip():
+            out.append(text)
+    return out
+
+
 def _model_of(info: Dict[str, Any]) -> str:
     """平台回報的實際模型。
 
@@ -284,7 +308,7 @@ def _reports_task(info: Dict[str, Any], task_id: str) -> bool:
 # ---------------------------------------------------------------- OpenCode
 
 def _api(endpoint: str, path: str, binary: str = "opencode") -> Any:
-    """呼叫 OpenCode 官方 API。
+    """呼叫 OpenCode 官方 API（回執核對用）。
 
     **一定帶 `--server`**（上游原始碼 v2.2.5
     `packages/cli/src/services/server-connection.ts`）：沒帶 `--server` 時，
@@ -294,35 +318,16 @@ def _api(endpoint: str, path: str, binary: str = "opencode") -> Any:
     端點由 `ocserver` **唯讀**探索既有 server；連不到就明確報錯，
     **不要**讓 CLI 去開一個（`ReceiptUnavailable` → 呼叫端標 `unverified`）✓。
     """
-    try:
-        url, password = ocserver.require(endpoint)
-    except ocserver.ServerMissing as exc:
-        raise ReceiptUnavailable(str(exc))
-    argv = ocserver.cli_argv(binary, url, ["api", "GET", path])
-    try:
+    def run(argv, env, wait):
         # 大型 JSON 寫入一般檔案，避免 CLI 結束時 pipe 尚未排空。
         with tempfile.TemporaryFile(mode="w+b") as output:
             result = subprocess.run(argv, stdout=output, stderr=subprocess.PIPE,
-                                    text=True, timeout=30, encoding="utf-8",
-                                    errors="replace", env=ocserver.env_for(password))
+                                    text=True, timeout=wait, encoding="utf-8",
+                                    errors="replace", env=env)
             output.seek(0)
-            raw = output.read().decode("utf-8")
+            return result.returncode, output.read().decode("utf-8"), result.stderr
 
-
-    except subprocess.TimeoutExpired:
-        raise ReceiptUnavailable("OpenCode API 查詢逾時：%s" % path)
-    except OSError as exc:
-        raise ReceiptUnavailable("OpenCode API 查詢失敗：%s" % exc)
-    if result.returncode != 0:
-        raise ReceiptUnavailable("OpenCode API 查詢失敗（退出碼 %d）：%s"
-                                 % (result.returncode, (result.stderr or result.stdout)[-300:]))
-    raw = raw.strip()
-    if not raw:
-        raise ReceiptUnavailable("OpenCode API 回應為空：%s" % path)
-    try:
-        return json.loads(raw)
-    except (ValueError, TypeError) as exc:
-        raise ReceiptUnavailable("OpenCode API 回應非合法 JSON：%s" % exc)
+    return ocserver.api_get(endpoint, path, binary, run, ReceiptUnavailable, 30)
 
 
 #: 平台單頁訊息數（`limit` 參數上限 200）

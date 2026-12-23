@@ -7,6 +7,12 @@ __pycache__/
 # 本機程式索引——每台機器各建各的，不隨包散布
 .codegraph/
 
+# macOS 在非原生磁碟（exFAT 等）上產生的 AppleDouble 副作用檔。
+# 它們會被 git 當成真的檔案／索引讀取（例如 .git/objects/pack/._pack-*.idx
+# 會讓 git 報 "non-monotonic index"），所以一律不進版控。
+._*
+.DS_Store
+
 # 專案正本與憑證屬於「加入這個 MCP 的那個專案」，不屬於本套件
 *.db
 *.db-wal

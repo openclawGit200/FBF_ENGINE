@@ -41,7 +41,13 @@ class TestRequirementLayers(MCPHarness):
         self.register(PLANNER, "PLANNER", "P1")
 
     def _draft(self, criterion="產物存在且雜湊相符", layers=None):
-        args = {"text": "做出可驗收的產物", "criterion": criterion}
+        args = {"text": "做出可驗收的產物", "criterion": criterion,
+                # 事前驗尸是另一條規則（DEC-031）→ 這裡只測層級，先給合法的。
+                "premortem": [
+                    {"cause": "死因一", "mitigation": "對策一"},
+                    {"cause": "死因二", "mitigation": "對策二"},
+                    {"cause": "死因三", "mitigation": "對策三"},
+                ]}
         if layers is not None:
             args["validation_layers"] = layers
         return self.call("fbflow_requirement_draft", args)
@@ -98,8 +104,13 @@ class TestRequirementLayers(MCPHarness):
                 (store.now(), req_id))
         again = self.call("fbflow_requirement_draft", {
             "text": "做出可驗收的產物", "criterion": "改成別的",
-            "validation_layers": ["chain"], "requirement_id": req_id,
-            "expected_version": 1})
+            "validation_layers": ["chain"],
+            "premortem": [
+                {"cause": "死因一", "mitigation": "對策一"},
+                {"cause": "死因二", "mitigation": "對策二"},
+                {"cause": "死因三", "mitigation": "對策三"},
+            ],
+            "requirement_id": req_id, "expected_version": 1})
         self.assertFalse(again["ok"], "已確認需求的層級不可改")
         row = self.conn.execute(
             "SELECT validation_layers FROM requirements WHERE id=?", (req_id,)).fetchone()

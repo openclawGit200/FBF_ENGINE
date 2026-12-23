@@ -126,6 +126,114 @@ class TestAskingTheHuman(Harness):
                       "journal 的訊息要寫出放行指令")
 
 
+class TestAwaitingDecisionReleasesTheSeat(Harness):
+    """**標待人裁決時就要收掉那一棒 → 席位不能被一張等裁決的單占住**（DEC-033）。
+
+    **live 實測（2026-12-14 17:24～18:17）**：W-031 的 verify 棒退件達上限 →
+    引擎標 `submit_rejected`、停止派工，**但那張 task 留著開著** →
+    THINKER 席位看起來「手上還有單」→ 依「一張一張派」，
+    W-030 的 verify 棒整整等了一小時派不出去。
+    """
+
+    def _build_task(self, work_id, session="ses_worker"):
+        """造一張**施工中**的工單＋一棒開著的 task。"""
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE works SET state = 'build', assigned_session = ?,"
+                " assigned_role = 'WORKER', awaiting_human = 0,"
+                " awaiting_reason = NULL, updated_at = ? WHERE id = ?",
+                (session, store.now(), work_id))
+            self.conn.execute(
+                "INSERT INTO tasks(id, work_id, issue_id, stage, assigned_session,"
+                " assigned_role, status, created_at, updated_at)"
+                " VALUES ('T-900001',?,NULL,'build',?,'WORKER','open',?,?)",
+                (work_id, session, store.now(), store.now()))
+        return "T-900001"
+
+    def _reject_until_limit(self, work_id, task_id):
+        """退件到上限，並走那條「標待人處理」的路徑。"""
+        for _ in range(engine.MAX_STAGE_REJECTIONS + 1):
+            with store.tx(self.conn):
+                store.record_decision(self.conn, "scan-test", "rejected",
+                                      target_id=work_id, from_state="build",
+                                      gaps=["outputs.missing"],
+                                      detail={"gap_details": []})
+        task = self.conn.execute(
+            "SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        report = {"dispatched": [], "errors": [], "deferred": []}
+        self.coordinator._redispatch_after_rejection(
+            {"id": work_id, "state": "build"}, task, ["outputs.missing"],
+            "scan-test", report)
+        return report
+
+    def test_the_task_is_closed_when_the_work_stops_for_a_decision(self):
+        """**那一棒要收掉**（留著開著＝席位被占住）。"""
+        work_id = self.make_work()
+        task_id = self._build_task(work_id)
+        self._reject_until_limit(work_id, task_id)
+        row = self.conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        self.assertEqual(row["status"], "cancelled",
+                         "等裁決的那一棒還開著 → 席位一直被占住")
+        work = self.conn.execute(
+            "SELECT awaiting_human, awaiting_reason FROM works WHERE id = ?",
+            (work_id,)).fetchone()
+        self.assertEqual(int(work["awaiting_human"]), 1)
+        self.assertEqual(work["awaiting_reason"], "submit_rejected")
+
+    def test_the_seat_is_free_again(self):
+        """**席位要真的空出來**（其他同角色的單才派得出去）。"""
+        work_id = self.make_work()
+        task_id = self._build_task(work_id)
+        self._reject_until_limit(work_id, task_id)
+        self.assertTrue(self.coordinator._seat_is_free("WORKER", "ses_worker"),
+                        "席位還被一張等裁決的單占著 → 其他單都派不出去")
+
+    def test_a_decision_re_dispatches_the_same_stage(self):
+        """**裁決之後要重派同一棒**（收掉 task 不等於丟掉工作）。"""
+        work_id = self.make_work()
+        task_id = self._build_task(work_id)
+        self._reject_until_limit(work_id, task_id)
+        result = self.coordinator.awaiting_resolve(work_id, "revise", "再給一次")
+        self.assertTrue(result.get("ok"), "裁決失敗：%s" % result)
+        report = {"dispatched": [], "errors": [], "deferred": []}
+        self.coordinator._dispatch_pending(report)
+        new = self.conn.execute(
+            "SELECT * FROM tasks WHERE work_id = ? AND status = 'open'",
+            (work_id,)).fetchone()
+        self.assertIsNotNone(new, "裁決之後沒有重派同一棒 → 這張單不會再動")
+        self.assertEqual(new["stage"], "build")
+
+    def test_a_submission_after_the_limit_is_refused(self):
+        """**達上限後角色再交 → 被拒**（上限要真的擋住，不是形同虛設）。
+
+        從前標了「待人裁決」但 task 還開著、版本也沒動 → 角色一直能交、
+        一直被套用 → 上限等於沒有。現在那一棒收掉了 → 交不回去。
+        """
+        work_id = self.make_work()
+        task_id = self._build_task(work_id)
+        self._reject_until_limit(work_id, task_id)
+        version = self.conn.execute(
+            "SELECT version FROM works WHERE id = ?", (work_id,)).fetchone()["version"]
+        result = self.coordinator.submit_work(
+            task_id, work_id, int(version), "ses_worker", "build",
+            {"outputs": [{"path": "out.txt", "sha256": "0" * 64}],
+             "done": ["做了"], "unfinished": [], "selfcheck": "x",
+             "cases_ran": 1}, "msg-after-limit")
+        self.assertFalse(result.get("ok"),
+                         "達上限後還能提交 → 退件上限形同虛設")
+
+    def test_the_release_leaves_a_journal_trace(self):
+        """**收掉那一棒要留痕**（事後查得到是誰佔著席位）。"""
+        work_id = self.make_work()
+        task_id = self._build_task(work_id)
+        self._reject_until_limit(work_id, task_id)
+        entry = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'task.awaiting_decision'"
+            " AND target_id = ?", (task_id,)).fetchone()
+        self.assertIsNotNone(entry, "收掉 task 沒有留下 journal")
+
+
 class TestPayloadShape(MCPHarness):
     """**payload 送成字串**（模型有時會把長 payload 序列化成字串）。"""
 

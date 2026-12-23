@@ -1,0 +1,1041 @@
+<!DOCTYPE html>
+<!--
+================================================================================
+FBF 辦公室 — 點陣小人視覺 × live 工作流狀態（套皮版）
+================================================================================
+視覺規格來源：`design/pixel-office-concept.html`（定案版 v4.2，業主確認）。
+**視覺幾何一律不動**（等角投影、桌位、小人像素塊、看板貼牆斜切）。
+本檔只做一件事：把「模擬資料」換成「真實工作流狀態」。
+
+資料來源：`GET /api/office/state`（由 `fbf_engine/office.py` 從 live 正本收集）
+  {
+    "project": {"code": "PRJ-CWBMGC", "name": "…"},
+    "generated_at": "2026-12-15T12:40:00",
+    "agents": [{ "id": "W1", "role": "WORKER", "roleName": "施工",
+                 "state": "working", "hair": "#14141f", "shirt": "#57b84a",
+                 "work": {"id": "W-034", "stage": "build", "title": "…"} }],
+    "progress": 42,
+    "milestones": [{ "label": "M1 資料落地", "done": true }],
+    "pendingHuman": [{ "id": "W-036", "label": "W-036 介面全簡體中文掃描",
+                       "reason": "stalled_limit", "urgent": true,
+                       "kind": "work" }],
+    "handoff": [{ "id": "S-000395", "from": "P1", "to": "T1", "label": "adjudicate" }]
+  }
+
+狀態 → 視覺對應（沿用概念圖的對應表）：
+- agent.state=idle     小人坐直呼吸、螢幕顯示「待機」、偶爾冒 z
+- agent.state=working  低頭敲鍵盤、汗珠、螢幕捲動程式碼、名牌忙碌燈閃爍
+- work.work            名牌下方顯示正在做的那一張單（工單代號＋棒別）
+- handoff 事件         文書信封沿拋物線在桌間飛行；`to="board"` → 完成飛向左牆看板
+- board.progress       左牆：整體進度 %＋里程碑節點
+- board.pending_human  右牆：待人類裁決清單（**點擊可開裁決面板**——本版唯讀，
+                        面板給出裁決命令；要真的在網頁上裁決需另開寫入端點）
+================================================================================
+【整體規格】
+- 畫布：960×600（邏輯像素），CSS 等比縮放至容器寬度。
+- 視角：整間辦公室等角投影（isometric），鏡頭自上方俯瞰。
+  辦公室/家具/看板 = 平滑向量風；只有小人 = 復古點陣圖（像素塊繪製）。
+- 桌數：3–6 張可調（對應 Agent 數量），兩排斜列排列。
+
+【座標系統（核心，勿改）】
+房間座標 (x, y, z)：x 向東南、y 向西南、z 向上，單位為「格」。
+  iso(x,y,z) = [480 + 54x - 54y, 196 + 34x + 34y - 54z]
+  房間尺寸 ROOM = {x:7.6, y:7.6, z:3.1}；牆角在畫面正上方中央。
+所有場景元素（地板、牆、桌、桌面物件）都經 iso() 換算，禁止手調螢幕座標，
+否則等角關係會破壞。看板貼牆用 ctx.transform 斜切：
+  左牆 transform(1, 0.63, 0, 1, …)；右牆 transform(1, -0.63, 0, 1, …)
+  （0.63 = 34/54，即等角軸斜率；改角度時三處須同步：UY/VY、看板、螢幕）
+
+【工作站幾何（已定案，勿改）】
+沿西北—東南軸排列，順序固定：螢幕（桌面西北端）→ 鍵盤＋滑鼠 → 小人。
+- 螢幕：寬邊沿 y 軸，斜切 transform(1,-0.63,0,1) 繪製，面朝東南小人；
+  名牌（Agent 稱呼＋忙碌燈）掛在螢幕正上方。
+- 鍵盤：平放桌面，寬邊沿 y 軸平行螢幕底邊、深邊沿 x 軸指向小人，
+  以桌面雙軸基底 transform(-0.846,0.533, 0.846,0.533) 繪製平行四邊形，
+  3 排×11 列小按鍵，位置靠近小人手邊。
+- 滑鼠：鍵盤右手側（-y 方向）。
+- 小人：桌子東南側，背向鏡頭、朝西北方工作（後腦全覆蓋頭髮、露耳與脖子），
+  左手落鍵盤、右手落滑鼠；繪製順序必須在辦公桌之後（較近鏡頭）。
+- 桌長 0.78 格、桌深 0.62 格、桌高 0.78 格；小人貼近螢幕。
+- 每桌桌面西南角有不同小擺置：盆栽/疊書/檯燈/相框/小風扇/小公仔。
+
+【繪製順序（painter's algorithm）】
+drawRoom() → drawBoards() → 依 (gx+gy) 由小到大排序的工作站
+（每站內：drawDesk() → drawPixelWorker()）→ drawDoc()（飛行文書最上層）。
+排序錯誤會出現前排擋後排、桌面蓋住小人等遮擋 bug。
+
+【狀態 → 視覺對應（接真實資料時替換資料來源即可）】
+- agent.idle     小人坐直呼吸、螢幕顯示「待機」、偶爾冒 z
+- agent.working  低頭埋頭、雙手快速交替敲鍵盤/滑鼠、汗珠飛濺、
+                 螢幕捲動程式碼、名牌忙碌燈閃爍、文件堆變高
+- task.handoff   文書信封沿拋物線在桌間飛行；完成後飛向左牆進度看板
+- board.progress 左牆看板：整體進度 %、進度條、五個里程碑節點
+- board.pending_human 右牆看板：待人類裁決清單，紅點閃爍（建議接點擊跳轉裁決 UI）
+
+【建議資料介面（開發套皮時對接後端/WebSocket）】
+{
+  "agents":  [{ "id":"planner", "name":"規劃", "state":"idle|working",
+                "hair":"#2b2b2b", "shirt":"#e53b44" }],
+  "progress": 0-100,
+  "milestones": [{ "label":"需求確認", "done":true }],
+  "pendingHuman": [{ "label":"核准採購單 #12", "urgent":true }],
+  "handoff": { "from":"planner", "to":"dev" }   // 或 "to":"board" 表完成
+}
+本檔以 AGENTS / progress / tasksDone / pending / docs 變數模擬上述資料，
+並以 setInterval 隨機派工示範動畫；正式版移除模擬、改由事件驅動：
+收到 handoff 事件 → sendDoc(fromIdx,toIdx)；agent 狀態變化 → 改 state。
+
+【主要函式】
+- iso(x,y,z)          房間座標 → 螢幕座標
+- drawRoom()          牆/地板/地毯/掛鐘/盆栽
+- drawBoards()        左右牆看板（貼牆斜切）
+- drawDesk(w)         等角辦公桌＋螢幕/鍵盤/滑鼠/文件堆/馬克杯/擺置/名牌
+- drawPixelWorker(w)  點陣小人（背影；正式版可換 sprite sheet 逐幀動畫，
+                      idle 2 幀、working 4 幀含汗珠，image-rendering:pixelated）
+- drawDoc(d)          飛行文書信封（拋物線＋拖尾）
+- step()              主迴圈 requestAnimationFrame；tick 為全域幀計數
+
+【客製化入口】
+- 改 Agent 名稱/髮色/衣色：AGENTS 陣列
+- 改桌位：SLOTS 陣列（房間格座標）；桌數按鈕 data-desks
+- 改看板內容：drawBoards() 內的 labels / pending
+- 改傾斜角度：UY/VY（目前 34）＋看板與螢幕斜率（目前 0.63）同步調整
+================================================================================
+
+【套皮版（FBF 辦公室）要改成什麼】
+本檔保留視覺幾何不動，只換資料層：
+1. AGENTS 陣列 → 由 /api/office/state 的 agents 帶入（依角色配色、含 state 與手上的單）。
+2. 桌數按鈕 → 跟著席位數自動（3–6 張，概念圖支援的範圍）。
+3. tasksDone / labels → milestones（由 live 里程碑帶入）。
+4. pending → pendingHuman（待人類裁決清單，**可點擊開裁決面板**）。
+5. 模擬用的 setInterval 隨機派工 → 移除；改由 handoff 事件觸發文書飛行。
+6. progress 不再由動畫亂加 → 直接吃 API 的整體進度。
+================================================================================
+-->
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FBF 辦公室</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif;
+    background: linear-gradient(160deg,#141824,#1e2438);
+    color: #eef1f8; min-height: 100vh;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 22px 12px 40px;
+  }
+  h1 { font-size: 20px; letter-spacing: 3px; font-weight: 600; }
+  .sub { font-size: 12.5px; color: #93a3c0; margin: 6px 0 16px; }
+  .frame { width: min(960px,100%);
+    border-radius: 14px; overflow: hidden; line-height: 0;
+    box-shadow: 0 18px 50px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.08);
+    max-width: 100%;
+  }
+  canvas { width: 100%; height: auto; display: block; }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:16px; font-size:13px; }
+  .controls .label { color:#93a3c0; }
+  button {
+    font-family:inherit; font-size:13px; cursor:pointer;
+    background:#262e47; color:#eef1f8; border:1px solid #3a4568;
+    border-radius:8px; padding:7px 15px; transition:all .15s;
+  }
+  button:hover { background:#33406a; }
+  button.on { background:#f5b942; color:#1a1c2c; border-color:#f5b942; font-weight:600; }
+  .notes {
+    max-width:960px; width:100%; margin-top:24px;
+    background:rgba(255,255,255,.04); border:1px solid #2c3552;
+    border-radius:12px; padding:16px 22px; font-size:13.5px; line-height:1.95;
+  }
+  .notes h2 { font-size:15px; color:#f5b942; margin-bottom:6px; }
+  .notes code { background:#141824; padding:1px 7px; border-radius:4px; color:#a7f070; font-size:12.5px; }
+  .notes li { margin-left:18px; }
+  /* 裁決面板（待人類裁決項目點擊後開啟；本版唯讀） */
+  .sheet{
+    width:min(960px,100%); margin-top:18px; background:rgba(255,255,255,.04);
+    border:1px solid #2c3552; border-radius:12px; padding:16px 22px;
+    font-size:13.5px; line-height:1.9; display:none;
+  }
+  .sheet.open{ display:block; }
+  .sheet h2 { font-size:15px; color:#ff6b74; margin-bottom:4px; }
+  .sheet .meta { color:#93a3c0; font-size:12.5px; }
+  .sheet code{ background:#141824; padding:2px 8px; border-radius:5px; color:#a7f070;
+    font-size:12.5px; display:inline-block; margin-top:6px; white-space:pre-wrap; }
+  .sheet .cmd{ display:block; margin-top:8px; user-select:all; }
+  .sheet .hint{ color:#7e8cab; font-size:12px; margin-top:8px; }
+  .status-line{ color:#7e8cab; font-size:12px; }
+  /* 需要你裁決（**左側對話框**，畫面左邊；開頁就看到） */
+  /* 版面：左＝待裁決對話框，右＝辦公室動畫。
+     **辦公室居於畫面中央**（使用者指定）：canvas 佔滿寬度並置中，
+     對話框浮在左邊（疊在 canvas 左側的深色留白上，不壓到房間）。
+     視窗太窄時改回左右並排（浮在 canvas 上會擋住辦公室）。 */
+  .layout{ position:relative; width:100%; }
+  .side{ position:absolute; left:0; top:0; width:min(260px,100%); z-index:5; }
+  .main{ width:100%; display:flex; justify-content:center; }
+  .frame{ width:min(960px,100%); }
+  .decide{ background:rgba(229,59,68,.10); border:1px solid #a3363f;
+    border-radius:12px; padding:13px 16px; }
+  .decide.hidden{ display:none; }
+  /* 引擎停擺（**引擎自己的問題**，不是等人裁決 → 用不同的顏色別混在一起） */
+  .stall{ background:rgba(245,185,66,.10); border:1px solid #8a6d3b;
+    border-radius:12px; padding:11px 14px; margin-bottom:11px; }
+  .stall.hidden{ display:none; }
+  .stall .t{ color:#ffe08a; font-size:13px; font-weight:700; line-height:1.7; }
+  .stall .d{ color:#e6c98a; font-size:12px; margin-top:5px; line-height:1.7; }
+  .decide h2{ font-size:16px; color:#ff6b74; margin-bottom:2px; }
+  .decide h2 .cnt{ background:#e53b44; color:#fff; border-radius:9px;
+    padding:1px 9px; font-size:13px; margin-left:6px; }
+  .decide .lead{ color:#e6b9bd; font-size:12.5px; margin-bottom:9px; }
+  .decide .item{ background:rgba(0,0,0,.28); border:1px solid #6b2b31;
+    border-radius:10px; padding:10px 13px; margin-top:9px; }
+  .decide .item .t{ color:#fff; font-size:14px; font-weight:600; }
+  .decide .item .t .id{ color:#f5b942; font-family:ui-monospace,Menlo,monospace;
+    margin-right:7px; }
+  .decide .item .why{ color:#f0c8cc; font-size:12.5px; margin-top:4px; line-height:1.7; }
+  .decide .item .why .code{ color:#ff9d9d; font-family:ui-monospace,Menlo,monospace; }
+  .decide .item .meta{ color:#93a3c0; font-size:11.5px; margin-top:3px; }
+  .decide .sec{ margin-top:9px; border-top:1px solid #57242a; padding-top:8px; }
+  .decide .sec h3{ font-size:12.5px; color:#f5b942; margin-bottom:5px; }
+  .decide details.sec>summary{ cursor:pointer; color:#f5b942; font-size:12.5px;
+    list-style:none; }
+  .decide details.sec>summary::-webkit-details-marker{ display:none; }
+  .decide details.sec>summary::before{ content:'▸ '; }
+  .decide details.sec[open]>summary::before{ content:'▾ '; }
+  .decide .sec .line{ color:#d9e0f0; font-size:12.5px; line-height:1.7;
+    white-space:pre-wrap; word-break:break-word; }
+  .decide .sec .line.dim{ color:#93a3c0; }
+  .decide .sec .diffold{ color:#ff9d9d; }
+  .decide .sec .diffnew{ color:#a7f070; }
+  .decide .msgs{ max-height:320px; overflow:auto; }
+  .decide .msg{ background:rgba(255,255,255,.05); border-left:2px solid #f5b942;
+    border-radius:0 6px 6px 0; padding:6px 9px; margin-top:6px;
+    font-size:12.5px; color:#e6ebf5; white-space:pre-wrap; word-break:break-word; }
+  .decide .askrow{ display:flex; flex-direction:column; gap:6px; margin-top:7px; }
+  .decide .askrow textarea{ width:100%; min-height:56px; max-height:120px; resize:vertical;
+    background:#141824; color:#eef1f8; border:1px solid #3a4568; border-radius:8px;
+    padding:7px 9px; font-family:inherit; font-size:12.5px; }
+  .decide .askrow button{ align-self:flex-start; }
+  .decide .sent{ color:#a7f070; font-size:11.5px; margin-top:5px; }
+  /* 需要人回覆（產能諮詢） */
+  .ask{ width:min(960px,100%); margin-top:16px; background:rgba(245,185,66,.06);
+    border:1px solid #6b5a2c; border-radius:12px; padding:14px 22px; }
+  .ask h2{ font-size:15px; color:#f5b942; margin-bottom:6px; }
+  .ask .q{ color:#eef1f8; font-size:13.5px; line-height:1.8; }
+  .ask .meta{ color:#93a3c0; font-size:12px; margin-top:4px; }
+  .ask .opts{ display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+  .ask textarea{ width:100%; margin-top:10px; min-height:64px; resize:vertical;
+    background:#141824; color:#eef1f8; border:1px solid #3a4568; border-radius:8px;
+    padding:8px 10px; font-family:inherit; font-size:13px; }
+  .ask .done{ color:#a7f070; font-size:12.5px; margin-top:8px; }
+  @media (max-width: 1040px) {
+    /* 視窗不夠寬 → 對話框改回佔位（不疊在辦公室上） */
+    .layout{ display:flex; gap:12px; align-items:flex-start; }
+    .side{ position:static; flex:0 0 auto; }
+    .main{ flex:1 1 auto; min-width:0; }
+  }
+  @media (max-width: 640px) {
+    body { padding: 14px 8px 28px; }
+    h1 { font-size: 17px; }
+    .notes { font-size: 12.5px; padding: 12px 14px; line-height: 1.8; }
+    button { padding: 8px 12px; }
+    .layout { flex-direction: column; }
+    .side { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<h1 id="officeTitle">FBF 辦公室</h1>
+<div class="sub" id="officeSub">載入中…</div>
+
+<div class="layout">
+  <div class="side">
+    <div class="stall hidden" id="stallBox"></div>
+    <div class="decide hidden" id="decideBox">
+      <h2>⚠ 需要你裁決<span class="cnt" id="decideCnt">0</span></h2>
+      <div class="lead">工作流停在等你裁決。先看「為什麼停住」，需要問人就在框裡直接問。</div>
+      <div id="decideList"></div>
+    </div>
+  </div>
+  <div class="main">
+    <div class="frame"><canvas id="cv" width="960" height="600"></canvas></div>
+  </div>
+</div>
+
+<div class="controls">
+  <span class="label">席位：</span>
+  <span class="label" id="seatCount">—</span>
+  <span class="label" style="margin-left:12px">動畫：</span>
+  <button id="btnPause">暫停</button>
+  <button id="btnRefresh">重新載入</button>
+  <span class="status-line" id="statusLine"></span>
+</div>
+
+<div class="ask" id="askBox">
+  <h2>需要人回覆</h2>
+  <div id="askList"></div>
+</div>
+
+<div class="sheet" id="decisionSheet">
+  <h2 id="decisionTitle">待人類裁決</h2>
+  <div class="meta" id="decisionMeta"></div>
+  <code class="cmd" id="decisionCmd"></code>
+  <div class="hint">本頁為唯讀檢視；裁決由人從終端機執行（引擎的裁決入口只在人類控制面，
+    不開放給 session）。</div>
+</div>
+
+<div class="notes">
+  <h2>這一頁是什麼</h2>
+  <ul>
+    <li>點陣小人辦公室＝<strong>live 工作流狀態</strong>：每張桌是一個席位，
+      小人在敲鍵盤＝那個席位手上有一棒正在做；名牌下方是工單代號與棒別。</li>
+    <li>左牆看板＝整體進度與里程碑；右牆看板＝<strong>待人類裁決清單</strong>（點項目可看細節與裁決命令）。</li>
+    <li>文書信封＝交件事件：從交件者的桌子飛到下一棒的桌子；飛向左牆＝那張單完成收件。</li>
+    <li>視覺規格＝定案版 v4.2（<code>design/pixel-office-concept.html</code>），幾何一律不動。</li>
+  </ul>
+</div>
+
+<script>
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+// 舊版手機瀏覽器 roundRect polyfill
+if(!CanvasRenderingContext2D.prototype.roundRect){
+  CanvasRenderingContext2D.prototype.roundRect=function(x,y,w,h,r){
+    r=Math.min(r,w/2,h/2);
+    this.moveTo(x+r,y);
+    this.arcTo(x+w,y,x+w,y+h,r); this.arcTo(x+w,y+h,x,y+h,r);
+    this.arcTo(x,y+h,x,y,r); this.arcTo(x,y,x+w,y,r);
+    this.closePath(); return this;
+  };
+}
+// 微信 X5 內核舊版 ellipse polyfill
+if(!CanvasRenderingContext2D.prototype.ellipse){
+  CanvasRenderingContext2D.prototype.ellipse=function(x,y,rx,ry,rot,a0,a1){
+    this.save(); this.translate(x,y); this.rotate(rot); this.scale(rx,ry);
+    this.arc(0,0,1,a0,a1); this.restore(); return this;
+  };
+}
+// 依裝置像素比放大 backing store，手機上不糊；邏輯座標維持 960×600
+let DPR=1;
+function fitCanvas(){
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  cv.width=960*DPR; cv.height=600*DPR;
+}
+fitCanvas();
+window.addEventListener('resize',fitCanvas);
+const W=960,H=600;
+
+// ===== 等角投影：房間座標 (x 向右下、y 向左下、z 向上) → 螢幕座標 =====
+const OX=480, OY=196;              // 房間牆角（地板原點）在螢幕上的位置
+const UX=54, UY=34;                // x 軸單位向量（向右下 30°）
+const VX=-54, VY=34;               // y 軸單位向量（向左下 30°）
+const UZ=54;                       // z 軸單位（向上）
+const ROOM={x:7.6, y:7.6, z:3.1};  // 房間尺寸（格）
+function iso(x,y,z){ return [OX + x*UX + y*VX, OY + x*UY + y*VY - (z||0)*UZ]; }
+function poly(pts,fill){
+  ctx.beginPath(); ctx.moveTo(pts[0][0],pts[0][1]);
+  for(let i=1;i<pts.length;i++) ctx.lineTo(pts[i][0],pts[i][1]);
+  ctx.closePath(); ctx.fillStyle=fill; ctx.fill();
+}
+function line(a,b,style,w){
+  ctx.beginPath(); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]);
+  ctx.strokeStyle=style; ctx.lineWidth=w||1.5; ctx.stroke();
+}
+function rrect(x,y,w,h,r,fill){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); ctx.fillStyle=fill; ctx.fill(); }
+function text(s,x,y,c,size,align,weight){
+  ctx.fillStyle=c; ctx.font=(weight||600)+' '+size+'px "Segoe UI","Microsoft JhengHei",sans-serif';
+  ctx.textAlign=align||'left'; ctx.textBaseline='top'; ctx.fillText(s,x,y);
+}
+function shadow(x,y,rx,ry,a){
+  ctx.beginPath(); ctx.ellipse(x,y,rx,ry,0,0,Math.PI*2);
+  ctx.fillStyle='rgba(20,16,40,'+(a||.22)+')'; ctx.fill();
+}
+
+// ===== 真實資料層（/api/office/state） =====
+const ROLE_NAME={PLANNER:'規劃',THINKER:'思考',WORKER:'施工'};
+// 依角色配色；同角色多席時依序取不同色
+const ROLE_STYLE={
+  PLANNER:[{hair:'#2b2b2b',shirt:'#e53b44'},{hair:'#5d275d',shirt:'#ff77a8'}],
+  THINKER:[{hair:'#7a4a21',shirt:'#41a6f6'},{hair:'#5d275d',shirt:'#38b6c9'}],
+  WORKER:[{hair:'#14141f',shirt:'#57b84a'},{hair:'#b55088',shirt:'#f5b942'},
+          {hair:'#8a6d3b',shirt:'#e8e8f0'}]
+};
+// 桌位（房間格座標，兩排交錯）——視覺定案，不動
+const SLOTS=[[1.5,1.15],[3.9,1.15],[6.3,1.15],[1.5,4.95],[3.9,4.95],[6.3,4.95]];
+let workers=[], docs=[];
+let progress=0, milestones=[], pending=[];
+let pendingItems=[];
+let paused=false, tick=0;
+let seenHandoff={};          // 已播過的交件事件 id
+let agentIndex={};           // 席位代號 → 桌號
+const MAX_PENDING=3;
+
+function deskTopPoint(w){ return iso(w.gx,w.gy,0.78); }
+function sendDoc(fromIdx,toIdx,toBoard){
+  const f=fromIdx==null?iso(0.3,7.0,1.1):deskTopPoint(workers[fromIdx]);
+  const t=toBoard?iso(2.6,0,2.0):deskTopPoint(workers[toIdx]);
+  if(!toBoard && !workers[toIdx]) return;
+  docs.push({fx:f[0],fy:f[1]-14,tx:t[0],ty:t[1]-14,t:0,dur:62,toBoard:!!toBoard,toIdx});
+}
+
+// 依 API 帶來的席位重排桌子（席位數 3–6）
+function layout(agents){
+  const n=Math.min(agents.length,SLOTS.length);
+  workers=SLOTS.slice(0,n).map((s,i)=>{
+    const [sx,sy]=iso(s[0],s[1],0);
+    return {gx:s[0],gy:s[1],x:sx,y:sy,agent:agents[i],state:'idle',phase:i*41};
+  });
+  agentIndex={};
+  agents.forEach((a,i)=>{ if(i<workers.length) agentIndex[a.id]=i; });
+}
+
+function applyState(data){
+  const agents=(data.agents||[]).slice(0,SLOTS.length);
+  if(agents.length!==workers.length || agents.some((a,i)=>!workers[i]||workers[i].agent.id!==a.id)){
+    layout(agents);
+  }
+  agents.forEach((a,i)=>{
+    const w=workers[i]; if(!w) return;
+    w.agent=a;
+    // 三種狀態：working=手上真的有那一棒；busy=人正在跑（回合或背景工作）
+    // 但手上沒有那一棒；idle=待機。busy 不能畫成「敲鍵盤」，
+    // 但小人本身必須看得出在忙（2026-12-16 使用者：人一樣顯示忙碌狀態）。
+    w.state=a.state==='working'?'working':(a.busy?'busy':'idle');
+  });
+  progress=Math.max(0,Math.min(100,Number(data.progress)||0));
+  milestones=(data.milestones||[]).slice(0,5);
+  pending=(data.pendingHuman||[]).slice(0,MAX_PENDING);
+  (data.pendingHuman||[]).slice(MAX_PENDING).forEach(p=>{ pending.push({label:'…還有 '+(data.pendingHuman.length-MAX_PENDING)+' 項',more:true}); });
+  pendingItems=(data.pendingHuman||[]);
+  // 交件事件 → 文書飛行（新事件才播）
+  (data.handoff||[]).forEach(ev=>{
+    if(seenHandoff[ev.id]) return;
+    seenHandoff[ev.id]=1;
+    const fromIdx=ev.from!=null&&agentIndex[ev.from]!=null?agentIndex[ev.from]:null;
+    const toIdx=ev.to&&ev.to!=='board'&&agentIndex[ev.to]!=null?agentIndex[ev.to]:null;
+    if(toIdx!=null) sendDoc(fromIdx,toIdx,false);
+    else sendDoc(fromIdx,null,true);
+  });
+  // 頁首資訊
+  const proj=data.project||{};
+  document.getElementById('officeTitle').textContent='FBF 辦公室 · '+(proj.code||'');
+  document.getElementById('officeSub').textContent=
+    (proj.name||'')+' ｜ 進度 '+progress.toFixed(0)+'%'
+    +((data.waiting||[]).length?(' ｜ 等席位 '+(data.waiting||[]).length+' 項'):'')
+    +' ｜ 資料時間 '+(data.generated_at||'');
+  document.getElementById('seatCount').textContent=agents.length+' 席（'+agents.map(a=>a.id).join('、')+'）';
+  const waiting=(data.waiting||[]);
+  const waitingCount=waiting.length;
+  // **掛不到任何名牌上的等待單**（原席位走了、引擎在等一個空閒席位）
+  // → 要在狀態列講出來，否則那張單在畫面上完全看不見（等于沒有發生）。
+  const loose=(waiting.filter(w=>!w.seat)).map(w=>w.id+' '+w.reason).join('、');
+  // **引擎停擺**（2026-12-17）：沒有棒開著、沒人在等、單子卻沒結案
+  // → 這是引擎的問題，不是人的問題 → 一定要講出來，否則畫面一片乾淨，
+  // 使用者只會看到「沒有人在做事」，根本不知道哪裡卡住（live：03:53 永久靜默）。
+  const stalled=(data.stalled||[]);
+  document.getElementById('statusLine').textContent=
+    (stalled.length?('⚠ 引擎停擺 ｜ '):'')
+    +'待裁決 '+(data.pendingHuman||[]).length+' 項'
+    +(waitingCount?(' ｜ 等席位 '+waitingCount+' 項'):'')
+    +(loose?('：'+loose):'')
+    +(stalled.length?(' ｜ '+stalled[0].reason):'');
+  // 分頁標題帶數字 → 分頁切到別處時也看得到有幾項等著裁決
+  const n=(data.pendingHuman||[]).length;
+  document.title=(stalled.length?('⚠ 引擎停擺 ｜ '):'')+(n?('⚠ '+n+' 項待裁決 ｜ '):'')+'FBF 辦公室';
+  renderPending(data.pendingHuman||[]);
+  renderAdvisories(data.capacityAdvisories||[]);
+  renderStalled(stalled);
+}
+
+// ===== 引擎停擺（紅框）=====
+function renderStalled(list){
+  const box=document.getElementById('stallBox');
+  if(!list.length){ box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const s=list[0];
+  let html='<div class="t">⚠ '+esc(s.reason)+'</div>';
+  if((s.details||[]).length)
+    html+='<div class="d">'+s.details.map(d=>esc(d)).join('；')+'</div>';
+  box.innerHTML=html;
+}
+
+// ===== 需要你裁決（左側對話框；開頁就看到，不用去畫布上找） =====
+function esc(s){ return String(s==null?'':s)
+  .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+//: **草稿保留**：頁面每 4 秒重畫一次 → 輸入框會被換掉，
+//: 焦點與打好的字就沒了（實測「打兩個字就跳掉」）。
+//: → 每個待裁決項目的輸入內容記在這裡，重畫後還原（含焦點與游標位置）。
+let pendingDrafts={};
+//: **重畫指紋**：內容沒變就不重畫 DOM。
+//: 實測（2026-12-15）：每 4 秒整段重畫 → 回覆區捲動位置被重設 →
+//: 使用者「根本沒辦法捲下去看完 P1 的回覆」。
+let pendingSig='';
+function pendingSignature(list){
+  return JSON.stringify(list.map(p=>[
+    p.id,p.title,p.reason,p.state,p.seat,
+    (p.roleMessages||[]).length,
+    (p.roleMessages||[])[0]?String((p.roleMessages||[])[0].text).slice(0,120):'',
+    (p.askStatus||{}).state,(p.askStatus||{}).at]));
+}
+function renderPending(list){
+  const box=document.getElementById('decideBox');
+  const lst=document.getElementById('decideList');
+  if(!list.length){ box.classList.add('hidden'); lst.innerHTML=''; pendingSig=''; return; }
+  box.classList.remove('hidden');
+  document.getElementById('decideCnt').textContent=list.length;
+  // **內容沒變 → 完全不動 DOM**（捲動位置與焦點自然保留）
+  const sig=pendingSignature(list);
+  if(sig===pendingSig) return;
+  pendingSig=sig;
+  // 記下正在打字的欄位與游標（重畫後要還原）
+  const act=document.activeElement;
+  const actId=(act&&act.tagName==='TEXTAREA')?act.dataset.q:null;
+  const actPos=(act&&act.tagName==='TEXTAREA')?act.selectionStart:null;
+  // 記下每個回覆區的捲動位置與「是否在底部」
+  const scrolls=[];
+  lst.querySelectorAll('.msgs').forEach(el=>{
+    scrolls.push({top:el.scrollTop,
+      atBottom:(el.scrollTop+el.clientHeight>=el.scrollHeight-6)});
+  });
+  const pageY=window.scrollY;
+  lst.innerHTML=list.map((p,i)=>{
+    return '<div class="item" data-pending="'+i+'">'+
+      '<div class="t"><span class="id">'+esc(p.id)+'</span>'+esc(p.title||'')+'</div>'+
+      '<div class="why">'+(p.reasonText?esc(p.reasonText):
+        ('原因代碼 <span class="code">'+esc(p.reason||'（未標）')+'</span>'))+'</div>'+
+      '<div class="meta">'+
+        (p.kind==='issue'?'ISSUE':'工單')+
+        (p.state?(' ｜ '+esc(p.state)):'')+
+        (p.seat?(' ｜ 負責 '+esc(p.seat)):'')+
+      '</div>'+
+      '<div class="sec"><h3>問 '+esc(p.seat||'負責角色')+'：為什麼停住？</h3>'+
+      '<div class="askrow">'+
+        '<textarea data-q="'+i+'" placeholder="例：為什麼停在這裡？我該裁決什麼？"></textarea>'+
+        '<button data-ask="'+i+'">送出</button></div>'+
+      '<div class="sent" id="askMsg-'+i+'">'+askStatusText(p)+'</div></div>'+
+      msgsHtml(p)+
+    '</div>';
+  }).join('');
+  // **還原草稿**（這就是「打兩個字就跳掉」的修法）
+  lst.querySelectorAll('textarea[data-q]').forEach(t=>{
+    const key=t.dataset.q;
+    if(pendingDrafts[key]) t.value=pendingDrafts[key];
+    t.addEventListener('input',()=>{ pendingDrafts[key]=t.value; });
+    t.addEventListener('keydown',ev=>{
+      if(ev.key==='Enter'&&(ev.metaKey||ev.ctrlKey)){
+        ev.preventDefault();
+        const b=lst.querySelector('button[data-ask="'+key+'"]');
+        if(b) sendAsk(b);
+      }
+    });
+    if(key===actId){
+      t.focus();
+      try{ t.setSelectionRange(actPos,actPos); }catch(err){}
+    }
+  });
+  // **還原捲動位置**：在底部 → 自動跟到最新；不在底部 → 維持原位（不把人拉回去）
+  lst.querySelectorAll('.msgs').forEach((el,idx)=>{
+    const s=scrolls[idx];
+    if(!s) return;
+    if(s.atBottom) el.scrollTop=el.scrollHeight;
+    else el.scrollTop=s.top;
+  });
+  if(pageY) window.scrollTo(0,pageY);
+  lst.querySelectorAll('button[data-ask]').forEach(b=>{
+    b.addEventListener('click',()=>sendAsk(b));
+  });
+}
+
+// 負責角色自己說的話（它最清楚發生了什麼事）
+function msgsHtml(p){
+  const list=p.roleMessages||[];
+  if(!list.length) return '';
+  let out='<div class="sec"><h3>'+(p.seat||'負責角色')+' 自己說的（最近的說明）</h3><div class="msgs">';
+  list.slice().reverse().forEach(m=>{
+    out+='<div class="msg">'+esc(m.text)+'</div>';
+  });
+  return out+'</div></div>';
+}
+
+// 送問的狀態（送出在背景跑，這裡只把結果講清楚）
+function askStatusText(p){
+  const s=p.askStatus||{};
+  if(!s.state) return '';
+  if(s.state==='sending') return '送出中…（'+(s.at||'')+'）';
+  if(s.ok) return '已送到 '+(p.seat||'負責角色')+'，等它回答（'+(s.at||'')+'）';
+  return '送出失敗：'+(s.detail||s.state||'未知');
+}
+
+async function sendAsk(btn){
+  const i=btn.dataset.ask;
+  const ta=document.querySelector('textarea[data-q="'+i+'"]');
+  const msg=document.getElementById('askMsg-'+i);
+  const q=(ta&&ta.value||'').trim();
+  if(!q){ msg.textContent='要先寫下要問什麼'; return; }
+  const item=pendingItems[i];
+  const targetId=(item&&item.id)||'';
+  btn.disabled=true; msg.textContent='送出中…';
+  try{
+    const res=await fetch('/api/office/ask',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({target_id:targetId, question:q})});
+    const data=await res.json();
+    if(data.ok){
+      msg.textContent=data.message||'已送出，等它回答。';
+      if(ta){ ta.value=''; if(typeof pendingDrafts!=='undefined') pendingDrafts[i]=''; }
+    } else msg.textContent='送出失敗：'+(data.message||data.error||'未知');
+  }catch(err){ msg.textContent='送出失敗：'+err; }
+  btn.disabled=false;
+}
+
+// ===== 產能諮詢（引擎問人要不要多開席位）——人在這裡可以直接回覆 =====
+const DECISIONS=[
+  {id:'keep_as_is',label:'照現況（不加席位）'},
+  {id:'add_seats',label:'加席位'},
+  {id:'open_parallel_work',label:'開一張不依賴前置的單'},
+  {id:'relax_dependency',label:'放寬 depends_on（改 spec）'}
+];
+function renderAdvisories(list){
+  const box=document.getElementById('askList');
+  const pending=list.filter(a=>a.status==='pending');
+  const recent=list.filter(a=>a.status!=='pending').slice(0,3);
+  if(!pending.length){
+    box.innerHTML='<div class="meta">目前沒有待回覆的產能諮詢。</div>'+
+      (recent.length?('<div class="meta" style="margin-top:6px">最近回覆過的：'+
+        recent.map(a=>a.id+' → '+a.decision).join('、')+'</div>'):'');
+    return;
+  }
+  const a=pending[0];
+  box.innerHTML=
+    '<div class="q">'+a.question+'</div>'+
+    '<div class="meta">'+a.id+' ｜ 閒著的席位：'+((a.idle_roles||[]).join('、')||'—')+
+    ' ｜ 卡住的單：'+((a.blocked_works||[]).join('、')||'—')+
+    ' ｜ '+a.created_at+'</div>'+
+    '<div class="opts" id="askOpts"></div>'+
+    '<textarea id="askNote" placeholder="理由（引擎會把這句話記下來當紀錄）"></textarea>'+
+    '<div class="opts"><button id="askSend">送出回覆</button>'+
+    '<span class="meta" id="askMsg"></span></div>';
+  const opts=document.getElementById('askOpts');
+  let picked='keep_as_is';
+  DECISIONS.forEach(d=>{
+    const b=document.createElement('button');
+    b.textContent=d.label;
+    if(d.id===picked) b.classList.add('on');
+    b.addEventListener('click',()=>{
+      picked=d.id;
+      opts.querySelectorAll('button').forEach(x=>x.classList.remove('on'));
+      b.classList.add('on');
+    });
+    opts.appendChild(b);
+  });
+  document.getElementById('askSend').addEventListener('click',async()=>{
+    const note=document.getElementById('askNote').value.trim();
+    const msg=document.getElementById('askMsg');
+    if(!note){ msg.textContent='要先寫理由'; return; }
+    try{
+      const res=await fetch('/api/office/capacity/decision',{
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({advisory_id:a.id, decision:picked, note:note})});
+      const data=await res.json();
+      if(data.ok){ msg.textContent='已回覆：'+picked+'（'+a.id+'）'; refresh(); }
+      else msg.textContent='回覆失敗：'+(data.message||data.error||'未知');
+    }catch(err){ msg.textContent='回覆失敗：'+err; }
+  });
+}
+
+async function refresh(){
+  try{
+    const res=await fetch('/api/office/state',{cache:'no-store'});
+    const data=await res.json();
+    if(data&&data.ok!==false) applyState(data);
+  }catch(err){ document.getElementById('statusLine').textContent='讀不到狀態：'+err; }
+}
+refresh();
+setInterval(refresh,4000);
+
+// ===== 房間（平滑向量風） =====
+function drawRoom(){
+  // 背景
+  let g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#232a45'); g.addColorStop(1,'#171c30');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  const {x:RX,y:RY,z:RZ}=ROOM;
+  // 左牆（y=0 面，沿 x 軸）——較亮
+  g=ctx.createLinearGradient(0,OY-RZ*UZ,0,OY+RX*UY);
+  g.addColorStop(0,'#4d5f9e'); g.addColorStop(1,'#3d4c85');
+  poly([iso(0,0,0),iso(RX,0,0),iso(RX,0,RZ),iso(0,0,RZ)],g);
+  // 右牆（x=0 面，沿 y 軸）——較暗
+  g=ctx.createLinearGradient(0,OY-RZ*UZ,0,OY+RY*VY);
+  g.addColorStop(0,'#3a4878'); g.addColorStop(1,'#2e3a63');
+  poly([iso(0,0,0),iso(0,RY,0),iso(0,RY,RZ),iso(0,0,RZ)],g);
+  // 牆角線＋踢腳板
+  line(iso(0,0,0),iso(0,0,RZ),'rgba(0,0,0,.35)',3);
+  line(iso(0,0,0.14),iso(RX,0,0.14),'rgba(0,0,0,.25)',4);
+  line(iso(0,0,0.14),iso(0,RY,0.14),'rgba(0,0,0,.25)',4);
+  // 地板菱形
+  g=ctx.createLinearGradient(0,OY,0,H);
+  g.addColorStop(0,'#c0935f'); g.addColorStop(1,'#8a5f36');
+  poly([iso(0,0,0),iso(RX,0,0),iso(RX,RY,0),iso(0,RY,0)],g);
+  // 地板格線
+  ctx.strokeStyle='rgba(90,55,25,.35)'; ctx.lineWidth=1.5;
+  for(let i=1;i<RX;i++) line(iso(i,0,0),iso(i,RY,0),'rgba(90,55,25,.35)');
+  for(let i=1;i<RY;i++) line(iso(0,i,0),iso(RX,i,0),'rgba(90,55,25,.35)');
+  // 地毯（中央菱形）
+  poly([iso(1.1,1.0,0.01),iso(6.7,1.0,0.01),iso(6.7,6.6,0.01),iso(1.1,6.6,0.01)],'rgba(70,84,140,.45)');
+  poly([iso(1.35,1.25,0.02),iso(6.45,1.25,0.02),iso(6.45,6.35,0.02),iso(1.35,6.35,0.02)],'rgba(88,104,165,.4)');
+  // 掛鐘（牆角上方）
+  ctx.beginPath(); ctx.arc(480,74,20,0,Math.PI*2); ctx.fillStyle='#22253d'; ctx.fill();
+  ctx.beginPath(); ctx.arc(480,74,16,0,Math.PI*2); ctx.fillStyle='#f4f6fb'; ctx.fill();
+  const ca=tick*0.008;
+  ctx.strokeStyle='#22253d'; ctx.lineCap='round'; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.moveTo(480,74); ctx.lineTo(480+Math.sin(ca)*10,74-Math.cos(ca)*10); ctx.stroke();
+  ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(480,74); ctx.lineTo(480+Math.sin(ca*12)*7,74-Math.cos(ca*12)*7); ctx.stroke();
+  // 盆栽（房間前角）
+  [[0.55,6.9],[7.0,0.55]].forEach(([gx,gy])=>{
+    const [x,y]=iso(gx,gy,0);
+    shadow(x,y+6,30,9,.3);
+    poly([[x-16,y-26],[x+16,y-26],[x+11,y+6],[x-11,y+6]],'#c05f35');
+    rrect(x-18,y-33,36,10,4,'#a34e2a');
+    ctx.strokeStyle='#2e8b57'; ctx.lineWidth=5; ctx.lineCap='round';
+    [[-17,-72],[-6,-86],[6,-90],[17,-74],[0,-66]].forEach(([dx,dy])=>{
+      ctx.beginPath(); ctx.moveTo(x,y-30);
+      ctx.quadraticCurveTo(x+dx*.6,y-30+dy*.55,x+dx,y-30+dy); ctx.stroke();
+    });
+  });
+}
+
+// 把繪圖座標系貼到牆面：left=左牆(y=0)，right=右牆(x=0)
+// 牆面局部座標：u 沿牆水平（0..~500），v 向下（0..RZ*UZ）
+function wallPlane(side,draw){
+  ctx.save();
+  const o=iso(0,0,ROOM.z);
+  if(side==='left') ctx.transform(UX/54,UY/54,0,1,o[0],o[1]);       // u 沿 x 軸
+  else ctx.transform(VX/54,VY/54,0,1,o[0],o[1]);                     // u 沿 y 軸（向左）
+  draw();
+  ctx.restore();
+}
+
+function drawBoards(){
+  // 左牆：整體工作進度（沿 x 軸向右下傾斜貼牆）
+  // 往上挪一點：里程碑節點那列原本會被前排桌子的螢幕/名牌蓋住（內容位置微調，幾何不動）
+  ctx.save(); ctx.transform(1,0.63,0,1,520,22);
+  rrect(0,0,330,112,12,'#8a6d3b');
+  rrect(7,7,316,98,9,'#171a2e');
+  text('整體工作進度',24,16,'#f5b942',20);
+  text(progress.toFixed(0)+'%',306,14,'#a7f070',23,'right',700);
+  rrect(24,48,282,14,7,'#0c0e1c');
+  if(progress>0) rrect(24,48,282*progress/100,14,7,'#57b84a');
+  const ms=milestones.length?milestones:[{label:'—',done:false}];
+  const stepX=ms.length>1?262/(ms.length-1):262;
+  const shortLb=s=>{ s=String(s||''); return s.length>5?s.slice(0,4)+'…':s; };
+  ms.forEach((m,i)=>{
+    const x=24+i*stepX,y=72;
+    ctx.beginPath(); ctx.arc(x+8,y+8,8,0,Math.PI*2);
+    ctx.fillStyle=m.done?'#57b84a':'#39415f'; ctx.fill();
+    if(m.done) text('✓',x+8,y+1,'#fff',12,'center',700);
+    text(shortLb(m.label),x+8,y+20,m.done?'#eef1f8':'#7e8cab',10.5,'center');
+  });
+  ctx.restore();
+  // 右牆：待人類裁決（沿 y 軸，閱讀方向向右上傾斜貼牆）
+  // **視覺幾何不動**：只在原徽章的位置上多說一句「要問誰」，
+  // 不新增任何貼到房間裡的看板（會壓到地板與桌子）。
+  ctx.save(); ctx.transform(1,-0.63,0,1,130,242);
+  rrect(0,0,300,112,12,'#8a6d3b');
+  rrect(7,7,286,98,9,'#2a1420');
+  text('⚠ 待人類裁決',24,16,'#ff6b74',20);
+  const list=pending.length?pending:[{label:'目前沒有待裁決事項'}];
+  list.forEach((p,i)=>{
+    const y=48+i*21, on=!p.blink||(tick>>4)%2===0;
+    ctx.beginPath(); ctx.arc(32,y+7,5.5,0,Math.PI*2);
+    ctx.fillStyle=on?'#e53b44':'#5d2030'; ctx.fill();
+    if(on){ ctx.beginPath(); ctx.arc(32,y+7,10,0,Math.PI*2);
+      ctx.strokeStyle='rgba(229,59,68,.45)'; ctx.lineWidth=2; ctx.stroke(); }
+    text(p.label,48,y,on?'#fff':'#9a8a96',14.5);
+    if(p.more){ text('更多',254,y+1,'#9a8a7a',11.5,'center',700); }
+    else {
+      // 徽章寫「要問 P1」而不是只有「待裁決」→ 看板本身說得出下一步找誰
+      const ask=(pendingItems[i]&&pendingItems[i].seat)?('問 '+pendingItems[i].seat):'待裁決';
+      rrect(214,y-2,66,20,10,on?'#f5b942':'#4a3a2a');
+      text(ask,247,y+1,on?'#1a1c2c':'#9a8a7a',11.5,'center',700);
+    }
+  });
+  ctx.restore();
+}
+
+// ===== 點陣小人（唯一像素風） =====
+function drawPixelWorker(w){
+  const working=w.state==='working';
+  const busy=!working && w.state==='busy';        // 人正在跑但手上沒有那一棒
+  const bx=w.x+62, by=w.y+16;                    // 坐在桌子東南側（+x），面對西北方螢幕，背向鏡頭
+  const bob=working?Math.sin(tick*.55+w.phase)*2.2
+          :(busy?Math.sin(tick*.34+w.phase)*1.7:Math.sin(tick*.06+w.phase)*1.1);
+  const lean=working?9:(busy?5:0);               // 忙碌時也會往前靠（看得出人在忙）
+  const hx=bx, hy=w.y-85+bob+lean;
+  const P=3.6;
+  const px=(gx,gy,gw,gh,c)=>{ ctx.fillStyle=c; ctx.fillRect(hx+(gx-8)*P,hy+gy*P,gw*P,gh*P); };
+  // 椅子（向量風）
+  shadow(bx,by+22,42,11,.3);
+  rrect(bx-25,by-64,50,66,12,'#333c57');
+  rrect(bx-25,by-64,50,15,7,'#414e73');
+  // 身體（背影）
+  px(2,15,12,9,w.agent.shirt);
+  px(2,15,12,2,'rgba(0,0,0,.20)');
+  px(7,17,2,7,'rgba(0,0,0,.18)');                 // 背部中線
+  // 頭（後腦：頭髮全覆蓋，朝西北方螢幕）
+  px(2,0,12,13,w.agent.hair);
+  px(2,10,12,3,w.agent.hair);
+  px(1,7,1,4,'#ffcc99'); px(14,7,1,4,'#ffcc99');  // 耳朵
+  px(6,13,4,2,'#ffcc99');                         // 脖子
+  px(3,2,4,2,'rgba(255,255,255,.22)');            // 頭髮高光
+  if(working){
+    for(let i=0;i<4;i++){                         // 汗珠
+      const ph=(tick*.09+i*.27+w.phase)%1;
+      const sx=hx+(i%2?15:-17)*P+Math.sin(ph*6)*3, sy=hy+(1-ph*7)*P;
+      ctx.fillStyle='#73eff7';
+      ctx.fillRect(sx,sy,P*1.1,P*1.5); ctx.fillRect(sx+P*.3,sy-P*.8,P*.5,P*.8);
+    }
+    if((tick>>3)%2===0){ px(-2,-2,2,1,'#f5b942'); px(16,-2,2,1,'#f5b942'); }
+  } else if(busy){
+    // **人正在跑，但手上沒有那一棒**（回合進行中／背景工作未完）。
+    // 小人本身必須看得出在忙 → 頭上轉圈圈＋肩線發亮；
+    // 但**不畫敲鍵盤**（敲鍵盤＝手上真的有單，界線不能糊掉）。
+    ctx.beginPath(); ctx.arc(hx,hy-16,10,(tick*.16)%(Math.PI*2),((tick*.16)%(Math.PI*2))+1.7);
+    ctx.strokeStyle='#38b6c9'; ctx.lineWidth=2.4; ctx.stroke();
+    if((tick>>3)%2===0){ px(-2,-2,2,1,'#38b6c9'); px(16,-2,2,1,'#38b6c9'); }
+    // 肩膀上的一道亮線（呼吸式明暗）
+    ctx.fillStyle=(tick>>4)%2?'rgba(56,182,201,.55)':'rgba(56,182,201,.18)';
+    ctx.fillRect(hx+(2-8)*P,hy+15*P,12*P,2);
+  } else {
+    if((tick>>5)%3===0) text('z',hx+16*P,hy-4*P,'#93a3c0',16,'left',700);
+  }
+  // 雙手向前（西北方）：左手落在鍵盤、右手落在滑鼠上，敲擊快速交替
+  const tapL=working?((tick>>1)%2)*1.6:0, tapR=working?(((tick>>1)+1)%2)*1.6:0;
+  px(-3,17-tapL,6,3,w.agent.shirt); px(-6,15-tapL,4,3,'#ffcc99');
+  px(2,18-tapR,5,3,w.agent.shirt);  px(-1,16-tapR,4,3,'#ffcc99');
+}
+
+// ===== 等角辦公桌 =====
+function drawDesk(w){
+  const working=w.state==='working';
+  const dx=0.78, dy=0.62, dz=0.78;               // 桌半寬/半深/高（格）
+  const c=(ox,oy,z)=>iso(w.gx+ox,w.gy+oy,z);
+  shadow(w.x,w.y+14,86,20,.3);
+  // 桌體兩側面
+  poly([c(-dx,dy,dz),c(dx,dy,dz),c(dx,dy,0),c(-dx,dy,0)],'#8a5a30');   // 前面（y+）
+  poly([c(dx,-dy,dz),c(dx,dy,dz),c(dx,dy,0),c(dx,-dy,0)],'#75502a');   // 右面（x+）
+  // 桌面
+  let g=ctx.createLinearGradient(0,w.y-70,0,w.y);
+  g.addColorStop(0,'#d29c5c'); g.addColorStop(1,'#b07c42');
+  poly([c(-dx,-dy,dz),c(dx,-dy,dz),c(dx,dy,dz),c(-dx,dy,dz)],g);
+  // 螢幕（面向小人，微斜立在桌面後緣）
+  const [mx,my]=iso(w.gx-0.48,w.gy-0.12,dz);
+  ctx.save(); ctx.translate(mx,my); ctx.transform(1,-0.63,0,1,0,0);
+  rrect(-36,-52,72,48,5,'#1c2033');
+  rrect(-32,-48,64,40,3,working?'#14344d':'#2e3a63');
+  if(working){
+    for(let i=0;i<5;i++){
+      const lw=14+((tick*2+i*11+w.phase*3)%36);
+      rrect(-28,-43+i*7.4,lw,3.6,1.8,i%2?'#a7f070':'#73eff7');
+    }
+    if((tick>>2)%2===0) rrect(21,-14,7,7,1,'#fff');
+  } else text((w.agent.work&&w.agent.work.id)?('待命 '+w.agent.work.id)
+      :(w.agent.advisory?w.agent.advisory:(w.agent.busy?'忙碌':'待機')),
+      0,-34,w.agent.busy?'#9fe4ee':'#7e8cab',14,'center');
+  ctx.restore();
+  ctx.fillStyle='#1c2033';
+  const [stx,sty]=iso(w.gx-0.48,w.gy-0.08,dz); ctx.fillRect(stx-7,sty-4,14,6);
+  // 鍵盤（桌面平面上：寬邊沿 y 軸平行螢幕底邊，深邊沿 x 軸指向小人）
+  const [kcx,kcy]=iso(w.gx+0.24,w.gy-0.02,dz);
+  ctx.save();
+  // 基底：local x = y 軸單位向量 (-.846,.533)，local y = x 軸單位向量 (.846,.533)
+  ctx.transform(-0.846,0.533,0.846,0.533,kcx,kcy);
+  rrect(-33,-12,66,24,3,'#2c3350');
+  ctx.fillStyle='#66759f';
+  for(let r=0;r<3;r++) for(let i=0;i<11;i++)
+    ctx.fillRect(-30+i*5.6,-9.5+r*6.4,4.4,5);
+  ctx.restore();
+  // 滑鼠（鍵盤右手側：-y 方向，螢幕右上）
+  const msx=kcx+37, msy=kcy-20;
+  ctx.beginPath(); ctx.ellipse(msx,msy,9.5,7,-0.5,0,Math.PI*2);
+  ctx.fillStyle='#f2f5fc'; ctx.fill();
+  ctx.strokeStyle='#8a94b5'; ctx.lineWidth=1.6; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(msx-3,msy-5); ctx.lineTo(msx+2,msy+3);
+  ctx.strokeStyle='#aab6d3'; ctx.lineWidth=1.4; ctx.stroke();
+  // 文件堆（桌面西南側）
+  const pile=working?3+((tick>>4)%3):2;
+  for(let i=0;i<pile;i++){
+    const z=dz+0.02+i*0.045;
+    poly([c(-0.18,0.26,z),c(0.20,0.26,z),c(0.20,0.56,z),c(-0.18,0.56,z)],
+         i===pile-1?'#ffffff':'#dfe4f0');
+  }
+  // 馬克杯（桌面左側）
+  const [cupx,cupy]=iso(w.gx+0.58,w.gy+0.40,dz);
+  ctx.beginPath(); ctx.ellipse(cupx,cupy-4,9,6,0,0,Math.PI*2); ctx.fillStyle='#f5b942'; ctx.fill();
+  ctx.beginPath(); ctx.ellipse(cupx,cupy-6,6.5,3.6,0,0,Math.PI*2); ctx.fillStyle='#6e4a26'; ctx.fill();
+
+  // 每張桌子不同的小擺置（桌面後角）
+  const [dcx,dcy]=iso(w.gx-0.56,w.gy+0.40,dz);
+  ctx.save(); ctx.translate(dcx,dcy); ctx.scale(1.35,1.35); ctx.translate(-dcx,-dcy);
+  const di=workers.indexOf(w)%6;
+  if(di===0){ // 小盆栽
+    poly([[dcx-8,dcy-8],[dcx+8,dcy-8],[dcx+6,dcy+5],[dcx-6,dcy+5]],'#c05f35');
+    ctx.strokeStyle='#2e8b57'; ctx.lineWidth=3.4; ctx.lineCap='round';
+    [[-8,-24],[-2,-30],[5,-28],[9,-20]].forEach(([ox,oy])=>{
+      ctx.beginPath(); ctx.moveTo(dcx,dcy-8);
+      ctx.quadraticCurveTo(dcx+ox*.6,dcy-8+oy*.6,dcx+ox,dcy-8+oy); ctx.stroke();
+    });
+  } else if(di===1){ // 疊書
+    rrect(dcx-13,dcy-6,26,7,2,'#41a6f6');
+    rrect(dcx-11,dcy-13,22,7,2,'#e53b44');
+    rrect(dcx-9,dcy-19,18,6,2,'#f5b942');
+  } else if(di===2){ // 檯燈
+    ctx.strokeStyle='#333c57'; ctx.lineWidth=3.4; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(dcx,dcy+4); ctx.lineTo(dcx-3,dcy-18); ctx.lineTo(dcx-13,dcy-26); ctx.stroke();
+    poly([[dcx-20,dcy-20],[dcx-8,dcy-32],[dcx-2,dcy-24],[dcx-13,dcy-14]],'#f5b942');
+    ctx.beginPath(); ctx.arc(dcx,dcy+5,7,0,Math.PI*2); ctx.fillStyle='#333c57'; ctx.fill();
+  } else if(di===3){ // 相框
+    ctx.save(); ctx.translate(dcx,dcy); ctx.transform(1,-0.63,0,1,0,0);
+    rrect(-10,-24,20,24,2,'#8a6d3b'); rrect(-7,-21,14,18,1,'#bfe6f7');
+    ctx.beginPath(); ctx.arc(0,-14,4.5,0,Math.PI*2); ctx.fillStyle='#f5b942'; ctx.fill();
+    poly([[-7,-3],[0,-11],[7,-3]],'#57b84a');
+    ctx.restore();
+  } else if(di===4){ // 小風扇
+    ctx.strokeStyle='#8a94b5'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.moveTo(dcx,dcy+5); ctx.lineTo(dcx,dcy-10); ctx.stroke();
+    ctx.beginPath(); ctx.arc(dcx,dcy-19,11,0,Math.PI*2);
+    ctx.fillStyle='rgba(191,230,247,.55)'; ctx.fill();
+    ctx.strokeStyle='#5a6a94'; ctx.lineWidth=2; ctx.stroke();
+    for(let i=0;i<3;i++){ const a=tick*.35+i*2.09;
+      ctx.beginPath(); ctx.moveTo(dcx,dcy-19);
+      ctx.lineTo(dcx+Math.cos(a)*9,dcy-19+Math.sin(a)*9); ctx.stroke(); }
+  } else { // 小公仔
+    rrect(dcx-7,dcy-14,14,15,5,'#ff77a8');
+    ctx.beginPath(); ctx.arc(dcx,dcy-19,7.5,0,Math.PI*2); ctx.fillStyle='#ffcc99'; ctx.fill();
+    ctx.beginPath(); ctx.arc(dcx,dcy-22,7.5,Math.PI,Math.PI*2); ctx.fillStyle='#5d275d'; ctx.fill();
+    ctx.fillStyle='#14141f';
+    ctx.fillRect(dcx-4,dcy-20,2,2.4); ctx.fillRect(dcx+2,dcy-20,2,2.4);
+  }
+  ctx.restore();
+  // 名牌（螢幕上方）：席位代號＋角色；下方小字是手上的那一棒
+  const lx=mx+18, ly=my-86;
+  rrect(lx-44,ly,88,23,11,'rgba(20,24,40,.9)');
+  text(w.agent.id+' '+w.agent.roleName,lx,ly+4,working?'#f5b942':'#aab6d3',13.5,'center');
+  if(working){
+    ctx.beginPath(); ctx.arc(lx+35,ly+11,4,0,Math.PI*2);
+    ctx.fillStyle=(tick>>3)%2?'#e53b44':'#f5b942'; ctx.fill();
+  } else if(w.agent.busy){
+    // 正在跑、但手上沒有那一棒 → 亮藍色常亮（不要畫成在敲鍵盤）
+    ctx.beginPath(); ctx.arc(lx+35,ly+11,4,0,Math.PI*2);
+    ctx.fillStyle='#38b6c9'; ctx.fill();
+  }
+  // 名牌下方的小字列（手上的那一棒／產能諮詢／等他的單）
+  // **忙碌徽章緊貼名牌**（2026-12-16 使用者：往上跟每一席的名稱貼近一點）→
+  // 徽章排第一行（ly+25），其餘小字往下順延一行。
+  let rowY=ly+25;
+  if(!working && w.agent.busy && w.agent.busyReason){
+    // 忙碌的原因（回合進行中／背景工作未完）——不要只寫「忙碌」，
+    // 使用者要知道自己等的是哪一種（背景工作常常比回合更久）。
+    //
+    // **要一眼看得到**（2026-12-16 使用者：改顯眼一點的對比）：
+    // 深底板 ＋ 亮黃字（房間本來就用琥珀色表示「有事」）＋ 緩慢明暗呼吸。
+    const hot=(tick>>4)%2?'#ffe08a':'#ffa62b';
+    // 底板寬度**跟著字寬走**（原因長短不一：「回合進行中」5 字、
+    // 「回合進行中＋背景工作未完」11 字）→ 不能用固定寬度，否則長字會溢出底板。
+    ctx.font='700 12px "Segoe UI","Microsoft JhengHei",sans-serif';
+    const tw=ctx.measureText(w.agent.busyReason).width;
+    const bw=Math.max(92,Math.round(tw)+20);
+    rrect(lx-bw/2,rowY,bw,19,9,'rgba(6,8,16,.94)');
+    // 底板高 19、字高 12 → 文字上緣對齊 +3 才是**垂直置中**
+    // （textBaseline='top' → y 就是字頂；先前給 +14 → 字掉到底板外面）。
+    text(w.agent.busyReason,lx,rowY+3,hot,12,'center',700);
+    rowY+=21;
+  }
+  if(w.agent.work && w.agent.work.id){
+    rrect(lx-44,rowY,88,17,8,'rgba(20,24,40,.75)');
+    text(w.agent.work.id+' '+w.agent.work.stage,lx,rowY+3,'#73eff7',11,'center');
+  } else if(w.agent.advisory){
+    rrect(lx-44,rowY,88,17,8,'rgba(20,24,40,.75)');
+    text(w.agent.advisory,lx,rowY+3,'#93a3c0',11,'center');
+  } else if((w.agent.waiting||[]).length){
+    // **這張單在等他**（同一張單只能一個人做 → 引擎等原席位，DEC-050）
+    const wt=w.agent.waiting[0];
+    rrect(lx-44,rowY,88,17,8,'rgba(20,24,40,.75)');
+    const more=(w.agent.waiting.length>1)?' +'+(w.agent.waiting.length-1):'';
+    text(wt.id+' 等你'+more,lx,rowY+3,'#f5b942',11,'center');
+  }
+}
+
+function drawDoc(d){
+  const t=d.t/d.dur;
+  const x=d.fx+(d.tx-d.fx)*t;
+  const y=d.fy+(d.ty-d.fy)*t-Math.sin(t*Math.PI)*76;
+  for(let i=1;i<=3;i++){
+    const tt=Math.max(0,t-i*.05);
+    ctx.beginPath();
+    ctx.arc(d.fx+(d.tx-d.fx)*tt,d.fy+(d.ty-d.fy)*tt-Math.sin(tt*Math.PI)*76,3-i*.6,0,Math.PI*2);
+    ctx.fillStyle='rgba(255,255,255,.4)'; ctx.fill();
+  }
+  ctx.save(); ctx.translate(x,y); ctx.rotate(Math.sin(tick*.25)*.14);
+  shadow(0,17,20,5,.25);
+  rrect(-19,-12,38,25,3,'#ffffff');
+  ctx.strokeStyle='#c8d0e4'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(-19,-12); ctx.lineTo(0,2); ctx.lineTo(19,-12); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0,4,5,0,Math.PI*2); ctx.fillStyle='#e53b44'; ctx.fill();
+  ctx.restore();
+}
+
+// ===== 主迴圈 =====
+function step(){
+  if(!paused){
+    tick++;
+    docs=docs.filter(d=>{
+      if(++d.t>=d.dur) return false;
+      return true;
+    });
+  }
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.clearRect(0,0,W,H);
+  drawRoom(); drawBoards();
+  // 依等角深度排序（gx+gy 小者在後）
+  [...workers].sort((a,b)=>(a.gx+a.gy)-(b.gx+b.gy))
+    .forEach(w=>{ drawDesk(w); drawPixelWorker(w); }); // 人在桌子東南側（較近鏡頭），須在桌子之後畫，手臂才不會被桌面蓋住
+  docs.forEach(drawDoc);
+  requestAnimationFrame(step);
+}
+step();
+
+const btnPause=document.getElementById('btnPause');
+btnPause.addEventListener('click',()=>{
+  paused=!paused; btnPause.textContent=paused?'繼續':'暫停';
+  btnPause.classList.toggle('on',paused);
+});
+document.getElementById('btnRefresh').addEventListener('click',refresh);
+
+// 待人類裁決：點右牆看板的項目（或下方清單）開面板
+const sheet=document.getElementById('decisionSheet');
+function openDecision(p){
+  if(!p||p.more) return;
+  document.getElementById('decisionTitle').textContent='待裁決：'+(p.label||p.id);
+  document.getElementById('decisionMeta').textContent=
+    [p.id, p.kind==='issue'?'ISSUE':'工單', p.reason?('原因：'+p.reason):''].filter(Boolean).join(' ｜ ')+
+    (p.reasonText?('｜ '+p.reasonText):'');
+  document.getElementById('decisionCmd').textContent=
+    ((p.commands&&p.commands.length)?p.commands.map(c=>c.cmd).join('\n'):
+      'python3 fbf.py awaiting resolve --id '+(p.id||'')+' --action revise --reason "<理由>"');
+  sheet.classList.add('open');
+  sheet.scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+// 滑鼠點畫布右牆看板的待裁決區 → 依 y 座標對應項目
+cv.addEventListener('click',ev=>{
+  const r=cv.getBoundingClientRect();
+  const x=(ev.clientX-r.left)*(W/r.width), y=(ev.clientY-r.top)*(H/r.height);
+  // 右牆看板 transform(1,-0.63,0,1,130,242) → 反算局部座標
+  const u=x-130, v=y-242;
+  const lx=u-(-0.63)*v, lv=v;
+  if(lx<0||lx>300||lv<40||lv>110) return;
+  const idx=Math.floor((lv-48)/21);
+  if(idx>=0&&idx<pending.length) openDecision(pending[idx]);
+});
+</script>
+</body>
+</html>

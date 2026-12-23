@@ -2278,3 +2278,231 @@ WORKER 照 **W-005**（已被取代）的驗收條件施工了一個多小時—
 **影響**：`ENGINE_VERSION` `20261128d` → `20261128e`；
 守門測試釘在 `tests/test_prompt_thin.py`（2 項）；
 spec 第 1 節補一句「派工提示詞要指路驗收條件在哪」。
+
+---
+
+## D65. 多了一個 MCP 工具：`fbflow_request_seat_release`（**請人**釋放席位，不是釋放席位）
+
+**規格怎麼說**：規格第 11 節的工具表沒有這個工具；
+第 7 節要求「**人類命令不暴露給 session**」，
+第 8 節的席位生命週期只寫了「人跑 `fbf.py role release`」。
+
+**為什麼必須改**（2026-12-04 live 實測）：
+席位被別的 session 占著時，`fbflow_register` 只會回 `ROLE-SLOT-TAKEN`，
+出口只有「人剛好在螢幕前、去跑 CLI」——**人不在，流程就卡死**
+（實測兩次：釋放後 17 秒就被自動認領搶回，session 再 register 又被擋）。
+
+**怎麼改**：新增工具 `fbflow_request_seat_release(role, short_name, reason)`，
+它**只建立請求**（新表 `seat_release_requests`），不釋放。
+引擎在每一趟 tick 把問題送到**請求人自己的宿主通道**
+（宿主終端 → 打進那個終端；OpenCode session → 走 OpenCode 原生通道），
+**只有使用者輸入**、且**以「同意 SR-001」開頭**的回覆才算同意；
+核准之後引擎**釋放＋直接綁給請求人**（不留空位）。
+
+**為什麼不算「把人類命令搬到 MCP 面上」**：
+這個工具**沒有釋放權**——它只能敲門；真正的釋放由引擎在**人同意**之後才做，
+而「人同意」是引擎從通道回覆裡讀出來的。
+（守門測試 `tests/test_seat_release_request.py` 明確斷言：
+呼叫工具之後席位**沒有**被動。）
+
+**配套的兩條引擎修正**（不做，這個工具等於無效）：
+`_rebind_by_title` 只做「終端 handle → 終端 handle」的換綁；
+auto-enroll 不把「用 session id 認身分」的終端綁進席位。
+
+**影響**：MCP 工具數 **15 → 16**；
+新增 CLI 子命令 `seat requests`（§11 清單已同步記錄於 `fbf.py` 檔頭）；
+新增守門測試 `tests/test_seat_release_request.py`（17 項）；
+spec 補一節「席位被占住時：session 敲門，人點頭」＋ 守門測試釘住。
+
+## D66. 多了一個 MCP 工具：`fbflow_report_capacity`（**請人**裁決產能，不是自己開席位）
+
+**規格怎麼說**：規格第 11 節的工具表沒有這個工具；
+第 7 節要求「**人類命令不暴露給 session**」。
+
+**為什麼必須改**（2026-12-04 live 實測，PRJ-M3MRFT）：
+W-001 在 WORKER 施工、W-002 等它，**THINKER 與 PLANNER 兩個席位完全閒著**，
+而 W-003～W-006 四張單全部 `depends_on` 在 W-001（W-001 還沒結案）→
+**四張單誰都接不到，兩個席位空轉**。
+引擎**早就量到了**（巡檢報 `seat_blocked_by_dependencies`），
+但 **journal 是給事後查的**→ 17:27 報出來之後，
+**一個多小時沒有人問「要不要多開席位」**（人只有自己翻 journal 才看得到）。
+
+**怎麼改**：新增工具 `fbflow_report_capacity(task_id, decision, note)`，
+它**只回報人的決定**（新表 `capacity_advisories`），不開席位。
+引擎偵測到「席位閒著 + 單子全卡在前置依賴」時，
+**派一棒給 PLANNER**（stage `capacity`），**PLANNER 去問人**，
+拿到答案後用這個工具回報；`decision=add_seats` 且 note 寫明角色與數量時，
+引擎才**建立空席位**（不綁任何 session，仍要有人認領才會開工）。
+
+**為什麼不算「把人類命令搬到 MCP 面上」**：
+這個工具**沒有開席位的權力**——它只能回報；真正的開席位由引擎在
+**收到人的決定之後**才做，而那個決定是 PLANNER 問過人之後才帶回來的。
+（守門測試 `tests/test_capacity_advisory.py` 明確斷言：
+呼叫工具之後席位**沒有**被動；另有測試斷言
+MCP 面上**沒有**任何「直接開席位」的工具。）
+
+**配套的三條引擎修正**（不做，這個工具等於無效）：
+① 容量諮詢棒**不參與席位忙碌判定**（否則 PLANNER 被它占住 → 自己的正事棒派不出去）；
+② 產能諮詢排在派工**之後**，且 PLANNER 自己有待辦時不派；
+③ 同時只允許一張 pending 諮詢 ＋ 回覆後 30 分鐘冷卻期（不洗版）。
+
+**影響**：MCP 工具數 **16 → 17**；
+新增守門測試 `tests/test_capacity_advisory.py`（21 項）；
+spec 補一節「產能白放時：引擎敲門，PLANNER 問人」＋ 守門測試釐住；
+DEC-025 記錄整條鏈與那個「諮詢棒搶席位」的坑。
+
+## D67. 回執核對的「提及點」改認**第一次**（原規格沒寫「第一次」還是「最後一次」）
+
+**規格怎麼說**：規格第 7 節要求回執核對五項全中，其中「平台標示完成」要
+「在派工之後」有對話回覆。**規格沒有寫**：判定時要取 transcript 裡的
+**第一次**提及，還是**最後一次**提及。
+
+**為什麼必須改**（2026-12-04 live 實測，PRJ-M3MRFT）：
+W-002 的 W2 施工棒在 18:22:37 **交件成功**（`S-000006`，
+`output/section-A/EU-candidates.md` 18:25 就在），但引擎每 30 秒重查回執，
+**每筆都判 `receipt.unverified`**，10 分鐘後標 `receipt_timeout`、工單停等人 →
+**W-002 不結案 → depends_on 它的 W-004 一起卡死**（使用者問「W4 為什麼沒有動」）。
+
+**病根**：Claude Code 的 transcript 尾端會多寫一行 `type="last-prompt"` 的
+metadata（**整段派工提示詞**，含 task_id），排在 assistant 回覆**之後**。
+舊版取「**最後**一列含 task_id 的行」當提及點 → 提及點被推到回覆之後 →
+判定「尚未看到 assistant 回覆」。
+
+**怎麼改**：`hostterm.transcript_verdict` 拆成兩套判準——
+`mentioned`（任何列都算，metadata 也算，用於送達判定）與
+`answered`（提及點只認**第一次出現在對話列**的提及；metadata 不得當提及點）；
+宿主視窗路徑（`host_read_any`）同樣改成取第一次提及。
+
+**為什麼不放寬成「提到就算已回覆」**：那會讓「派工送達但角色還沒做」
+也被算成已回覆 → 回執核對失效 → 引擎會套用根本沒交件的提交。
+`answered` 仍然要求對話裡有 assistant 回覆。
+
+**影響**：新增守門測試 `tests/test_transcript_verdict.py`（7 項，
+放回 bug → 紅 3 項）；引擎 `20261204b` → `20261204c`；
+DEC-026 記錄整條鏈。**不改工作流語意**——`depends_on` 仍是「前置必須先結案」。
+
+## D68. 交件參數放錯位置 → **回正確值**；產能諮詢**過期 ≠ 已回覆**；巡檢起算點取最新
+
+**規格怎麼說**：規格要求交件走 MCP 工具、帶 `task_id`／`message_id`；
+回執核對要五項全中（其中 message_id 必須是「這一筆提交專屬」）。
+**規格沒有寫**：參數放錯位置（塞進 `payload`）時，引擎該回什麼。
+
+**為什麼必須改**（2026-12-05 live 實測，PRJ-M3MRFT）：
+
+1. **PLANNER 的 W-006 結案交不進去**：三次 `fbflow_report_work` 全回
+   `CONTENT-MISSING`「缺欄位：task_id」——但它**有送 task_id**，
+   只是塞在 `payload` 裡面（`{expected_version, message_id, payload:{task_id,work_id,…}, stage}`），
+   `message_id` 還自己加了尾巴。
+   舊訊息只講「引擎缺什麼」→ 模型不知道要去哪裡改、也不知道正確值是什麼
+   → 連續退件 → 整張單停擺。
+2. **產能諮詢過期被說成「有人回覆過」**：`CA-002` 在 22:49 過期（無人回覆），
+   PLANNER 23:55 回報 `keep_as_is` 卻收到「這張產能諮詢已經有人回覆過了」
+   → 人以為記錄下來了，**實際上沒有**。
+3. **巡檢誤報「停滯 597 分鐘」**：`floor = last_sub or updated_at or created_at`
+   的 `or` 取**第一個非空**＝**最舊**的值，與註解寫的「最新」相反。
+
+**怎麼改**（使用者 2026-12-05 問卷裁決，三項一起做）：
+
+1. **只改錯誤訊息，不改契約、不自動容錯**：缺欄位時仍是 `CONTENT-MISSING`，
+   但訊息要講①要去**最上層參數**（`payload` 裡的同名字不算）、
+   ②**這一棒正確的值**（`task_id`／`work_id`／`expected_version`／`message_id`）。
+   正確值取自**引擎實際派出去的那一棒提示詞**（outbox dispatch 內容）→ 照抄就對。
+   **不選**「task_id 從 payload 提升、message_id 錯就自動改」——
+   那會讓契約模糊、且等於引擎替角色決定「這一棒是哪一棒」。
+2. **過期 ≠ 已回覆**：照 `status` 分開講；**過期不開放補報**（引擎會重新發起一張新的）。
+3. **起算點取最新值**（`max`），保留與「最晚的前置結案時間」取 `max` 的原意。
+
+**影響**：新增守門測試 `tests/test_report_arg_hint.py`（8 項）；
+引擎 `20261204c` → `20261204d`；全套測試 **753 → 761 項全綠**；
+DEC-027 記錄整條鏈。**不動工作流語意**（`depends_on` 仍是「前置必須先結案」）、
+**不動 session 的權限**（只能敲門／回報）。
+
+### 追加（2026-12-05）：交接檔缺欄時，退件要**講缺哪幾欄**
+
+**規格怎麼說**：規格第 9 節要求狀態變更時提供交接檔（八欄）。
+**規格沒有寫**：交接檔**交了一半**時，退件訊息要講到什麼顆粒度。
+
+**為什麼必須改**（2026-12-05 live 實測，PRJ-M3MRFT）：
+參數修正生效後，PLANNER 的 `message_id` 已經交對，
+但**連續三筆都被退件**，缺口代碼都是 `handoff.missing`——
+它**每次都交了三年的 handoff（七欄）**，只是**每次都少 `SUBAGENTS RUNNING` 一欄**。
+
+舊版 `workflow.explain_form()` 只在 handoff **整份沒交**時才產生細節 →
+交了一半 → 守衛照樣判 `handoff.missing`，但**細節是空的** →
+角色只看到「缺 handoff（交接檔八欄）」、**不知道缺哪一欄** →
+補了三輪都補不到 → 版本 +1 到 12、退件上限用完 →
+標 `awaiting_human / submit_rejected` → W-006 停擺。
+
+**怎麼改**：細節要**把缺的那幾欄名字講出來**
+（並說明「沒有內容的欄位寫「none」也算有」）。
+**守衛判定不變**（缺一欄照樣退件）——只改訊息。
+
+**影響**：守門測試 `tests/test_report_arg_hint.py` 增至 **12 項**
+（新增 4 項：缺欄要指名／八欄齊不誤報／整份沒交仍這樣講／守衛不放寬）；
+引擎仍為 `20261204d`（同一批上線）。
+
+
+## D69. 安裝時多產生一個「人打字的入口」：OpenCode 斜線指令 `/FBF_ENGINE_MCP`（2026-12-05）
+
+**規格怎麼說**：規格描述的是「把這個引擎裝進 OpenCode 的 MCP」，
+以及「把方法裝成 Skill」。**規格沒有寫**：人要怎麼**主動**叫醒這套方法。
+
+**為什麼必須補**：實測確認 **skill 與斜線指令是兩套機制**——
+skill 是**模型自己決定**要不要載入，斜線指令是**人打字**才出現。
+只裝 skill，`/FBF_ENGINE_MCP` **不存在**（`/api/skill` 列得到、`/api/command` 列不到）。
+使用者實際遇到的正是這個落差。
+
+**怎麼補**：`fbf.py install` 順便建立 `~/.config/opencode/command/FBF_ENGINE_MCP.md`
+（指令名＝檔名去掉 `.md`，比對大小寫敏感），body 只做「叫醒」：
+用 `skill` 工具載入 skill 正本 + 附正本路徑備援 + 帶出 `$ARGUMENTS`。
+
+**遵守的邊界**：
+
+- **規則仍然只有一份**（引擎 `SKILL.md`）→ 指令不抄規則，改規則不用改指令。
+- **紅線**：斜線指令不是 MCP 工具，**不把 `fbf.py` 人類命令掛到 session 可見面**。
+- 覆寫既有檔案前一律備份；內容相同則不寫不備份。
+
+**影響**：新增 `fbf_engine/opencode_command.py` 與守門測試
+`tests/test_opencode_command.py`（**12 項**）；全套測試 **765 → 777 項全綠**；
+**引擎不換版**（本輪未動引擎行為，只動安裝層）。
+
+## D70. 引擎改善意見**可以修訂內容**（不只是標狀態）（2026-12-07）
+
+**規格怎麼說**：規格說結案檢視會產出「引擎改善建議」，並有狀態
+（open／done／rejected）標記處理進度。
+
+**規格沒有寫**：建議的內容**能不能改**。
+
+**為什麼必須補**（live 實測，PRJ-M3MRFT）：使用者交來的 5 筆建議，
+經正本查證後有 1 筆**現象在機制上不可能成立**、1 筆**歸因錯誤**。
+舊版 `engine_improvements` **只能標狀態、不能改內容**
+→ 查證後只剩兩條路：(a) 手寫 SQL 改正本（**禁止**）、
+(b) 整筆作廢另開一筆（表裡就會同時留著錯的與對的）。
+**改善意見這張表因此會累積假紀錄**，而它正是「引擎哪裡該改」的依據。
+
+**怎麼補**：新增 `fbf.py review improvement-revise --id N --suggestion "..."`
+（`--target`／`--reason`／`--status` 選填，不給就保持原值；
+`--suggestion` 不給就拒絕修改）→ 改完仍是同一筆 id、同一筆 review，
+回報帶改前／改後。
+
+**影響**：新增守門測試 `tests/test_improvement_revise.py`（5 項）；
+本輪用它把 10 筆建議改成查證後的版本（id 1~5 為正本，
+id 6~10 為重複副本 → 標 `rejected`）。
+
+## D71. `rework_plan` 缺 → 用專屬缺口代碼，不再借用 `action.missing`（2026-12-07）
+
+**規格怎麼說**：規格第 4(b)／第 7 步要求「重工解法設計中」要交兩案＋重工方案；
+**規格沒有寫**缺欄時用哪個缺口代碼。
+
+**為什麼必須改**（live 實測，PRJ-M3MRFT，退件 id=17／`S-000048`）：
+退件訊息同時出現「欄位 `rework_plan`：缺漏」（explain_form，正確）
+與「`action.missing`｜缺 action。」（守衛借用，**錯**）——
+**那一棒沒有 `action` 欄位**（`action` 是 adjudicate 那一棒的）→
+角色照訊息改，改不到點上。
+
+**怎麼改**：新增 `GAP_REWORK_PLAN_MISSING = "rework_plan.missing"`，
+`_guard_rework_design` 改用它；`adjudicate` 的 `action.missing` **不動**。
+`FIELD_STANDARDS["rework_plan"]` 補一句「**這一棒沒有 action 欄位**」。
+
+**影響**：守門測試 `tests/test_rework_plan_gap.py`（4 項）；
+引擎 `20261204d` → `20261204e`；全套測試 **777 → 786 項全綠**。

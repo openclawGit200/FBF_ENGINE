@@ -23,6 +23,11 @@
    它**只在人的通道**（跟 `requirement confirm` 同一個理由）：
    角色的動作不能自己核准自己要的放寬，否則那條規則形同虛設。
    配套規則（一次核准只對一次修訂有效、只限那張單的那幾條 check）見 spec。
+
+第四處調整（2026-12-04，DEC-023／DEC-025）：多兩組**只讀清單**——
+`seat requests`（席位釋放請求）與 `capacity advisories`（產能諮詢）。
+它們**不動任何東西**，只是讓「人看得到引擎敲了門、還在等誰回覆」
+（問題送出去沒有人看見，正是這兩條路徑要修的洞）。
 """
 from __future__ import annotations
 
@@ -37,7 +42,9 @@ from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from fbf_engine import compact, dashboard, engine, ocserver, paths, project, prompts, store, workflow  # noqa: E402
+from fbf_engine import (claude_command, compact, dashboard, engine, ocserver,  # noqa: E402
+                        office, opencode_command, paths, project, prompts, store,
+                        workflow)
 from fbf_engine.mcp_server import CREDENTIALS_DIR, CREDENTIALS_FILE  # noqa: E402
 
 #: 專案代碼格式：PRJ- + 6 碼大寫英數
@@ -190,6 +197,9 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
     `--supersedes R-001`（可重複）：**這條需求取代那些舊需求**——
     需求變了要新增一條（新舊都留著），不是改舊的。
     引擎據此在結案追溯時不再要求舊需求有結案工單。
+
+    `--premortem "死因=對策"`（可重複，**要 3 筆**）：事前驗尸。
+    需求沒被倒推過最致命的死因 → **不准確認**（2026-12-12 DEC-031）。
     """
     conn = _conn(args)
     try:
@@ -199,11 +209,17 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                                    (args.id,)).fetchone()
                 if row is None:
                     return _err("requirement.missing", "找不到需求 %s" % args.id)
-                if row["draft_version"] is not None:
-                    if args.version != row["draft_version"]:
-                        return _err("requirement.stale", "請核對草稿版本後再確認")
-                    if row["confirmed_at"]:
-                        return _out({"ok": True, "requirement": dict(row)})
+                # **已確認的需求不受新 gate 影響**——升版不能擋掉既有流程
+                # （舊需求在事前驗尸這條規則之前就確認了）。
+                if row["confirmed_at"]:
+                    return _out({"ok": True, "requirement": dict(row)})
+                if row["draft_version"] is not None and getattr(args, "version", None) != row["draft_version"]:
+                    return _err("requirement.stale", "請核對草稿版本後再確認")
+                # **事前驗尸是硬門檻**（DEC-031）：正本裡沒有完整的
+                # 3 個死因＋對策 → 這條需求還沒被倒推過，不該被確認。
+                problem = workflow.premortem_stored_problem(row["premortem"])
+                if problem:
+                    return _err("requirement.premortem_missing", problem)
                 conn.execute("UPDATE requirements SET confirmed_at = ? WHERE id = ?",
                              (store.now(), args.id))
                 requirement_id = args.id
@@ -211,11 +227,17 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                 if not args.text or not args.criterion:
                     return _err("CONTENT-MISSING",
                                 "要嘛給 --id，否則 --text 與 --criterion 都要給")
+                # 建立並確認：一樣要先過事前驗尸（沒倒推 → 不建立）。
+                problem = workflow.premortem_problem(args.premortem)
+                if problem:
+                    return _err("requirement.premortem_missing", problem)
+                premortem = workflow.normalize_premortem(args.premortem)
                 requirement_id = store.next_id(conn, "requirements", "R", 3)
                 conn.execute(
                     "INSERT INTO requirements(id, text, success_criterion, confirmed_at,"
-                    " created_at) VALUES (?,?,?,?,?)",
-                    (requirement_id, args.text, args.criterion, store.now(), store.now()))
+                    " premortem, created_at) VALUES(?,?,?,?,?,?)",
+                    (requirement_id, args.text, args.criterion, store.now(),
+                     json.dumps(premortem, ensure_ascii=False), store.now()))
             # **需求層的取代關係**：這條需求取代哪些舊需求（人類宣告）。
             for old_id in (getattr(args, "supersedes", None) or []):
                 old_id = str(old_id).strip()
@@ -504,6 +526,31 @@ def cmd_threshold_approve(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- dashboard
 
+def cmd_office(args: argparse.Namespace) -> int:
+    """**FBF 辦公室**：點陣小人視覺 × live 工作流狀態（唯讀）。
+
+    每一張桌是一個席位，小人在敲鍵盤＝那個席位手上有一棒；
+    左牆是整體進度與里程碑，右牆是待人類裁決（可點擊看細節與裁決命令）。
+    **裁決不在網頁上做**——引擎的裁決入口只在人類控制面（CLI）。
+
+    預設只綁 `127.0.0.1`（這一頁含工單內容與席位資訊）。
+    """
+    root = _project_root(args)
+    server = office.OfficeServer(root, host=args.host, port=args.port)
+    try:
+        port = server.start()
+    except (ValueError, OSError) as exc:
+        return _err("office.failed", str(exc))
+    print("FBF 辦公室：%s" % server.url)
+    print("（唯讀；Ctrl-C 停止）")
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        server.stop()
+    return 0
+
+
 def cmd_dashboard(args: argparse.Namespace) -> int:
     """**後台網頁（唯讀儀表板）**：即時看每張工單現在是誰在寫、欄位改成什麼。
 
@@ -613,6 +660,52 @@ def cmd_review_improvement_status(args: argparse.Namespace) -> int:
         return _out({"ok": True, "id": int(args.improvement_id),
                      "status": args.status,
                      "target": row["target"], "suggestion": row["suggestion"]})
+    finally:
+        conn.close()
+
+
+def cmd_review_improvement_revise(args: argparse.Namespace) -> int:
+    """**修訂某一筆引擎改善建議的內容**（2026-12-07）。
+
+    **為什麼要有這個**：改善建議一進表就**不能改**——只有標狀態的指令。
+    查證後發現某筆建議的「依據」與正本不符時，唯一能做的只有
+    (a) 手寫 SQL 改正本（**禁止**），或 (b) 整筆作廢、另開一筆。
+    兩條路都會讓「改善意見」這張表裡留下錯誤的紀錄。
+
+    → 這裡給一個**正當的修訂入口**：改完還是同一筆 id、同一筆 review，
+    稽核上留得下「這筆被修訂過」。
+
+    **`--suggestion` 必填**（內容是這筆建議的主體，不給就不准改）。
+    其他欄位不給就**保持原值**；`--status` 不給就維持原狀態。
+    """
+    conn = _conn(args)
+    try:
+        row = conn.execute(
+            "SELECT id, review_id, target, suggestion, reason, status"
+            " FROM engine_improvements WHERE id = ?",
+            (int(args.improvement_id),)).fetchone()
+        if row is None:
+            return _err("improvement.missing",
+                        "找不到 id=%s 的引擎改善建議" % args.improvement_id)
+        suggestion = (args.suggestion or "").strip()
+        if not suggestion:
+            return _err("usage", "修訂改善建議必須給 --suggestion"
+                              "（這是這筆建議的主體，不給就不准改）")
+        target = args.target if args.target is not None else row["target"]
+        reason = args.reason if args.reason is not None else row["reason"]
+        status = args.status if args.status is not None else row["status"]
+        before = {"target": row["target"], "suggestion": row["suggestion"],
+                  "reason": row["reason"], "status": row["status"]}
+        with store.tx(conn):
+            conn.execute(
+                "UPDATE engine_improvements SET target = ?, suggestion = ?,"
+                " reason = ?, status = ? WHERE id = ?",
+                (target, suggestion, reason, status, int(args.improvement_id)))
+        return _out({"ok": True, "id": int(args.improvement_id),
+                     "review_id": row["review_id"],
+                     "before": before,
+                     "after": {"target": target, "suggestion": suggestion,
+                               "reason": reason, "status": status}})
     finally:
         conn.close()
 
@@ -879,6 +972,49 @@ def cmd_role_add(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def cmd_seat_requests(args: argparse.Namespace) -> int:
+    """**席位釋放請求**——session 敲門請人釋放席位的紀錄（2026-12-04，DEC-023）。
+
+    人只要在通道裡回「同意 SR-001」，引擎就會自己釋放席位並保留給請求人；
+    這份清單是給人看「現在有誰在等」用的（避免請求送出去沒人看見）。
+    """
+    coordinator = engine.Coordinator(_project_root(args))
+    try:
+        status = str(getattr(args, "status", "") or "")
+        rows = coordinator.seat_release_requests(status)
+        return _out({"ok": True, "requests": [
+            {"id": r["id"], "role": r["role"], "short_name": r["short_name"],
+             "status": r["status"], "requester_session": r["requester_session"],
+             "reason": r["reason"], "asked_at": r["asked_at"] or "",
+             "ask_channel": r["ask_channel"] or "", "ask_target": r["ask_target"] or "",
+             "reply_text": r["reply_text"] or "", "decided_at": r["decided_at"] or "",
+             "created_at": r["created_at"]} for r in rows]})
+    finally:
+        coordinator.close()
+
+
+def cmd_capacity_advisories(args: argparse.Namespace) -> int:
+    """**產能諮詢**——引擎敲門問人「要不要多開席位」的紀錄（2026-12-04，DEC-025）。
+
+    這份清單是給人看「現在有沒有人在問產能的事、等誰回覆」用的。
+    引擎偵測到「席位閒著 + 待做的單全都卡在前置依賴」時，
+    會派一棒給 PLANNER 去問人；PLANNER 拿到答案後回報，引擎照做。
+    """
+    coordinator = engine.Coordinator(_project_root(args))
+    try:
+        status = str(getattr(args, "status", "") or "")
+        rows = coordinator.capacity_advisories(status)
+        return _out({"ok": True, "advisories": [
+            {"id": r["id"], "task_id": r["task_id"] or "",
+             "status": r["status"], "idle_roles": r["idle_roles"],
+             "blocked_works": r["blocked_works"], "question": r["question"],
+             "decision": r["decision"] or "", "decision_note": r["decision_note"] or "",
+             "decided_at": r["decided_at"] or "", "created_at": r["created_at"]}
+            for r in rows]})
+    finally:
+        coordinator.close()
+
+
 def cmd_role_release(args: argparse.Namespace) -> int:
     """**釋放席位**——讓另一個 session 可以接管。
 
@@ -929,6 +1065,15 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     安裝完不會有任何專案、角色、資料。
     某個專案要用它推動工作流時，那個專案自己 `fbf.py join`。
+
+    另外做兩件「叫醒」的事（都只碰 OpenCode 自己的設定目錄）：
+
+    1. 建立 `/FBF_ENGINE_MCP` 斜線指令檔（`command/FBF_ENGINE_MCP.md`）——
+       指令名就是**檔名去掉 `.md`**（OpenCode 的規則）。
+    2. 確保 `FBF_ENGINE_MCP` 這個 skill 有註冊，指向引擎的 `SKILL.md` 正本。
+
+    指令本體**不內嵌規則**：它只叫 session 用 `skill` 工具載入正本，
+    規則改了指令不用跟著改。覆寫既有檔案前一律先備份。
     """
     config = args.config or paths.config_path()
     try:
@@ -937,11 +1082,50 @@ def cmd_install(args: argparse.Namespace) -> int:
         return _err("usage", str(exc))
     written = paths.merge_server(config, project_root="", host_root=args.host_root,
                                  python_command=command)
+    skill_path = paths.to_host_path(
+        os.path.join(paths.mcp_root(), "SKILL.md"), args.host_root)
+    try:
+        cmd_result = opencode_command.install_command(config, skill_path)
+        skill_result = opencode_command.ensure_skill(config, skill_path)
+    except OSError as exc:
+        return _err("install.failed", "建立斜線指令或 skill 註冊失敗：%s" % exc)
     return _out({"ok": True, "scope": "global", "config": written,
                  "mcp_root": paths.mcp_root(),
                  "python": command,
+                 "command": cmd_result,
+                 "skill": skill_result,
                  "note": "這是全域安裝，不綁任何專案。要讓某個專案用它，"
-                         "在那個專案裡跑 `fbf.py join --project <該專案>`。"})
+                         "在那個專案裡跑 `fbf.py join --project <該專案>`。"
+                         "斜線指令：/FBF_ENGINE_MCP（OpenCode 設定變更即時生效，不用重啟）。"})
+
+
+def cmd_install_claude_command(args: argparse.Namespace) -> int:
+    """**安裝 Claude Code 的 `/FBF_ENGINE_MCP` 斜線指令檔**（全域喚醒靠它）。
+
+    為什麼要這個：Claude Code 的斜線指令來自 `~/.claude/commands/`，
+    **那個目錄不存在，指令就不存在**——送過去只是一行普通文字（不是喚醒）。
+
+    做兩件事：
+
+    1. 建立／更新 `~/.claude/commands/FBF_ENGINE_MCP.md`（內容同樣式不比規則）。
+    2. 確保 `~/.claude/skills/FBF_ENGINE_MCP/SKILL.md` 連到引擎的 `SKILL.md` 正本。
+
+    指令本體**不內嵌規則**：它只叫 session 用 `skill` 工具載入正本。
+    覆寫既有檔案前一律先備份。
+    """
+    skill_path = paths.to_host_path(
+        os.path.join(paths.mcp_root(), "SKILL.md"), args.host_root)
+    try:
+        command = claude_command.install_command(skill_path)
+        skill = claude_command.ensure_skill(
+            paths.to_host_path(os.path.join(paths.mcp_root(), "SKILL.md"),
+                               ""))
+    except OSError as exc:
+        return _err("install.failed", "建立 Claude 斜線指令或 skill 註冊失敗：%s" % exc)
+    return _out({"ok": True, "scope": "global", "host": "claude",
+                 "command": command, "skill": skill,
+                 "note": "Claude Code 會在使用者層級 ~/.claude/commands/ 找斜線指令；"
+                         "已開著的 session 可能要重開才認得新指令。"})
 
 
 def cmd_join(args: argparse.Namespace) -> int:
@@ -1090,6 +1274,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_conf.add_argument("--confirmed-by", default="")
     p_conf.add_argument("--supersedes", action="append", default=[],
                         help="這條需求取代哪些舊需求（可重複；需求變了要新增而不是改舊的）")
+    p_conf.add_argument("--premortem", action="append", default=[],
+                        help="事前驗尸的一筆，格式「死因=對策」（可重複，要 3 筆）")
     p_conf.set_defaults(func=cmd_requirement_confirm)
     p_req.set_defaults(func=lambda a: _err("usage", "requirement 要指定子命令"))
 
@@ -1137,6 +1323,16 @@ def build_parser() -> argparse.ArgumentParser:
                               % dashboard.DEFAULT_PORT)
     p_dash.set_defaults(func=cmd_dashboard)
 
+    p_office = sub.add_parser(
+        "office", help="FBF 辦公室（點陣小人視覺 × live 工作流狀態，唯讀）")
+    p_office.add_argument("--host", default=office.DEFAULT_HOST,
+                           help="監聽位址（預設 %s；只有本機看得到）"
+                                % office.DEFAULT_HOST)
+    p_office.add_argument("--port", type=int, default=office.DEFAULT_PORT,
+                           help="監聽埠（預設 %d；被占用時自動換一個）"
+                                % office.DEFAULT_PORT)
+    p_office.set_defaults(func=cmd_office)
+
     p_project = sub.add_parser("project", help="專案")
     p_project_sub = p_project.add_subparsers(dest="action")
     p_close = p_project_sub.add_parser("close", help="結案（需通過雙向追溯）")
@@ -1161,6 +1357,13 @@ def build_parser() -> argparse.ArgumentParser:
                            help="寫進設定的 Python 命令（預設：就是現在跑這個安裝器的"
                                 "那個 Python）。替別台主機產生設定時必須指定對方的命令")
     p_install.set_defaults(func=cmd_install)
+
+    p_cc = sub.add_parser(
+        "install-claude-command",
+        help="安裝 Claude Code 的 /FBF_ENGINE_MCP 斜線指令檔（全域喚醒靠它）")
+    p_cc.add_argument("--host-root", default="",
+                      help="本機哪個前綴對應到目標主機的 /（寫進指令檔的路徑）")
+    p_cc.set_defaults(func=cmd_install_claude_command)
 
     p_join = sub.add_parser("join", help="某個專案加入這個 MCP")
     p_join.add_argument("--root", default="", help="專案根目錄（預設：--project）")
@@ -1203,6 +1406,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_rrelease.set_defaults(func=cmd_role_release)
     p_role.set_defaults(func=lambda a: _err("usage", "role 要指定子命令"))
 
+    p_seat = sub.add_parser("seat", help="席位釋放請求（人看得到的那一份）")
+    p_seat_sub = p_seat.add_subparsers(dest="seat_cmd")
+    p_seat_req = p_seat_sub.add_parser("requests", help="列出席位釋放請求")
+    p_seat_req.add_argument("--status", default="",
+                            help="只看某一種狀態（pending/approved/denied/expired）")
+    p_seat_req.set_defaults(func=cmd_seat_requests)
+    p_seat.set_defaults(func=lambda a: _err("usage", "seat 要指定子命令"))
+
+    p_capacity = sub.add_parser(
+        "capacity", help="產能諮詢（引擎問人要不要多開席位）的紀錄")
+    p_capacity_sub = p_capacity.add_subparsers(dest="capacity_cmd")
+    p_capacity_list = p_capacity_sub.add_parser(
+        "advisories", help="列出產能諮詢")
+    p_capacity_list.add_argument("--status", default="",
+                                 help="只看某一種狀態（pending/answered/expired）")
+    p_capacity_list.set_defaults(func=cmd_capacity_advisories)
+    p_capacity.set_defaults(
+        func=lambda a: _err("usage", "capacity 要指定子命令"))
+
     p_review = sub.add_parser("review", help="結案復盤與退件紀錄")
     p_review_sub = p_review.add_subparsers(dest="action")
     p_summary = p_review_sub.add_parser("summary", help="結案結果與選填回饋")
@@ -1217,6 +1439,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_impr_st.add_argument("--status", required=True,
                            choices=["open", "done", "rejected"])
     p_impr_st.set_defaults(func=cmd_review_improvement_status)
+    p_impr_rev = p_review_sub.add_parser(
+        "improvement-revise", help="修訂某一筆引擎改善建議的內容（改完仍是同一筆 id）")
+    p_impr_rev.add_argument("improvement_id", type=int)
+    p_impr_rev.add_argument("--suggestion", default=None,
+                            help="這筆建議的內容（必填；不給就拒絕修改）")
+    p_impr_rev.add_argument("--target", default=None,
+                            help="針對哪裡（不給就保持原值）")
+    p_impr_rev.add_argument("--reason", default=None,
+                            help="依據（不給就保持原值）")
+    p_impr_rev.add_argument("--status", default=None,
+                            choices=["open", "done", "rejected"],
+                            help="處理狀態（不給就維持原狀態）")
+    p_impr_rev.set_defaults(func=cmd_review_improvement_revise)
     p_rej = p_review_sub.add_parser("rejections", help="退件 LOG")
     p_rej.add_argument("--limit", type=int, default=50)
     p_rej.set_defaults(func=cmd_review_rejections)

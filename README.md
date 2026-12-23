@@ -6,24 +6,149 @@
 > PLANNER 的需求訪談受 Matt Pocock 的 **GRILL ME** 啟發。三個角色的規劃、施工與驗收方式
 > 則參考 Lauren Tan（poteto）的 **PSTACK**。詳見[致謝與各角色的做法](#13-致謝與授權)。**採用 [The Unlicense](LICENSE)**。
 >
-> 引擎版本 `20261202e`（2026-12-02）。自 2026-11-25 公開版之後新增了什麼，見[版本紀錄](#12-自上次公開版之後的新增)。
+> 引擎版本 `20261217b`（2026-12-17）。自 2026-11-25 公開版之後新增了什麼，見[版本紀錄](#12-自上次公開版之後的新增)。
+>
+> **第一次用？直接看〈[開始使用](#開始使用從-github-下載到第一次跑起來)〉**——
+> 從下載、裝進宿主、讓你的專案加入，到第一次跑起來，大約九個步驟。
 
 ---
 
-## 開始使用
+## 開始使用（從 GitHub 下載到第一次跑起來）
 
-建議使用 Python 3.10 以上。將引擎和目標專案放在不同目錄，並將 SQLite 正本放在本機磁碟。OpenCode 需要相容的 server API。Claude Code 需要可用的宿主終端通道。
+> **最短路徑**：下載 → `python fbf.py install` → 在你的專案裡
+> `python fbf.py join --project <專案路徑>` → 開三個 session 各自 `fbflow_register`
+> → `python fbf.py engine tick --once --project <專案路徑>`。
+> 每一步的理由與出狀況怎麼辦，往下看。
+
+### 0. 先決條件
+
+| 需要 | 說明 |
+|---|---|
+| Python 3.10 以上 | `python3 -V` 確認。**安裝器會把「當時跑安裝器的那支直譯器」寫進設定**，所以不要用 3.9 去裝 |
+| 宿主 | **OpenCode**（需要相容的 server API）或 **ORCA** 裡的 **Claude Code**（需要宿主終端通道）——見 §8 |
+| 磁碟 | 引擎與目標專案放**不同目錄**；SQLite 正本放本機磁碟，不要放進雲端同步目錄 |
+
+掛在別的宿主上（例如把這個 MCP 接進其他 app）會**連得上但派不了工**：
+引擎只認上面那兩條通道，身份、派工、回執、喚醒都綁在上面（§8）。
+
+### 1. 取得引擎
 
 ```sh
-python fbf.py join --project "PROJECT_DIR"
-python fbf.py role list --project "PROJECT_DIR"
+git clone https://github.com/openclawGit200/FBF_ENGINE.git
+cd FBF_ENGINE
 ```
 
-將 `PROJECT_DIR` 換成目標專案路徑。接著開啟三個工作階段，依[快速開始](#2-快速開始啟動三段)認領席位並確認需求。工單階段與欄位摘要可用 `python fbf.py contract` 查看，流程參見[工作流規格](spec/FBF%20ENGINE工作流.md)。
+沒有 git 就直接下載 zip 解壓後 `cd FBF_ENGINE`——裡面要有 `fbf.py`、`fbf_engine/`、
+`SKILL.md`、`spec/`（`SKILL.md` 與 `spec/` 會被 skill 與 session 讀，缺了規則就不完整）。
 
-請在 GitHub Issues 回報問題與建議，並先移除專案資料、憑證與對話內容。
+### 2. 裝進你的宿主
+
+```sh
+python fbf.py install                  # OpenCode：MCP 設定 ＋ /FBF_ENGINE_MCP 指令 ＋ skill
+python fbf.py install-claude-command   # Claude Code（ORCA 裡）：斜線指令 ＋ skill
+```
+
+這是**全域安裝**：只放引擎入口，**不綁任何專案**。它會動到這些檔案：
+
+| 宿主 | 檔案 | 作用 |
+|---|---|---|
+| OpenCode | `~/.config/opencode/opencode.json` | 註冊 `fbf-engine` 這個 MCP |
+| OpenCode | `~/.config/opencode/command/FBF_ENGINE_MCP.md` | 人打字才出現的 `/FBF_ENGINE_MCP` |
+| OpenCode | `~/.config/opencode/skills/FBF_ENGINE_MCP/SKILL.md` | 模型自己決定載入的**規則正本**（連到引擎的 `SKILL.md`） |
+| Claude Code | `~/.claude/commands/FBF_ENGINE_MCP.md` | 人打字才出現的 `/FBF_ENGINE_MCP` |
+| Claude Code | `~/.claude/skills/FBF_ENGINE_MCP/SKILL.md` | 同上的規則正本 |
+
+覆寫既有檔案前一律先備份（檔名加時間戳）；內容一模一樣就不重寫、不製造垃圾檔。
+**規則只有一份**：指令檔不內嵌規則，只叫 session 去載入 skill 正本（§3.4）。
+
+### 3. 讓你的專案加入
+
+```sh
+python fbf.py join --project "/path/to/your/project"
+```
+
+做四件事：
+
+1. 在**那個專案自己的目錄裡**建正本 `fbf_engine.db`——SQLite 是唯一資料正本，不產生工單檔；
+2. 寫專案層 MCP 設定：`opencode.json`（OpenCode）與 `.mcp.json`（Claude Code），
+   帶 `FBF_PROJECT_ROOT` 指向該專案；
+3. 建三個角色席位 **PLANNER／P1、THINKER／T1、WORKER／W1**；
+4. 印出接下來的步驟。
+
+不想用 CLI 也可以：在專案目錄開一個 session，呼叫一次 `fbflow_project_join`
+（它會把**這個 session 直接綁到該專案**，同一個 session 的其他工具立刻能用）。
+
+### 4. 開三個工作階段、認領席位
+
+在**該專案目錄**開三個工作階段（OpenCode session，或 ORCA 裡的 Claude Code），
+MCP 載入後各自呼叫一次：
+
+```
+fbflow_register(role=PLANNER, short_name=P1)
+fbflow_register(role=THINKER, short_name=T1)
+fbflow_register(role=WORKER, short_name=W1)
+```
+
+每個 session **只能註冊一次**，會拿到**專屬提示詞**（含只有它自己知道的 UUID）。
+
+### 5. 讓它動起來
+
+```sh
+python fbf.py engine tick --once --project "/path/to/your/project"
+```
+
+MCP server 本身帶**常駐協調器**，只要有 session 連著就會自己 tick；
+`tick --once` 是手動跑一趟（除錯用，或想確認它有沒有卡住）。
+
+第一趟會派 `grill` 棒給 PLANNER：它讀你的專案文件、追問缺口、寫需求草稿，
+然後**用自己的話複述並問你同不同意**。你按下「同意」的命令：
+
+```sh
+python fbf.py requirement confirm --project "/path/to/your/project" \
+    --id R-001 --version 1 --confirmed-by <你的名字>
+```
+
+版本對不上就拒絕（不讓你確認到舊版內容）。確認之後才會拆工單、開始
+design → build → verify → closed 的流水線。三段流程的細節見 §2。
+
+### 6. 每天看狀態
+
+```sh
+python fbf.py engine status   --project "/path/to/your/project"   # 協調器現況 ＋ 健康巡檢
+python fbf.py office          --project "/path/to/your/project"   # 辦公室網頁（點陣小人 × live 狀態，唯讀）
+python fbf.py dashboard       --project "/path/to/your/project"   # 後台網頁（唯讀）
+python fbf.py awaiting list   --project "/path/to/your/project"   # 待你裁決
+python fbf.py role list       --project "/path/to/your/project"   # 席位與綁定
+```
+
+`office` 與 `dashboard` 預設只綁 127.0.0.1，別把它轉出去給外部看。
+
+### 7. 卡住時
+
+| 症狀 | 原因 | 怎麼處理 |
+|---|---|---|
+| 工具回 `G-SESSION-UNVERIFIED` | 這個連線沒有 host 綁定的身分，席位認領不了 | 確認是用 `fbflow_register` 認領的；Claude Code 那路需要 `ORCA_TERMINAL_HANDLE` 在環境裡（§8） |
+| 一直說「引擎版本落後」 | 這條 session 還跑著舊版引擎 | 在該 session 的輸入框打 `/mcp reconnect fbf-engine`。**不要 kill 行程**——會變成 "server disconnected" 且不會自己回來 |
+| 席位被別人占住 | 舊 session 中斷了，席位還掛著 | `python fbf.py seat requests --project ...` 看有沒有釋放請求；或 `python fbf.py role release --role WORKER --short-name W1 --project ...` |
+| 單子停住等人裁決 | 引擎判死時會停下來問人 | `python fbf.py awaiting list --project ...`，照它印出來的可複製命令執行 |
+| 網頁跳出紅框「引擎停擺」 | 沒有棒開著、沒人在等、單子卻沒結案 | `engine status` 看 `health` 欄位——它會寫出原因與下一步 |
+| 改了引擎但 session 看不到新工具 | session 端還是舊版 | 重連 MCP（上面第二列） |
+
+### 8. 跑測試（要改引擎的人）
+
+```sh
+python -m pytest tests/ -q     # 920 passed
+```
+
+### 9. 授權與回報
+
+引擎採 [The Unlicense](LICENSE)。問題與建議請在 GitHub Issues 回報，
+**先移除專案資料、憑證與對話內容**——`fbf_engine.db`、`.fbf/credentials.json`、
+session UUID 都不該外流。
 
 ## 目錄
+
+- [開始使用（從下載到第一次跑起來）](#開始使用從-github-下載到第一次跑起來)
 
 1. [它是什麼](#1-它是什麼)
 2. [快速開始（啟動三段）](#2-快速開始啟動三段)
@@ -144,6 +269,7 @@ python fbf.py requirement confirm --project <專案路徑> \
 ```bash
 python fbf.py engine status  --project <專案路徑>   # 協調器現況
 python fbf.py dashboard     --project <專案路徑>   # 後台網頁（唯讀，預設 127.0.0.1:8788）
+python fbf.py office        --project <專案路徑>   # FBF 辦公室（點陣小人 × live 狀態，唯讀，預設 127.0.0.1:8790）
 python fbf.py awaiting list  --project <專案路徑>   # 待人裁決項
 python fbf.py role list     --project <專案路徑>   # 席位與綁定
 ```
@@ -151,11 +277,29 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 **後台網頁是唯讀旁路**：只讀正本，不寫正本、不拿租約、不打擾任何 session。
 **預設只綁 `127.0.0.1`**；要讓區網看得到必須明確指定 `--host 0.0.0.0`。
 
+**FBF 辦公室**（`fbf.py office`）＝點陣小人視覺 × live 工作流狀態：
+每張桌是一個席位，小人在敲鍵盤＝那個席位手上有一棒（名牌下方是工單代號與棒別）；
+左牆是整體進度與里程碑，右牆是待人類裁決（可點擊看細節與裁決命令）。
+視覺規格＝定案版 v4.2（`design/pixel-office-concept.html`），幾何不動，只換資料層。
+**產能諮詢也在頁面上**：引擎問「要不要多開席位」時，頁面有〈需要人回覆〉區塊，
+可直接在網頁上回覆（走引擎本來就允許 session 回報的同一條路）。
+但**工單／ISSUE 的裁決不在網頁上做**——那條只在人類控制面（CLI）。
+
+**待你裁決是動畫左邊的對話框**（2026-12-15，DEC-044／045／046／047）：
+**辦公室居於畫面中央**，左邊浮著紅框〈⚠ 需要你裁決 N〉，
+框寬 260px，**框裡只有三樣**：要裁決的問題（單號＋標題＋白話原因）、
+**可以打字的輸入框**、**負責角色（PLANNER）的回覆**。
+在框裡打一句就會送到那個角色的終端（問 ≠ 裁決）——
+**送出在背景執行、HTTP 立刻回應**（宿主 CLI 最多會等 120 秒，
+同步送出會讓頁面看起來「沒反應」）；輸入框**也不會被每 4 秒的頁面更新吃掉**
+（草稿保留＋焦點還原）。裁決命令改由點 canvas 右牆看板開的面板給；
+分頁標題帶數字（`⚠ N 項待裁決`）。
+
 ---
 
 ## 3. 完整技能清單
 
-### 3.1 MCP 工具（15 個）
+### 3.1 MCP 工具（17 個）
 
 > **session 用 MCP 工具，不要用 CLI。** CLI 是人類控制面。
 
@@ -163,6 +307,7 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 |---|---|---|---|
 | `fbflow_project_join` | 任何人 | — | 把目前專案加入引擎（建正本＋席位＋設定檔），並把自己綁到該專案 |
 | `fbflow_register` | 任何人 | `role`, `short_name` | 認領一個角色席位，取得**專屬提示詞**（含專屬 UUID） |
+| `fbflow_request_seat_release` | 任何人 | `role`, `short_name`, `reason` | **請人釋放席位**：只敲門送請求，**不自己釋放**；人點頭後引擎才釋放並保留給你（席位是空的不用呼叫） |
 | `fbflow_read` | 任何人 | `target_kind`, `target_id` | 讀正本快照：`work`／`issue`／`requirement`／`milestone`／`instruction` |
 | `fbflow_status` | 任何人 | — | 整體現況：待辦工單、席位、待人裁決、健康巡檢、收合紀錄與收合方式、已取代工單 |
 | `fbflow_requirement_draft` | PLANNER | `text`, `criterion`, `validation_layers` | **需求草稿**：儲存／更新待人確認的規格（帶版本號）＋宣告這需求要驗到哪一層 |
@@ -175,6 +320,7 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 | `fbflow_report_issue` | 任何人 | `task_id`, `issue_id`, `expected_version`, `payload`, `message_id`, `session_uuid` | 交 ISSUE 的處理結果 |
 | `fbflow_report_milestone` | PLANNER | `task_id`, `milestone_id`, `expected_version`, `action`, `session_uuid` | 里程碑檢視：`continue`／`add_work`／`await_human` |
 | `fbflow_report_project_review` | PLANNER | `task_id`, `expected_version`, `action`, `session_uuid` | 專案結案檢視（判定＋引擎復盤） |
+| `fbflow_report_capacity` | PLANNER | `task_id`, `decision` | **回報使用者對「要不要多開席位」的決定**（`decision` 只能是 `add_seats`／`keep_as_is`／`open_parallel_work`／`relax_dependency`；使用者還沒回答就不要呼叫） |
 | `fbflow_report_post_close` | PLANNER | `task_id`, `expected_version`, `answers`, `session_uuid` | **結案後的改善詢問結果**（問完 USER 後回報三選一） |
 
 #### 建單時可選的欄位
@@ -212,8 +358,10 @@ fbf.py --project <專案路徑> <子命令>
 init                  建立專案正本
 join                  某個專案加入這個 MCP（段 1）
 install               安裝這個 MCP（全域，不綁任何專案）
+install-claude-command  安裝 Claude Code 的 /FBF_ENGINE_MCP 斜線指令檔（全域喚醒靠它）
 
 requirement confirm    確認需求（或建立並確認）——＝你按下「同意」；可加 --id --version 確認指定版本
+                      建立並確認時要帶 --premortem「死因=對策」×3（事前驗尸，硬門檻）
 engine tick            跑一趟 tick
 engine status          協調器現況（含健康巡檢、待人裁決、收合紀錄）
 awaiting list          列出待人裁決項
@@ -225,6 +373,7 @@ project codes          這個專案開過幾輪（每一輪一個專案代碼）
 role add               建立角色席位
 role list              列出角色席位與綁定狀態
 role release           釋放席位（原本的 session 中斷時，讓新的 session 接管）
+seat requests          列出席位釋放請求（人看得到的那一份）
 session bind           綁定 session 到角色
 session list           列出角色綁定
 session revoke         撤銷綁定
@@ -233,10 +382,14 @@ compact status         收合方式、各宿主指令對照、收合紀錄
 review summary         結案結果與選填回饋（--feedback 每輪可補一次）
 review improvements    引擎改善建議（結案復盤產出）
 review improvement-status  標記某筆建議的處理狀態
+review improvement-revise  修訂某筆建議的**內容**（同一筆 id；`--suggestion` 必填，
+                        其他欄位不給就保持原值）
 review rejections      每一次退件的 LOG
 review post-close     結案後的改善詢問：問了沒、USER 答了什麼、三類產出
 review instructions   工作指示（WI）：跨工單累積的經驗庫
 dashboard              後台網頁（唯讀儀表板）
+office                 FBF 辦公室（點陣小人視覺 × live 工作流狀態，唯讀；--host／--port）
+capacity advisories    列出產能詢（引擎問人要不要多開席位的紀錄）
 contract               印出交件契約
 ```
 
@@ -265,6 +418,39 @@ ln -s <引擎路徑>/SKILL.md ~/.claude/skills/FBF_ENGINE_MCP/SKILL.md
 # OpenCode
 ln -s <引擎路徑>/SKILL.md ~/.config/opencode/skills/FBF_ENGINE_MCP/SKILL.md
 ```
+
+### 3.4 斜線指令 `/FBF_ENGINE_MCP`（OpenCode 與 Claude Code）
+
+**skill 是模型自己決定要不要載入；斜線指令是人打字才會出現。** 兩者不同，
+只把方法裝成 skill **不會**讓 `/FBF_ENGINE_MCP` 存在。
+
+`fbf.py install` 會一併建立這個指令（安裝到 OpenCode 自己的設定目錄）：
+
+| 東西 | 位置 | 誰觸發 |
+|---|---|---|
+| 斜線指令（OpenCode） | `~/.config/opencode/command/FBF_ENGINE_MCP.md` | **人**打 `/FBF_ENGINE_MCP` |
+| 斜線指令（Claude Code） | `~/.claude/commands/FBF_ENGINE_MCP.md` | **人**打 `/FBF_ENGINE_MCP` |
+| skill 正本（OpenCode） | `~/.config/opencode/skills/FBF_ENGINE_MCP/SKILL.md`（連到引擎） | **模型**自己決定載入 |
+| skill 正本（Claude Code） | `~/.claude/skills/FBF_ENGINE_MCP/SKILL.md`（連到引擎） | **模型**自己決定載入 |
+
+`fbf.py install` 裝 OpenCode 那份；**Claude Code 那份用 `fbf.py install-claude-command`**
+（兩個宿主各自掃自己的目錄，指令檔不存在＝那個宿主沒有這個指令）。
+
+**指令名＝指令檔名去掉 `.md`**（OpenCode 的規則）→ 檔名必須剛好是 `FBF_ENGINE_MCP.md`，
+而且比對**大小寫敏感**。
+
+指令本體**不內嵌規則**：它只叫 session 用 `skill` 工具載入 skill 正本，
+並附一個正本路徑當備援 → **規則只有一份**，改了規則指令不用跟著改。
+
+安裝時的行為：
+
+- 既有指令檔**內容一模一樣** → 不寫、不備份（重跑安裝不製造垃圾檔）。
+- 既有指令檔**內容不同** → **先備份**（檔名加時間戳）再覆寫。
+- skill 連結已指向引擎正本 → 不動；指向別處 → 先備份再改連；是實體檔 → 不動。
+
+OpenCode 的設定變更**即時生效**，不用重啟 server 或 TUI。
+（官方文件建議用複數的 `commands/`；`command/` 與 `commands/` **兩個都會被掃描**，
+指令名的規則完全相同。）
 
 ---
 
@@ -558,6 +744,65 @@ python fbf.py engine status --project <專案路徑>   # 看各 session 的引�
 
 **重複催促**：同一棒最多喚醒 3 次，之後每次間隔 10 分鐘。
 
+### 4.11b 全域喚醒：所有人都停擺時，把所有人叫回來
+
+§4.11 的喚醒只作用在「**有一棒開著**」的 task 上。**如果沒有棒**，那個洞沒人看：
+所有棒都交完了、單子卻卡在某個狀態（例如 `adjudicate` 等 owner 派工）→
+沒有任何機制會動，整個系統靜靜停住（沒有錯誤訊息、沒有 journal）。
+
+**全域喚醒補這個洞**：四條條件**全成立**才把 `/FBF_ENGINE_MCP` 送給**所有** session。
+
+| 條件 | 判準 |
+|---|---|
+| **還沒結案** | 存在狀態不是 `closed` 的工單 |
+| **沒有開著的棒** | 有棒 → 單棒喚醒機制更精準，由它負責（不插嘴、不重複打擾） |
+| **所有席位都沒在動** | `busy`／等模型／跑工具／剛有動作 → 都算有在動；完全查不到活動基準 → 不猜、不喚醒；查不到（`unknown`）→ 門檻加倍 |
+| **洗版防線** | 距上次 ≥ **30 分鐘**、總輪數 ≤ **3** 輪 |
+
+送出去的**就是斜線指令本身**（不多一行說明 → 多一行就變成普通文字），
+走**逐字輸入**，**不做回執核對**（斜線指令沒有交件回執 → 查不到就重送 → 洗版）。
+
+**宿主沒有這個指令檔就不送**（送出去只是普通文字 → 那是噪音，不是喚醒）——
+Claude Code 在 `~/.claude/commands/`、OpenCode 在 `~/.config/opencode/command/`。
+
+輪數用完之後引擎**不再送**，而且寫 journal（`global_wake.exhausted`）
+說明「全域喚醒已用完，等人檢查席位或模型端」——不得靜靜卡住。
+
+### 4.11c 同一張單只能有一個人在做：跨棒歸屬 ＋「真的閒著嗎」
+
+派工閘門有兩層，缺一不可（2026-12-16 live 實測後新增）：
+
+**規則層——同一張單的「同一個角色」的下一棒，回到上一棒做的那個席位。**
+
+| 情況 | 處置 |
+|---|---|
+| 主人還在、而且**忙** | **這張單等它**，不派給別人 |
+| 主人**不在了**（終端關掉／席位被釋放） | 鎖失效 → 改派別人（不能卡死） |
+| 不同角色（驗收 THINKER／施工 WORKER） | 各自有各自的主人，互不干涉 |
+
+**為什麼**：換人重做＝整包重做（沒有前因後果）；
+而且**原席位還在跑這張單的活時派給別人＝同一張單兩個人同時做**
+（live 實測：W-039 的 `build` 在 W1 手上還在跑背景建置，`rework_build` 卻被派給 W2）。
+
+**判準層——「回合結束」不等於「閒著」。**
+
+| 訊號 | 說什麼 | 看得到背景工作嗎 |
+|---|---|---|
+| 宿主 agent 狀態（working／done／…） | **回合** | **看不到**（回合結束＝done，即使還在等背景工作） |
+| 宿主 `terminal wait --for tui-idle` | **終端還有沒有活** | **看得到**（live 實測：W1 不 idle、P1／T1 idle） |
+
+- 只對**宿主終端**問這題（OpenCode 的 session 沒有 terminal handle）。
+- 結果**快取 60 秒**（每趟 tick 最多問一次每個終端）。
+- **查不到 → 不猜**：不算閒著也不算忙著 → 照既有保守規則（寧可派，不要靜靜卡住）。
+
+**同一套規則也套在辦公室網頁上**（畫面不能說謊）：
+
+| 頁面 | 顯示什麼 |
+|---|---|
+| 名牌旁 | 忙碌**原因**：回合進行中／背景工作未完／兩者都有（回合結束但背景工作還在跑 → **不畫成待機**） |
+| 原席位的名牌下方 | 「`W-039` 等你」（引擎在等原席位） |
+| 狀態列 | 「等席位 1 項：W-039 等一個空閒的 WORKER（W1 在忙）」或「`W-039` 沒有可用席位」 |
+
 ### 4.12 專案代碼＝生命週期的錨點
 
 **每一輪專案一個代碼**（2026-11-28 使用者裁決）：
@@ -704,9 +949,15 @@ python fbf.py threshold approve --work <工單> --check <check id> --reason "<�
 
 ### 4.19 需求草稿、拆單與結案摘要
 
-PLANNER 透過 `fbflow_requirement_draft` 儲存草稿（帶版本號、宣告驗證層級）。
+PLANNER 透過 `fbflow_requirement_draft` 儲存草稿（帶版本號、宣告驗證層級、**事前驗尸**）。
 人可用 `fbf.py requirement confirm --id R-001 --version 1` 確認審閱過的版本——
 **對不上版本就拒絕**，不讓人確認到舊版內容。
+
+**事前驗尸（Pre-mortem）**：GRILL 訪談時 PLANNER 先假設需求六個月後徹底失敗，
+倒推**最致命的 3 個死因**，再跟人討論出對策。死因與對策存進需求的 `premortem` 欄位，
+**數量固定 3、每筆都要有死因與對策**；沒倒推過 → 草稿存不進去、確認也擋下來
+（`requirement.premortem_missing`）。人自己用 CLI 建立並確認需求時，要帶三筆：
+`--premortem "死因=對策" ×3`。
 
 拆單完成後，PLANNER 透過 `fbflow_decompose_complete` 交件，由引擎核對需求覆蓋；
 **漏了哪條需求就拒絕並說明缺哪條**，不會看到有工單就當拆完。
@@ -731,7 +982,7 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 - **同一份定義兩處用**：`workflow.stage_contract` 同時供守衛檢查與提示詞渲染——
   **不可能「提示詞說要交 A、守衛卻要求 B」**。
 
-### 5.2 第二層：守衛與缺口代碼（61 個）
+### 5.2 第二層：守衛與缺口代碼（64 個）
 
 每個硬拒絕都回傳**穩定缺口代碼 ＋ 缺哪個欄位 ＋ 可行下一步**——
 只丟代碼，角色看不懂就改不對。代碼集中在 `fbf_engine/workflow.py` 的 `GAP_HINTS`，
@@ -739,12 +990,12 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 
 | 類別 | 缺口代碼 | 擋什麼 |
 |---|---|---|
-| **需求與解法** | `requirement.unconfirmed`、`requirement.unknown`、`solutions.count`、`solution.field_missing`、`solution.too_similar`、`solution.priority_invalid`、`design_note.missing`、`selection.missing`、`selection.unknown_solution` | 沒人確認就開工；只交一個案子；兩案其實同一案；**兩案沒分 fastest／best**；選了不存在的案 |
+| **需求與解法** | `requirement.unconfirmed`、`requirement.unknown`、`solutions.count`、`solution.field_missing`、`solution.too_similar`、`solution.priority_invalid`、`solution.not_concrete`、`design_note.missing`、`selection.missing`、`selection.unknown_solution` | 沒人確認就開工；只交一個案子；兩案其實同一案；**兩案沒分 fastest／best**；**解法寫不出任何具體東西（檔案／端點／欄位／可跑指令）**；選了不存在的案 |
 | **驗收設計與驗證層級** | `checks.missing`、`check.field_missing`、`check.duplicate_id`、`check.requirement_unknown`、`check.requirement_mismatch`、`check.threshold_lowered`、`check.required_downgraded`、`check.layer_missing`、`check.layer_not_in_work`、`check.chain_mocked`、`check.result_deleted`、`acceptance.not_designed`、`layer.missing`、`layer.invalid`、`layer.conflict`、`layer.not_declared`、`layer.ownership_missing`、`layer.uncovered` | 驗收題目不完整／指向沒確認的需求／**偷偷放寬門檻**／把必檢降級／**鏈路層用 mock 取證**／**層級沒宣告或沒歸屬（責任真空）** |
 | **交件內容與證據** | `outputs.missing`、`output.expected_path_missing`、`evidence.missing`、`evidence.hash_mismatch`、`cases_ran.zero`、`result.missing`、`result.status_invalid`、`result.evidence_missing`、`selfcheck.missing`、`done.missing`、`unfinished.invalid`、`handoff.missing` | 沒交產物／產物對不上／**宣稱驗過但一件案例都沒跑**／缺自檢／缺已完成事項／缺交接檔 |
 | **驗收誠信與總判** | `verify.self_conflict`、`verdict.pass`、`verdict.fail`、`verdict.partial` | **驗自己在本工單做的施工**；你說 close 但**程式算出的總判**不是 pass |
-| **結案與重工** | `action.invalid`、`action.missing`、`rework_type.invalid`、`rework.limit_reached`、`revision.limit_reached`、`review.diagnosis_invalid`、`review.remedy_invalid`、`review.required`、`review.revise_not_allowed` | 動作不合法；**無限重工**；用無限修訂拖時間；診斷與處置不匹配 |
-| **回執** | `receipt.unverified`、`receipt.message_reused`、`receipt.message_id_missing`、`receipt.query_failed`、`receipt.message_fallback` | 回執查不到；**同一個回執被兩次提交共用**；沒帶 message id；平台暫時查不到（**不用改交件，等下一輪**） |
+| **結案與重工** | `action.invalid`、`action.missing`、`rework_type.invalid`、`rework_plan.missing`、`rework.limit_reached`、`revision.limit_reached`、`review.diagnosis_invalid`、`review.remedy_invalid`、`review.required`、`review.revise_not_allowed` | 動作不合法；**無限重工**；用無限修訂拖時間；診斷與處置不匹配 |
+| **回執** | `receipt.unverified`、`receipt.message_reused`、`receipt.message_id_missing`、`receipt.query_failed`、`receipt.message_fallback`、`context.query_failed` | 回執查不到；**同一個回執被兩次提交共用**；沒帶 message id；平台暫時查不到（**不用改交件，等下一輪**）；context 查不到 |
 | **流程一致性與上限** | `work.superseded`、`apply.rejected`、`issue.field_missing`、`issue.return_limit` | 已被取代的工單還在交件；套用被拒；ISSUE 連續未結案 |
 ### 5.3 第三層：證據鏈
 
@@ -911,7 +1162,8 @@ python fbf.py compact status --project <專案路徑>                 # 方式�
 ```bash
 # 1) 需求本身變了 → 由人新增一條需求（已確認的需求不可修改）
 python fbf.py requirement confirm --project <專案路徑> \
-    --text "<新需求>" --criterion "<新判準>" --supersedes R-001
+    --text "<新需求>" --criterion "<新判準>" --supersedes R-001 \
+    --premortem "<死因1>=<對策1>" --premortem "<死因2>=<對策2>" --premortem "<死因3>=<對策3>"
 
 # 2) PLANNER 照新需求開新工單（fbflow_work_create），新工單掛新需求
 # 3) PLANNER 把舊工單標成已取代（fbflow_work_supersede）
@@ -928,20 +1180,32 @@ python fbf.py requirement confirm --project <專案路徑> \
 
 ## 8. 宿主支援矩陣
 
-| 能力 | **Claude Code** | OpenCode | 其他宿主 |
+引擎只認**兩個 agent CLI**：**Claude Code**（走宿主終端通道）與 **OpenCode**（原生通道）。
+
+兩個 CLI 都坐在**宿主提供的終端**裡——宿主就是 **ORCA**：它提供終端 handle（`term_…`）、
+`ORCA_TERMINAL_HANDLE` 身分、`terminal send/read/list` 與 `agent read/list` 子命令、
+斜線指令檔與全域喚醒。引擎是 ORCA 這層之上的協調器。
+其他 CLI 就算能把 MCP 跑起來也沒有送達通道：引擎照樣推進狀態，但派不出去。
+
+| 能力 | **Claude Code** | OpenCode | 其他 CLI |
 |---|---|---|---|
-| 派工送達 | 透過相容宿主 CLI 的終端通道 | ✅ 原生訊息 | ⚠️ 未實測 |
-| 回執核對 | ✅ transcript 讀取 | ✅ API | ⚠️ 未實測 |
+| 派工送達 | ✅ 宿主終端通道（`orca terminal send`） | ✅ 原生訊息 | ⚠️ 未實測 |
+| 回執核對 | ✅ transcript 讀取（`orca terminal read`／`orca agent read`） | ✅ API | ⚠️ 未實測 |
 | 送達狀態 | ✅ durable receipt＋冪等重播 | ⚠️ 未實測 | ⚠️ 未實測 |
-| compact 偵測 | ✅ `isCompactSummary` | ✅ `type=compaction` | ❌ 格式未支援（→ 保守加倍門檻） |
+| compact 偵測 | ✅ `isCompactSummary`（Claude Code transcript） | ✅ `type=compaction` | ❌ 格式未支援（→ 保守加倍門檻） |
 | 收合觸發 | ✅ 逐字送 `/compact` | ⚠️ 提示詞請 agent 自己觸發 | ✅ 同左 |
-| 斜線指令（人打） | `/compact` | `/compact` | — |
+| 斜線指令（人打） | `/compact`；`/FBF_ENGINE_MCP`（全域喚醒靠它） | `/compact` | — |
 | 逾時判型 | ✅ transcript 尾端 | ✅ 訊息時間 | ⚠️ 回 unknown |
 | 喚醒失敗判型 | ✅ 十種成因 | ⚠️ 未實測 | ⚠️ 回 unknown |
-| 席位綁定 | ✅ 終端 handle | ✅ session id | ✅ 通用 |
+| 席位綁定 | ✅ 終端 handle（`ORCA_TERMINAL_HANDLE`） | ✅ session id（`_meta` 的 `ai.opencode/sessionID`） | ✅ 通用（`FBF_SESSION_TOKEN` 備援） |
 
 
-Claude Code 派工需要支援 `terminal` 子命令的宿主 CLI，可用 `FBF_HOST_CLI` 指定。 OpenCode 的核心流程（派工、交件、回執、compact）可用。
+Claude Code 那一路的派工需要 ORCA 提供 `terminal` 子命令；可用 `FBF_HOST_CLI` 指定另一個相容的宿主 CLI。
+引擎的尋找順序是 `FBF_HOST_CLI` → `PATH` → macOS 應用程式內附的 CLI
+（`/Applications/Orca.app/Contents/Resources/bin/orca`，使用者沒把它加進 PATH 也找得到，不必手動 export）。
+OpenCode 的核心流程（派工、交件、回執、compact）可用。
+只有 `claude` 這類 agent 會以終端 handle 認身分（`platform.HANDLE_IDENTITY_AGENTS`）——
+把席位綁成 `term_…` 給 OpenCode，等於給了一個它永遠用不了的席位。
 宿主終端那一路逐字送斜線指令（見 6.3）；OpenCode 通道送提示詞請 agent 自己觸發；
 其他宿主的收合偵測與逾時判型會回 `unknown`，
 引擎採**保守策略**（門檻加倍，寧可晚點催也不誤殺）。
@@ -953,13 +1217,13 @@ Claude Code 派工需要支援 `terminal` 子命令的宿主 CLI，可用 `FBF_H
 ```
 fbf.py                      人類控制面 CLI
 fbf_engine/
-  mcp_server.py             MCP 介面層（15 個工具）
+  mcp_server.py             MCP 介面層（17 個工具）
   compact.py                上下文收合：偵測「上一次 compact」＋提醒提示詞＋收合方式（只有 compact）
   hostact.py                宿主活動判型：在等模型／在跑工具／剛壓縮／真的沒動靜＋喚醒失敗十種成因
   project.py                專案加入：建正本／席位／設定檔 ＋ session→專案綁定
   coordinator.py            常駐協調器（timer ＋ 租約）
   engine.py                 協調器：tick、套用提交、派工、計數、租約、里程碑、ISSUE、結案檢視
-  workflow.py               規則正本：十狀態契約、交件契約、守衛、61 個缺口代碼與說明
+  workflow.py               規則正本：十狀態契約、交件契約、守衛、64 個缺口代碼與說明
   store.py                  SQLite schema、交易、租約、資料存取、WI／結案後詢問的表
   platform.py               派工（host CLI / OpenCode）與 presence、派工提示詞、message_id nonce
   hostterm.py               宿主終端層（host CLI terminal send、transcript 定位）
@@ -967,7 +1231,11 @@ fbf_engine/
   receipts.py               平台回執核對（唯讀）
   prompts.py                逐 session 渲染的提示詞＋每一棒的方法精神
   dashboard.py              後台網頁（唯讀儀表板）：誰在寫、欄位改成什麼
+  office.py                 FBF 辦公室（點陣小人 × live 工作流狀態，唯讀）
+  office_page.html          辦公室頁面本身（像素動畫＋待裁決一級清單）
+  claude_command.py         Claude Code 的 /FBF_ENGINE_MCP 斜線指令與 skill 註冊（含備份）
   paths.py                  跨主機路徑／Python 命令解析
+  opencode_command.py       OpenCode 斜線指令（`/FBF_ENGINE_MCP`）與 skill 註冊（含備份）
 spec/                       規格正本（工作流＋工單／ISSUE 模板）
 doc/                        舊工程參考稿（已降級）
 docs/decisions.md           決策紀錄（附則：每個裁決的理由與替代方案）
@@ -1020,7 +1288,7 @@ python -m unittest tests.test_package_hygiene -v
 
 ## 12. 自上次公開版之後的新增
 
-本節記錄 **2026-11-25 公開版 → 2026-12-02** 之間的新增與修改。
+本節記錄 **2026-11-25 公開版 → 2026-12-17** 之間的新增與修改。
 歷史決策見 `docs/decisions.md`（DEC-011～DEC-022）與 `DEVIATIONS.md`；
 目前行為與回歸驗證以 `fbf_engine/` 和 `tests/` 為準。
 
@@ -1049,6 +1317,24 @@ python -m unittest tests.test_package_hygiene -v
 | 12-02 | **MCP 層回饋寫進工作流規則**：估時按大檔加權（實測 544 分／36 倍）、閘門「接受」要可對帳 | §4.7、§4.14 |
 | 12-02 | **驗證邊界切三層**：需求宣告層級 → 結構化欄位 ＋ 六道硬 gate（`layer.*`、`check.chain_mocked`） | §4.14 |
 | 12-02 | **交件證據與隔離補強**：施工與驗收證據都重算大小／SHA-256；handoff 八欄硬檢查；層級歸屬不得跨需求或指向已取代工單；THINKER 的所有 WI 讀取通道都隔離 | §4.3～4.5、§4.14、§5.3 |
+| 12-04 | **席位被占住時讓 session 敲門**（新增 `fbflow_request_seat_release`）＋ **產能白放時引擎去問人**（新增 `fbflow_report_capacity`）→ **MCP 工具 15 → 17**（DEC-023、DEC-025） | §3.1、§5.2 |
+| 12-12 | **事前驗尸（Pre-mortem）**：GRILL 訪談先倒推最致命的 3 個死因與對策，存進需求的 `premortem` 欄位；**沒帶三筆死因不得確認需求**（硬門檻 `requirement.premortem_missing`） | §4.19 |
+| 12-14 | **同一張單的歸屬鎖**：同一張單、同一棒重派（逾時／退件）**回到原席位**，不換人整包重做；原席位忙就等它、不在就改派；同一張單連續被逾時收掉 3 次 → 標待人裁決 | §4.8 |
+| 12-14 | **停下來等裁決時，那一棒要收掉**：退件達上限標「待人裁決」的同時收掉那一棒並留 journal → **席位立刻空出來**，後面的單才派得出去（實測：否則一個席位被等裁決的單占住整整一小時） | spec〈角色與交件權限〉 |
+| 12-15 | **人的裁決在「里程碑續段／專案結案」層生效**：總判（`compute_verdict`）只看 check／result，看不見人做過什麼 → 人裁決收掉的單卻被守衛擋下、整段卡死。現在續段與專案結案的守衛改認：**總判 pass ／ 人裁決收掉（`awaiting abort`）／ 每條未達標的 required check 都有人的門檻核准** | spec〈人的裁決在里程碑／專案結案層生效〉 |
+| 12-15 | **解法要具體到「照著做得下去」**：工單切得不夠具體 → 解法只能空泛 → 驗收只能空泛 → 架構沒人定。現在每一案的 `approach`／`change_scope` 至少要指認一個具體東西（檔案路徑／端點／欄位／可跑指令），否則退件（`solution.not_concrete`） | spec〈解法要具體〉 |
+| 12-15 | **FBF 辦公室**（`fbf.py office`）：點陣小人視覺 × live 工作流狀態——每張桌是一個席位，小人敲鍵盤＝手上有一棒，左牆進度與里程碑、右牆待人類裁決；**唯讀**，裁決仍在 CLI | spec〈FBF 辦公室〉 |
+| 12-15 | **席位終端消失時自動讓位**：終端被關掉 → 席位成孤兒 → 它名下那一棒讓它「忙」→ 歸屬鎖判 `owner_busy` → 那一棒永遠沒人做（實測靜靜卡 2 小時 43 分）。引擎現在會偵測「終端 handle 不在宿主清單且名下有 open task」→ 自動釋放席位並改派 | spec〈席位終端消失時：自動讓位〉 |
+| 12-15 | **待人裁決在頁面上一級看得到**：待裁決清單原本只畫在 canvas 右牆（斜、小、要自己找）→ 使用者回報「網頁上沒看到要裁決什麼」。現在畫布正上方有紅框〈⚠ 需要你裁決 N〉：單號＋完整標題＋**白話原因**＋三個可一鍵複製的裁決命令，分頁標題也帶數字 | spec〈待人裁決：必須在頁面上一級看得到〉 |
+| 12-15 | **待裁決＝動畫左邊的對話框，能直接問負責角色**：框移到畫布左側側欄；框內擺「為什麼停住」的完整證據（退件紀錄、門檻新舊差異、驗收者失敗理由、負責角色自己的說明），並可**直接問那個負責角色**（`POST /api/office/ask` → 送到它的終端；問 ≠ 裁決）；右牆徽章改成「問 P1」 | spec〈待裁決＝左邊的對話框〉 |
+| 12-15 | **左框縮小一半、只留對話三要素、打字不再被跳掉**：框寬 500→260px；框裡只留「問題＋輸入框＋PLANNER 的回覆」（裁決命令改由點 canvas 看板的面板給）；修掉「每 4 秒重畫把輸入框換掉 → 打兩個字就跳掉」的 bug（草稿保留＋還原焦點與游標） | spec〈左框是對話框，不是裁決面板〉 |
+| 12-15 | **自動更新不再把正在讀的回覆拉回上面**：頁面每 4 秒更新一次 → `innerHTML` 換掉整段 → 回覆區捲動位置被重設 → 長回覆讀不完。現在**內容沒變就不重畫 DOM**；真的重畫時保留每個回覆區的捲動位置（在底部就自動跟最新、不在底部就維持原位）與頁面捲動位置 | spec〈自動更新不能吃掉正在讀的東西〉 |
+| 12-15 | **全域喚醒**：所有 session 都沒在動、單子還沒結案、而且沒有任何開著的棒 → 送 `/FBF_ENGINE_MCP` 給所有 session（洗版防線：30 分鐘／3 輪）；另補上 Claude Code 的斜線指令檔（`fbf.py install-claude-command`） | §3.4、§4.11b |
+| 12-16 | **同一張單不能兩個人同時做**：歸屬鎖從「同一棒」擴到「同一角色的跨棒」（主人忙就等主人，主人不在才改派）＋ 新增「真的閒著嗎」判準（宿主 `tui-idle` 看得到背景工作／子代理，回合結束不再被當成閒著） | §4.11c |
+| 12-16 | **辦公室網頁也說出「誰卡住誰」**：名牌旁寫忙碌原因（回合進行中／背景工作未完）、原席位的名牌寫「W-039 等你」、狀態列寫「等席位 N 項：等一個空閒的 WORKER」或「沒有可用席位」（判準與引擎共用，不會各說各話） | §4.11c |
+| 12-16 | **人本身也看得出在忙**：忙碌原因改成深底板＋亮黃字（呼吸）；點陣小人新增第三種狀態 `busy` —— 手上沒有那一棒但正在跑時，頭上轉圈圈、肩線發亮、身體微微前傾（**不畫敲鍵盤**：敲鍵盤＝手上真的有單） | §4.11c |
+| 12-17 | **工作流不會靜靜停住**：被取代的工單不再算「未結案」（里程碑／專案／結案詢問／全域喚醒四處計數）；全域喚醒的輪數預算改為「當前局面」的預算（局面變了就歸零，不會一次燒完就永久死掉）；專案審查不會永遠停在「等人裁決」；頁面新增「引擎停擺」紅框——沒有棒開著、沒人在等、單子卻沒結案時直接講出來 | §4.11c |
+| 12-17 | **段末對照先於專案結案**：里程碑「可以段末對照了」的判斷原本只在一張工單剛結案那一刻做一次 → 之後沒人回頭看它 → 段末對照棒不派、專案審視棒反而搶先（順序反了）。現在每趟 tick 都重新檢查，段末對照進行中就收掉搶跑的專案審視棒 | §4.11c |
 
 ---
 

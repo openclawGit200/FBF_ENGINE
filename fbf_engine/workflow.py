@@ -254,6 +254,92 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import store
 
+#: **事前驗尸要倒推幾個死因**（2026-12-12 DEC-031）。
+#:
+#: 數量是使用者指定的：**3 個**。多於三個會失焦（訪談變成發散），
+#: 少於三個就不是「毫不留情地倒推」。
+PREMORTEM_CAUSES = 3
+
+#: 事前驗尸這段提示詞（程式擋得住的部分之外的規則）。
+PREMORTEM_NOTE = (
+    "**事前驗尸（Pre-mortem）**：先假設這個需求**六個月後彻底失敗**，"
+    "毫不留情地倒推**最致命的 %d 個死因**，再跟人討論出解決這些死因的對策。"
+    "%d 個死因每一個都要對應到**一條要問人的問題**或**一條成功條件**——"
+    "對策不能只是「注意一下」。"
+    % (PREMORTEM_CAUSES, PREMORTEM_CAUSES)
+)
+
+
+def normalize_premortem(value: Any) -> List[Dict[str, str]]:
+    """把事前驗尸輸入整理成 `[{"cause": …, "mitigation": …}, …]`。
+
+    接受兩種形狀（同一件事的兩種講法）：
+
+    - `[{"cause": "死因", "mitigation": "對策"}, …]`（MCP 工具用這個）
+    - `["死因=對策", …]`（人機共用同一種講法，CLI 與對話用這個）
+
+    **不合法的不丟掉**——要讓呼叫端知道有東西被丟了
+    → 錯在哪一句由 `premortem_problem()` 說。
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = [part for part in re.split(r"[\n;；]+", value) if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raw = [value]
+    items: List[Dict[str, str]] = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            cause = str(entry.get("cause") or "").strip()
+            mitigation = str(entry.get("mitigation") or "").strip()
+        else:
+            text = str(entry or "").strip()
+            if "=" in text:
+                cause, _, mitigation = text.partition("=")
+                cause, mitigation = cause.strip(), mitigation.strip()
+            else:
+                cause, mitigation = text, ""
+        items.append({"cause": cause, "mitigation": mitigation})
+    return items
+
+
+def premortem_problem(value: Any) -> Optional[str]:
+    """事前驗尸有沒有問題 → 回一句人話的問題（沒問題回 None）。
+
+    **規則只有三條**：剛好 PREMORTEM_CAUSES 筆、每筆有死因、每筆有對策。
+    """
+    items = normalize_premortem(value)
+    if not items:
+        return ("沒做事前驗尸——需求要倒推**最致命的 %d 個死因**"
+                "（每個死因都要有對策）才能確認。" % PREMORTEM_CAUSES)
+    if len(items) != PREMORTEM_CAUSES:
+        return ("事前驗尸必須**剛好 %d 個**死因（現在 %d 個）——"
+                "多於三個會失焦，少於三個就不是倒推。"
+                % (PREMORTEM_CAUSES, len(items)))
+    for index, item in enumerate(items, 1):
+        if not item["cause"]:
+            return "第 %d 個死因是空白——寫下『什麼事會讓這整件事歸零』。" % index
+        if not item["mitigation"]:
+            return ("第 %d 個死因（%s）還沒有對策——"
+                    "對策要能寫進需求或成為要問人的問題。"
+                    % (index, item["cause"][:30]))
+    return None
+
+
+def premortem_stored_problem(raw: Any) -> Optional[str]:
+    """**已存進正本的事前驗尸**夠不夠 → 確認需求前用它擋。
+
+    讀的是欄位裡的字串（JSON）；壞掉就當沒做。
+    """
+    text = raw if isinstance(raw, str) else ""
+    try:
+        items = json.loads(text or "[]")
+    except (ValueError, TypeError):
+        return "事前驗尸欄位壞掉（不是合法的 JSON）——請重填。"
+    return premortem_problem(items)
+
 # ---------------------------------------------------------------- 狀態
 
 #: 工單九狀態。順序即流程順序；`rework_design`／`rework_build` 是退回支線。
@@ -275,6 +361,11 @@ STAGE_GRILL = "grill"
 #: 三段啟動的第 3 段：人類同意後、生成工單前，提示 PLANNER 分解並建工單。
 #: 也是 task-only（不在九狀態）；第一張工單一建出來就收掉。
 STAGE_DECOMPOSE = "decompose"
+
+#: **產能諮詢**（2026-12-04 DEC-025）：席位閒著、待做的單全卡在前置依賴 →
+#: 引擎派一棒給 PLANNER，**讓它去問人**「要不要多開席位」。
+#: 也是 task-only（不對應任何工單）；人回覆後就收掉。
+STAGE_CAPACITY = "capacity"
 
 #: 里程碑狀態
 MS_OPEN = "open"
@@ -386,6 +477,15 @@ GAP_CHECK_REQUIREMENT_UNKNOWN = "check.requirement_unknown"
 GAP_SOLUTIONS_COUNT = "solutions.count"
 GAP_SOLUTION_TOO_SIMILAR = "solution.too_similar"
 GAP_SOLUTION_FIELD_MISSING = "solution.field_missing"
+#: **解法不夠具體**（2026-12-15 DEC-041）：寫得出來但指不出任何具體東西。
+#:
+#: **病根鏈**（live 實測 M3 W-034）：工單切得不夠具體 →
+#: THINKER 的解法只能給**空泛建議** → PLANNER 的驗收方式也跟著空泛 →
+#: 沒有人定架構 → WORKER 在施工時自己呼叫 poteto-mode 選架構。
+#:
+#: 攔截點選在**解法設計棒**：拆單那棒（PLANNER）還沒讀程式碼，
+#: 逼它寫架構只會製造「假具體」；讀完程式碼的 THINKER 才寫得出實作指示。
+GAP_SOLUTION_NOT_CONCRETE = "solution.not_concrete"
 GAP_SELECTION_MISSING = "selection.missing"
 GAP_SELECTION_UNKNOWN_SOLUTION = "selection.unknown_solution"
 GAP_CHECKS_MISSING = "checks.missing"
@@ -418,6 +518,12 @@ GAP_REVIEW_DIAGNOSIS_INVALID = "review.diagnosis_invalid"
 GAP_REVIEW_REMEDY_INVALID = "review.remedy_invalid"
 GAP_REVIEW_REVISE_NOT_ALLOWED = "review.revise_not_allowed"
 GAP_ACTION_MISSING = "action.missing"
+#: `rework_plan` 缺（**重工解法設計中**那一棒）。
+#:
+#: 2026-12-07 修：舊版借用 `action.missing` → 退件訊息講「缺 action。」，
+#: 但那一棒**根本沒有 action 欄位**（必交欄是 `rework_plan`）
+#: → 角色照訊息改，改不到點上（live 退件 id=17／`S-000048`）。
+GAP_REWORK_PLAN_MISSING = "rework_plan.missing"
 GAP_ACTION_INVALID = "action.invalid"
 #: `action` 合法但**它要求的附屬欄位**不合法（例：rework_type 填了不存在的值）。
 #: 與 `action.invalid` 分開——混用會讓角色以為自己的 action 選錯了（實測退件 7 次）。
@@ -452,6 +558,11 @@ GAP_HINTS: Dict[str, str] = {
     "solution.priority_invalid": "請交最快達到驗收（fastest）與限制內整體最佳（best）各一案。",
     GAP_SOLUTION_TOO_SIMILAR: "兩案實質相同（成本與修改範圍都一樣）；至少要有一處不同。",
     GAP_SOLUTION_FIELD_MISSING: "有案子缺欄位；每案都要有 approach、cost、change_scope、effort、risk、verifiable_by。",
+    GAP_SOLUTION_NOT_CONCRETE: (
+        "解法要寫成**可實作的指示**，不是空泛建議：每案至少指認一個具體東西——"
+        "檔案路徑（如 app/web/search.html）、端點（如 GET /api/v1/articles/search）、"
+        "資料形狀（如欄位名／JSON 結構）、或可跑的指令（如 pytest tests/test_x.py）。"
+        "只寫「做一個搜尋頁」「用元件拼一拼」這種指不出東西的描述會被退。"),
     GAP_SELECTION_MISSING: "缺 selection（選了哪一案、為什麼、為什麼不要其他案）。",
     GAP_SELECTION_UNKNOWN_SOLUTION: "selection.solution_id 指向不存在的方案。",
     "check.duplicate_id": "同一工單內的驗收項目 ID 必須唯一。",
@@ -516,6 +627,8 @@ GAP_HINTS: Dict[str, str] = {
         "revise 只能用在 acceptance／solution／scope（要重訂的是驗收方式、"
         "解法或範圍）。施工或資源的問題請填 remedy=halt 停等人裁決。"),
     GAP_ACTION_MISSING: "缺 action。",
+    GAP_REWORK_PLAN_MISSING: ("缺 rework_plan（這一棒要交的：針對退回原因的設計，"
+                               "並引用那個原因；這一棒沒有 action 欄位）。"),
     GAP_ACTION_INVALID: ("action 不合法——只可選 close（結案）／rework（退回）／"
                          "review（重新檢討）。"),
     GAP_REWORK_TYPE_INVALID: ("rework_type 不合法——只可選 施工錯／驗收錯／解法錯"
@@ -1098,6 +1211,112 @@ def compute_verdict(conn: sqlite3.Connection, work_id: str) -> str:
     return "partial"
 
 
+# ---------------------------------------------------------------- 人的裁決在結案層生效
+#
+#: **為什麼要有這一段**（2026-12-15 DEC-038，live 實測）：
+#:
+#: `compute_verdict` 只看 `checks` ＋ `results`，**不看人做過什麼**。
+#: 於是會出現這種落差（live 實例 W-030）：
+#:
+#: - 人親自看過那張單的殘缺、逐條寫明理由、裁決收掉（`awaiting abort`，18:59）；
+#: - 工單 `state=closed`；
+#: - 但結果欄位仍是 AC-02 FAIL／AC-03、AC-04 PARTIAL → 總判 `fail`；
+#: - 里程碑續段守衛與專案結案的雙向追溯**都拿這個總判來擋** →
+#:   人已經拍板了，引擎卻說「沒通過」→ 流程卡死。
+#:
+#: **這不是放寬驗收標準**：人的裁決本來就是「這一段的驗收方式由人裁決」，
+#: 只是引擎在**下一層**（里程碑／專案結案）沒有認這筆裁決。
+#:
+#: **「人的裁決」怎麼認**——靠**這兩種痕跡**，兩者都不是引擎自己會產生的：
+#:
+#: 1. `decisions.action = 'awaiting.abort'`（且理由非空）：
+#:    `awaiting resolve` **只有人類控制面（CLI）能走**——
+#:    MCP 工具清單裡沒有 `fbflow_awaiting_resolve`
+#:    （見 `tests/test_mcp_server.py::TestHumanCommandsNotExposed`），
+#:    引擎自己只會「標待人裁決」，不會替人 abort。
+#:    → 這筆紀錄代表**人親自收掉這張單**。
+#: 2. `threshold_approvals`：**人核准過的門檻**（用掉沒用掉都算）——
+#:    核准本身就是「這條 check 被人接受」的紀錄。
+
+def human_closure_decision(conn: sqlite3.Connection,
+                            work_id: str) -> Optional[Dict[str, Any]]:
+    """**人裁決收掉這張單**的紀錄 → `{decision_id, reason, created_at}`；沒有回 None。
+
+    只認 `awaiting.abort`（人裁決收掉）＋**理由非空**——
+    沒有理由的紀錄不算「人看過」。
+    """
+    rows = conn.execute(
+        "SELECT id, detail, created_at FROM decisions"
+        " WHERE target_id = ? AND action = 'awaiting.abort' ORDER BY id DESC",
+        (work_id,)).fetchall()
+    for row in rows:
+        reason = ""
+        try:
+            detail = json.loads(row["detail"] or "{}")
+            if isinstance(detail, dict):
+                reason = str(detail.get("reason") or "")
+        except (TypeError, ValueError):
+            reason = ""
+        if reason.strip():
+            return {"decision_id": row["id"], "reason": reason.strip(),
+                    "created_at": row["created_at"]}
+    return None
+
+
+def approved_check_ids(conn: sqlite3.Connection,
+                        work_id: str) -> Dict[str, Dict[str, Any]]:
+    """人已核准的門檻（**不管用掉沒用掉**）→ `{check_id: 那一筆}`。
+
+    `threshold_approvals()` 只回「還沒用掉的」；這裡要全部——
+    因為在里程碑層看的問題是「人核准過」這件事本身，不是一次修訂用掉了沒有。
+    """
+    rows = conn.execute("SELECT * FROM threshold_approvals WHERE work_id = ?",
+                        (work_id,)).fetchall()
+    return {r["check_id"]: dict(r) for r in rows}
+
+
+def gate_satisfied(conn: sqlite3.Connection,
+                   work_id: str) -> Tuple[bool, str]:
+    """這張單在「里程碑續段／專案結案」這一層算不算過 → `(算過, 理由)`。
+
+    三種算過（任一成立）：
+
+    1. **總判 pass**——所有 `required=1` 的 check 都 PASS（機器算的）。
+    2. **人裁決收掉這張單**（`awaiting abort`，理由非空）→ 人的裁決在這一層生效。
+    3. **每一條沒 PASS 的 required check 都有人的門檻核准** → 逐條被放行。
+
+    **理由字串會直接進錯誤訊息**——人要知道差在哪，
+    不是只看到一句「追溯不通過」。
+    """
+    work = load_work(conn, work_id)
+    if work is None:
+        return False, "工單不存在"
+    if work.get("state") != CLOSED:
+        return False, "工單尚未結案（state=%s）" % work.get("state")
+    verdict = compute_verdict(conn, work_id)
+    if verdict == PASS:
+        return True, "總判 pass"
+    closure = human_closure_decision(conn, work_id)
+    if closure:
+        return True, "人已裁決收掉（決策 %s）：%s" % (
+            closure["decision_id"], closure["reason"][:160])
+    approvals = approved_check_ids(conn, work_id)
+    required = [c for c in current_checks(conn, work_id).values()
+                if int(c.get("required") or 0) == 1]
+    if not required:
+        return False, "總判 %s；這張單沒有 required check" % verdict
+    results = results_for(conn, work_id)
+    missing = []
+    for check in required:
+        row = results.get(check["id"])
+        status = row["status"] if row else NOT_RUN
+        if status != PASS and check["id"] not in approvals:
+            missing.append("%s(%s)" % (check["id"], status))
+    if not missing:
+        return True, "每條未達標的 required check 都有人的門檻核准"
+    return False, "總判 %s；未達標且沒有人核准：%s" % (verdict, "、".join(missing))
+
+
 # ---------------------------------------------------------------- 證據
 
 def _normalize_evidence_path(project_root: str, raw: str) -> Optional[str]:
@@ -1171,6 +1390,33 @@ def register_evidence(conn: sqlite3.Connection, project_root: str,
 
 # ---------------------------------------------------------------- 守衛
 
+#: **「具體」的機械判準**（2026-12-15 DEC-041）：
+#: 解法／修改範圍裡至少要指認一個**照著做得下去**的東西。
+#:
+#: 認得的四種錨點（寬鬆但有效）：
+#:
+#: 1. 檔名含副檔名（`app/web/search.html`）；
+#: 2. 以 `/` 開頭的路徑或端點（`/api/v1/articles/search`）；
+#: 3. 可跑的命令（`pytest`／`python3`／`npm`／`curl`／`sqlite3`…）；
+#: 4. 反引號裡像個名字的東西（`app/web/search.html`、`search_service.py`…）。
+#:
+#: **不認**的：「新增一個頁面」「用元件拼一拼」——指不出東西的描述。
+_CONCRETE_ANCHOR = re.compile(
+    r"[\w./\\-]+\.(?:py|html|htm|js|jsx|ts|tsx|json|md|sh|yaml|yml|css|txt|csv|sql)\b"
+    r"|/[a-zA-Z][\w./-]{3,}"
+    r"|\b(?:pytest|python3?|pip|npm|npx|node|curl|sqlite3|git|make|docker|rg)\b"
+    r"|`[^`\n]{3,}[/._-][^`\n]*`"
+)
+
+
+def has_concrete_anchor(*texts: Any) -> bool:
+    """這些文字裡有沒有「照著做得下去」的具體東西？"""
+    for raw in texts:
+        if _CONCRETE_ANCHOR.search(_text(raw)):
+            return True
+    return False
+
+
 def _collect_solutions(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
     """把 payload 的 `solutions` 收成清單，並回**機械缺口**。
 
@@ -1190,6 +1436,13 @@ def _collect_solutions(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], L
         missing = [f for f in SOLUTION_REQUIRED_FIELDS if not _text(data.get(f))]
         if missing:
             gaps.append(GAP_SOLUTION_FIELD_MISSING)
+        # **解法要具體到「照著做得下去」**（2026-12-15 DEC-041）。
+        # 病根：工單切得不夠具體 → 解法只能寫成空泛建議（「用元件拼一拼」）→
+        # 下游驗收方式也只能空泛，WORKER 最後自己去做架構選擇。
+        # 機械判準：這一案的 approach 或 change_scope 至少指認一個具體東西
+        # （檔案路徑／端點／欄位／可跑指令／反引號名字）。
+        if not has_concrete_anchor(data.get("approach"), data.get("change_scope")):
+            gaps.append(GAP_SOLUTION_NOT_CONCRETE)
         solutions.append({
             "subagent_context_id": context_id,
             "approach": approach,
@@ -1667,7 +1920,7 @@ def _guard_rework_design(conn: sqlite3.Connection, work: Dict[str, Any],
     gaps, data = _guard_design(conn, work, payload)
     gaps = [g for g in gaps if g != GAP_DESIGN_NOTE_MISSING]
     if not _text(payload.get("rework_plan")):
-        gaps.append(GAP_ACTION_MISSING)
+        gaps.append(GAP_REWORK_PLAN_MISSING)
     return gaps, {"solutions": data.get("solutions", []),
                   "rework_plan": _text(payload.get("rework_plan"))}
 
@@ -1759,7 +2012,9 @@ FIELD_STANDARDS: Dict[str, Dict[str, str]] = {
                "example": "沿用既有的 outbox 重送邏輯"},
     "design_note": {"type": "字串", "rule": "設計說明：做了什麼、為什麼這樣做",
                     "example": "把契約集中到 workflow.py，提示詞只渲染它"},
-    "rework_plan": {"type": "字串", "rule": "針對退回原因設計，並引用那個原因",
+    "rework_plan": {"type": "字串",
+                    "rule": "針對退回原因設計，並引用那個原因；"
+                            "**這一棒沒有 action 欄位**（action 是 adjudicate 那一棒的）",
                     "example": "補上 out2.txt（上次退回原因是少一項產出）"},
     "selection": {"type": "物件",
                   "rule": "選哪一案、為什麼、為什麼不要其他案",
@@ -2153,11 +2408,32 @@ def explain_form(stage: str, payload: Dict[str, Any],
                     "格式不對：標準是字串，你給的是%s" % _typename(value),
                     standard, example))
 
-    # **交接檔**：守衛查的是「有沒有」（規格第 9 節），所以只報缺漏本身。
-    if contract.get("handoff_required") and not _as_dict(payload.get("handoff")):
-        details.append(_explain_detail(
-            GAP_HANDOFF_MISSING, "handoff", "缺漏（沒有交接檔，或交接檔不是物件）",
-            standard_of("handoff", {}), example_of("handoff")))
+    # **交接檔**（規格第 9 節：狀態變更時要提供 handoff）。
+    #
+    # **2026-12-05 修掉「只講缺漏、不講缺哪一欄」**：
+    # 舊版只在 handoff **整份沒交**時產生細節；handoff 交了一半
+    # （例：八欄只交七欄）→ 守衛照樣判 `handoff.missing` 退件，
+    # 但**細節是空的** → 角色只看到一句「缺 handoff（交接檔八欄）」，
+    # 不知道缺的是哪一欄 → **每次都補不到那一欄**、每次都被退。
+    # live 實測（PRJ-M3MRFT）：PLANNER 連續三筆都只少 `SUBAGENTS RUNNING`，
+    # 交了三輪都補不回來 → W-006 停擺。
+    # → 現在**把缺的那幾欄名字講出來**（沒有的欄位寫「none」也算有）。
+    if contract.get("handoff_required"):
+        handoff = _as_dict(payload.get("handoff"))
+        if not handoff:
+            details.append(_explain_detail(
+                GAP_HANDOFF_MISSING, "handoff",
+                "缺漏（沒有交接檔，或交接檔不是物件）",
+                standard_of("handoff", {}), example_of("handoff")))
+        else:
+            missing = [field for field in HANDOFF_FIELDS
+                       if field not in handoff]
+            if missing:
+                details.append(_explain_detail(
+                    GAP_HANDOFF_MISSING, "handoff",
+                    "交接檔有交，但少了這幾欄：%s（沒有內容的欄位寫「none」也算有）"
+                    % "、".join(missing),
+                    standard_of("handoff", {}), example_of("handoff")))
     return details
 
 
@@ -2491,8 +2767,79 @@ def _threshold_text_contains(old_text: str, new_text: str) -> bool:
     return True
 
 
+#: 門檻修訂的三種判定結果。
+THRESHOLD_UNCHANGED = "unchanged"           # 沒改
+THRESHOLD_EQUAL_OR_STRICTER = "equal_or_stricter"  # 數值等值或更嚴（只加嚴）
+THRESHOLD_LOWERED = "lowered"               # 真正放寬（要擋）
+
+
+def _numeric_clause_covered(clause: Dict[str, Any],
+                            new_clauses: List[Dict[str, Any]]) -> bool:
+    """新門檻有沒有涵蓋這一條舊的**數值**條款（而且沒有變鬆）。
+
+    與 `_clause_covered` 的差別只有一處：**方向旗標不同但更嚴的那個方向算涵蓋**。
+    舊門檻「至少 10 筆」→ 新門檻「10 筆」（同值）＝**更嚴**（本來要恰好 10 筆），
+    不該被當成放寬而退件——這是 2026-12-17 引擎改善建議第 2 條要的「兩層判定」。
+    反過來，舊門檻「10 筆」→ 新門檻「至少 10 筆」＝**變鬆** → 不算涵蓋。
+    """
+    for candidate in new_clauses:
+        if candidate["kind"] != "number":
+            continue
+        if candidate["unit"] != clause["unit"]:
+            continue
+        if candidate["min"] == clause["min"]:
+            if candidate["value"] >= clause["value"]:
+                return True
+            continue
+        # **方向不同**：只有「舊是下限、新是恰好（或以上）」算更嚴。
+        if clause["min"] and not candidate["min"] \
+                and candidate["value"] >= clause["value"]:
+            return True
+    return False
+
+
+def threshold_revision_verdict(old: Any, new: Any) -> str:
+    """門檻修訂的**三態**判定（2026-12-17 引擎改善建議第 2 條）。
+
+    - `unchanged`：舊門檻為空，或文字一模一樣 → 沒有可判的改動。
+    - `equal_or_stricter`：數值等值或更嚴 → **只記警告，不退件**。
+    - `lowered`：真正放寬（數字變小／方向變鬆／通用要求消失／出現放行字樣）
+      → 照舊退件（規格第 5 節：門檻不得降低）。
+
+    **為什麼要拆兩層**：舊版只有「有沒有被放寬」一個布林值，
+    「至少 10 筆」改成「10 筆」這種**加嚴**的改寫會被判成放寬而退件，
+    角色只能把門檻改回原樣（等於加嚴白做，live 實測退件 13 次）。
+    現在把「數值等值或更嚴」獨立出來：**只記警告**（寫日誌），
+    只有真正放寬才退回。
+    """
+    old_text = _text(old)
+    new_text = _text(new)
+    if not old_text:
+        return THRESHOLD_UNCHANGED
+    if old_text == new_text:
+        return THRESHOLD_UNCHANGED
+    # **放行字樣一律算放寬**（`或`／`可選`／`豁免`…）——寧可擋，不可放水。
+    if _threshold_has_loosener(new_text):
+        return THRESHOLD_LOWERED
+    old_clauses = _threshold_clauses(old_text)
+    new_clauses = _threshold_clauses(new_text)
+    if old_clauses is not None and new_clauses is not None:
+        for clause in old_clauses:
+            if clause["kind"] == "universal":
+                if not any(c["kind"] == "universal" for c in new_clauses):
+                    return THRESHOLD_LOWERED
+                continue
+            if not _numeric_clause_covered(clause, new_clauses):
+                return THRESHOLD_LOWERED
+        return THRESHOLD_EQUAL_OR_STRICTER
+    # **敘述型門檻**（拆不成條款）→ 文字涵蓋判定（保守：涵蓋不住就算放寬）。
+    if _threshold_text_contains(old_text, new_text):
+        return THRESHOLD_EQUAL_OR_STRICTER
+    return THRESHOLD_LOWERED
+
+
 def _threshold_not_lowered(old: Any, new: Any) -> bool:
-    """門檻有沒有被放寬。
+    """門檻有沒有被放寬（**只問「真正放寬了沒有」**）。
 
     規則（規格第 5 節：修改驗收方式時不得降低門檻）：
     - 舊門檻是數字、新門檻是數字 → 新值必須 ≥ 舊值。
@@ -2503,22 +2850,12 @@ def _threshold_not_lowered(old: Any, new: Any) -> bool:
       `at least 95% or manual override`、`at least 95% is optional` 這類寫法
       含放行字樣 → 擋（寧可擋，不可放水）。
     - 舊門檻為空 → 視為沒有門檻，不擋。
+
+    **三態的細節在 `threshold_revision_verdict()`**——
+    「等值或更嚴」與「真正放寬」在這裡是同一件事（都不擋），
+    但守衛要分兩層時用那個。
     """
-    old_text = _text(old)
-    new_text = _text(new)
-    if not old_text:
-        return True
-    if old_text == new_text:
-        return True
-    old_num = _num(old_text)
-    new_num = _num(new_text)
-    if old_num is not None and new_num is not None:
-        return new_num >= old_num
-    old_clauses = _threshold_clauses(old_text)
-    new_clauses = _threshold_clauses(new_text)
-    if old_clauses is not None and new_clauses is not None:
-        return all(_clause_covered(clause, new_clauses) for clause in old_clauses)
-    return _threshold_text_contains(old_text, new_text)
+    return threshold_revision_verdict(old, new) != THRESHOLD_LOWERED
 
 
 # ---------------------------------------------------------------- 轉移
@@ -2654,8 +2991,3 @@ def last_rejection(conn: sqlite3.Connection, kind: str,
                 gap_details = [d for d in raw_details if isinstance(d, dict)]
     return {"submission_id": row["id"], "stage": row["stage"],
             "gaps": gaps, "error": detail, "gap_details": gap_details}
-
-
-def contract_table() -> List[Dict[str, Any]]:
-    """全部狀態的交件契約（給提示詞渲染與文件產出用）。"""
-    return [stage_contract(stage) for stage in WORK_STATES]

@@ -18,7 +18,6 @@ presence 的契約（規格第 6 節）：
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,6 +32,17 @@ UNKNOWN = "unknown"
 #: 受派者的執行平台（roles.agent 的值；`claude` 走宿主終端 session）
 agent_opencode = "opencode"
 agent_claude = "claude"
+
+#: **以宿主終端 handle 當 MCP 身分的 agent**。
+#:
+#: 席位綁在 `term_…` 上，只有對這些 agent 才有意义：它們的 MCP 連線帶著
+#: `ORCA_TERMINAL_HANDLE`（host 綁定），`identity()` 認得出來 → 席位對它有效。
+#:
+#: OpenCode 這類宿主**用 session id 認身分**（`_meta` 的 `ai.opencode/sessionID`
+#: 優先，見 `mcp_server.identity`）→ 把席位綁給它的終端 handle，等於給了一個
+#: 它永遠用不了的席位（實測 2026-12-04：席位被自動認領綁成 `term_…`，
+#: 那個 session 連 `fbflow_register` 都過不了）。
+HANDLE_IDENTITY_AGENTS = {"claude"}
 
 #: 宿主終端 handle 的慣用前綴（與 hostterm 一致）。
 #: 角色表裡的 `session_id` 以這些開頭 → 走宿主終端送達；否則走 OpenCode 原生。
@@ -100,44 +110,23 @@ class DispatchError(Exception):
 # ---------------------------------------------------------------- API
 
 def _api(endpoint: str, path: str, binary: str = "opencode", timeout: int = 30) -> Any:
-    """呼叫 OpenCode 官方 API。
+    """呼叫 OpenCode 官方 API（presence 用）。
 
-    官方語法（實測 v2.2.5）：
-        opencode --server <url> api GET <path>
+    官方語法（實測 v2.2.5）：`opencode --server <url> api GET <path>`
+    ——**一定帶 `--server`**（上游原始碼 v2.2.5
+    `packages/cli/src/services/server-connection.ts`）：沒帶的話 CLI 會
+    `Service.ensure()` → **自動啟動一個常駐背景 server**（連帶它裡面的 MCP），
+    那不是這個套件該做的事。
 
-    **一定帶 `--server`（上游原始碼 v2.2.5
-    `packages/cli/src/services/server-connection.ts`）**：
-
-    - 帶了 `--server` → CLI 只做連線，**不會啟動任何東西** ✓
-    - 沒帶 `--server` → CLI 會 `Service.ensure()` → **自動啟動一個常駐背景 server**
-      （連帶它裡面的 MCP）——那不是這個套件該做的事 ✗
-
-    端點由 `ocserver` **唯讀**探索既有 server（OpenCode 自己寫的註冊檔），
-    連不到就明確報錯（`ServerMissing`），**不要**讓 CLI 去開一個。
+    端點由 `ocserver` **唯讀**探索既有 server；連不到就明確報錯
+    （`PresenceUnknown`），**不要**讓 CLI 去開一個。
     """
-    try:
-        url, password = ocserver.require(endpoint)
-    except ocserver.ServerMissing as exc:
-        raise PresenceUnknown(str(exc))
-    argv = ocserver.cli_argv(binary, url, ["api", "GET", path])
-    try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                                encoding="utf-8", errors="replace",
-                                env=ocserver.env_for(password))
-    except subprocess.TimeoutExpired:
-        raise PresenceUnknown("OpenCode API 查詢逾時：%s" % path)
-    except OSError as exc:
-        raise PresenceUnknown("OpenCode API 查詢失敗：%s" % exc)
-    if result.returncode != 0:
-        raise PresenceUnknown("OpenCode API 失敗（退出碼 %d）：%s"
-                              % (result.returncode, (result.stderr or result.stdout)[-300:]))
-    raw = (result.stdout or "").strip()
-    if not raw:
-        raise PresenceUnknown("OpenCode API 回應為空：%s" % path)
-    try:
-        return json.loads(raw)
-    except (ValueError, TypeError) as exc:
-        raise PresenceUnknown("OpenCode API 回應非合法 JSON：%s" % exc)
+    def run(argv, env, wait):
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=wait,
+                                encoding="utf-8", errors="replace", env=env)
+        return result.returncode, result.stdout, result.stderr
+
+    return ocserver.api_get(endpoint, path, binary, run, PresenceUnknown, timeout)
 
 
 def active_sessions(endpoint: str, binary: str = "opencode",
@@ -220,7 +209,7 @@ def presence_detail(endpoint: str, session_id: str,
 
 def send_hostterm(root: str, row: Dict[str, Any], text: str,
                   cli: str = "", wait_submit: int = 30,
-                  verbatim: bool = False) -> Dict[str, Any]:
+                  verbatim: bool = False, timeout: int = 120) -> Dict[str, Any]:
     """把提示詞送進宿主（host CLI）管理的終端 session。
 
     角色表的 `session_id` 就是宿主終端 handle（`term_…`）。
@@ -228,6 +217,7 @@ def send_hostterm(root: str, row: Dict[str, Any], text: str,
     OpenCode server 介入**——draw from `hostterm` 模組。
 
     `verbatim=True` → **逐字輸入**（斜線指令只有這樣才會被宿主當指令執行）。
+    `timeout` → 宿主 CLI 呼叫的上限（秒）；**逾時＝狀態不明，不是沒送到**。
     """
     session_id = row.get("session_id") or ""
     handle = row.get("delivery_handle") or session_id
@@ -235,7 +225,7 @@ def send_hostterm(root: str, row: Dict[str, Any], text: str,
         raise hostterm.HostSendError("沒有終端 handle，無法派工", "failed")
     try:
         result = hostterm.send(handle, text, cli=cli, wait_submit=wait_submit,
-                               verbatim=verbatim)
+                               verbatim=verbatim, timeout=timeout)
     except hostterm.HostSendError as exc:
         state = exc.state if exc.state in ("failed", "unknown") else "failed"
         raise DispatchError(str(exc), state, request_id=exc.request_id)
@@ -340,7 +330,7 @@ def send_opencode(root: str, session_id: str, text: str, workdir: str = "",
 def send_to_session(root: str, row: Dict[str, Any], text: str,
                     notif_id: str = "", wait: bool = False,
                     binary: str = "opencode", endpoint: str = "",
-                    verbatim: bool = False) -> Dict[str, Any]:
+                    verbatim: bool = False, timeout: int = 120) -> Dict[str, Any]:
     """依角色列（含 `session_id`／`delivery_handle`）送出提示詞。
 
     `endpoint` 空 → 由 `ocserver` 唯讀探索既有 server（**不會**自己開一個）。
@@ -351,6 +341,7 @@ def send_to_session(root: str, row: Dict[str, Any], text: str,
 
     `verbatim=True` → 宿主終端走**逐字輸入**（斜線指令才會被當指令執行）；
     OpenCode 原生通道沒有逐字輸入這種事 → 忽略這個旗標。
+    `timeout` → 宿主 CLI 呼叫的上限（秒）；逾時＝狀態不明，不是沒送到。
     """
     session_id = row.get("session_id") or ""
     handle = row.get("delivery_handle") or session_id
@@ -358,7 +349,8 @@ def send_to_session(root: str, row: Dict[str, Any], text: str,
         # cli 留空 → resolve_cli 走 PATH／環境變數／macOS 應用程式內附 CLI。
         # 寫死命令名會繞過後兩層——宿主 CLI 不在 PATH 時派工必失敗。
         return send_hostterm(root, row, text,
-                             cli="", wait_submit=30, verbatim=verbatim)
+                             cli="", wait_submit=30, verbatim=verbatim,
+                             timeout=timeout)
     return send_opencode(root, session_id, text,
                          workdir=row.get("workdir") or "", binary=binary,
                          wait=wait, notif_id=notif_id, endpoint=endpoint)

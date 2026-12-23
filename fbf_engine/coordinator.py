@@ -18,7 +18,7 @@ import signal
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Dict, Optional
 
 from . import engine, store
 
@@ -110,22 +110,6 @@ class Resident:
             except Exception as exc:
                 self.last_report = {"ok": False, "error": str(exc)}
             self._stop.wait(self.interval)
-
-    def run_forever(self, on_tick: Optional[Callable[[Dict[str, Any]], None]] = None) -> None:
-        """前景執行（人類用 `fbf coordinator run`）。"""
-        if not self.coordinator.acquire():
-            raise RuntimeError("拿不到協調器租約：可能已有其他進程在跑")
-        try:
-            while True:
-                report = self.coordinator.tick()
-                self.last_report = report
-                if on_tick:
-                    on_tick(report)
-                time.sleep(self.interval)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self.coordinator.close()
 
 
 def install_signal_handlers(resident: Resident) -> None:

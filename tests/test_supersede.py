@@ -254,7 +254,11 @@ class TestRequirementSupersede(SuperseHarness):
 
         args = argparse.Namespace(project=self.tmp, id="", text=text,
                                   criterion=criterion, confirmed_by="human",
-                                  supersedes=list(supersedes))
+                                  supersedes=list(supersedes),
+                                  # 事前驗尸是硬 gate（DEC-031）→ 確認前要給 3 筆。
+                                  premortem=[
+                                      "死因一=對策一", "死因二=對策二", "死因三=對策三",
+                                  ])
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             code = fbf.cmd_requirement_confirm(args)

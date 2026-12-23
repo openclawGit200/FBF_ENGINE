@@ -44,10 +44,10 @@ HANDOFF = {"ROLE": "TESTER", "OPEN WORK": "none", "SUBAGENTS RUNNING": "none",
 def design_payload(**over):
     payload = {
         "solutions": [
-            {"subagent_context_id": "ctx-a", "approach": "做法甲",
+            {"subagent_context_id": "ctx-a", "approach": "做法甲：改 app/web/search.html 與 app/web/search.js",
              "cost": "低", "change_scope": "小", "effort": "少",
              "risk": "低", "verifiable_by": "跑測試", "reuses": "無"},
-            {"subagent_context_id": "ctx-b", "approach": "做法乙",
+            {"subagent_context_id": "ctx-b", "approach": "做法乙：改 app/web/view.html 與 app/web/view.js",
              "cost": "高", "change_scope": "大", "effort": "多",
              "risk": "中", "verifiable_by": "跑測試", "reuses": "無"},
         ],
@@ -83,6 +83,12 @@ class HostChannelHarness(unittest.TestCase):
         platform.hostterm.send = fake_host_send
         platform.active_sessions = lambda *a, **k: []
         receipts.delivery_state = lambda *a, **k: receipts.DELIVERED
+        # **宿主掃描也要擋掉**（2026-12-15 DEC-042）：這個 harness 用的是
+        # 假 handle（term_test_planner／term_test_thinker），真掃描會看不到它們
+        # → 引擎會把它們判成「終端消失的孤兒席位」而釋放。
+        # 這裡改成回傳這個 harness 自己的假 session 清單。
+        self._real_scan = platform.hostterm.scan_sessions
+        platform.hostterm.scan_sessions = lambda cli="", timeout=20: self._host_sessions()
         self.addCleanup(self._restore)
 
         # roles：預留席位，先不綁 session_id（auto-enroll 要填進去）
@@ -105,6 +111,7 @@ class HostChannelHarness(unittest.TestCase):
         platform.hostterm.send = self._real_host_send
         platform.active_sessions = self._real_active
         receipts.delivery_state = self._real_delivery
+        platform.hostterm.scan_sessions = self._real_scan
 
     def _enroll(self):
         """模擬 tick 起頭的 auto-enroll：把 host session 填進空席位。"""

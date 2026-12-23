@@ -128,8 +128,9 @@ class TestInstallerConfig(unittest.TestCase):
         names = [t["name"] for t in tools["result"]["tools"]]
         # 13 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
         # ＋ `fbflow_work_supersede`（需求變了 → 開新工單、舊單標成已取代）
-        # ＋ `fbflow_report_post_close`（結案後問要不要產生改善意見或新 SKILL）。
-        self.assertEqual(len(names), 15, "工具數不對：%s" % names)
+        # ＋ `fbflow_report_post_close`（結案後問要不要產生改善意見或新 SKILL）
+        # ＋ `fbflow_request_seat_release`（席位被占住 → 請人釋放；2026-12-04 DEC-023）
+        self.assertEqual(len(names), 17, "工具數不對：%s" % names)
         self.assertIn("fbflow_status", names)
 
     def test_cross_host_install_requires_the_target_python(self):
@@ -361,7 +362,10 @@ class TestCliEndToEnd(unittest.TestCase):
 
         # 2) requirement confirm（建立並確認）
         code, out = self.cli("requirement", "confirm", "--text", "做出燈具",
-                             "--criterion", "燈亮著且雜湊相符")
+                             "--criterion", "燈亮著且雜湊相符",
+                             "--premortem", "沒電=接電池",
+                             "--premortem", "不亮=加保險絲",
+                             "--premortem", "沒人用=附說明書")
         self.assertTrue(out["ok"])
         requirement_id = out["requirement"]["id"]
         self.assertIsNotNone(out["requirement"]["confirmed_at"])
@@ -412,10 +416,10 @@ class TestCliEndToEnd(unittest.TestCase):
             "session_uuid": uuids[THINKER],
             "payload": {
                 "solutions": [
-                    {"priority": "fastest", "subagent_context_id": "c1", "approach": "甲",
+                    {"priority": "fastest", "subagent_context_id": "c1", "approach": "甲：改 app/web/search.html",
                      "cost": "低", "change_scope": "小", "effort": "少", "risk": "低",
                      "verifiable_by": "跑測試", "reuses": "無"},
-                    {"priority": "best", "subagent_context_id": "c2", "approach": "乙",
+                    {"priority": "best", "subagent_context_id": "c2", "approach": "乙：改 app/web/view.html",
                      "cost": "高", "change_scope": "大", "effort": "多", "risk": "中",
                      "verifiable_by": "跑測試", "reuses": "無"},
                 ],
@@ -472,7 +476,10 @@ class TestCliEndToEnd(unittest.TestCase):
 
     def test_requirement_confirm_by_id(self):
         self.cli("init")
-        code, out = self.cli("requirement", "confirm", "--text", "T", "--criterion", "C")
+        code, out = self.cli("requirement", "confirm", "--text", "T", "--criterion", "C",
+                             "--premortem", "死因一=對策一",
+                             "--premortem", "死因二=對策二",
+                             "--premortem", "死因三=對策三")
         requirement_id = out["requirement"]["id"]
         # 取消確認 → 再確認
         conn = store.connect(self.project)

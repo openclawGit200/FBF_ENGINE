@@ -118,6 +118,11 @@ ROLE_RULES: Dict[str, List[str]] = {
         "設計方案：這一棒直接產出至少兩案（不必分派 SUBAGENT）；"
         "每案要寫解法、成本、修改範圍、工作量、風險與驗證方式。可附可重用項。",
         "兩個方案不得實質相同（成本與修改範圍不能都一樣）。",
+        "**解法要寫成可實作的指示**（2026-12-15 DEC-041）："
+        "每案至少指認一個具體東西——檔案路徑（如 app/web/search.html）、"
+        "端點（如 GET /api/v1/articles/search）、欄位／資料形狀、"
+        "或可跑的指令（如 pytest tests/test_x.py）。"
+        "「用元件拼一拼」「照現況加一個篩選」這種指不出東西的描述會被引擎退件。",
         "驗收：每條 check 都要有結果與理由；不可驗自己在本工單的施工。",
         "重工方案：針對退回原因設計，並引用那個原因。",
     ],
@@ -160,8 +165,9 @@ HANDOFF_FIELDS = workflow.HANDOFF_FIELDS
 #: 2. `no-comments` 從驗收棒拿掉——它的功能已被 `thermos` 的 code-quality 路涵蓋。
 METHOD_NOTES: Dict[str, List[str]] = {
     workflow.STAGE_GRILL: [
-        "依序整理需求、釐清歧義、檢查規格。",
+        "依序整理需求、倒推死因、釐清歧義、檢查規格。",
         "先讀來源，只問會影響需求、範圍、交付物或驗收的未決問題；已清楚就跳過。",
+        workflow.PREMORTEM_NOTE,
         "**問清楚驗證邊界切哪三層**（邏輯／鏈路／產出）——層級屬於需求，"
         "隨需求凍結；不要留到拆單時才決定。",
         "檢查無實質缺口後，用**自己的話**複述規格並請使用者確認。",
@@ -191,6 +197,10 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "說明它**怎麼運作**（執行流程）與**為什麼這樣設計**——"
         "理由要從紀錄來（當初作者寫了什麼），不要憑空猜。",
         "兩個案子不得實質相同（成本與修改範圍不能都一樣）。",
+        "**解法要指認具體對象**：哪個檔案、哪個端點、哪個欄位、跑哪個指令。"
+        "下游的驗收方式只能對著「具體的東西」判斷——"
+        "解法指不出東西，就是**工單切得不夠具體**，後面每一棒都會空泛"
+        "（2026-12-15 DEC-041）。",
         workflow.BIG_FILE_ESTIMATE_NOTE,
     ],
     workflow.ACCEPTANCE_DESIGN: [
@@ -210,6 +220,10 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "**每條 check 要標 layer**（logic／chain／output）——"
         "標了 chain 就**必須真打**，用 mock 驗鏈路層會被引擎擋下"
         "（這就是 W-010 栽的坑：鏈路層沒人負責、驗收 PASS 但上線即壞）。",
+        "**判準要指向具體東西**（2026-12-15 DEC-041）："
+        "哪個檔案、哪個端點、哪個欄位、跑哪條指令。",
+        "「畫面合理」「UX 順」「大致可用」這種判不出結果的描述＝空泛驗收，"
+        "施工的人無從證明、驗收的人無從判斷。",
     ],
     workflow.BUILD: [
         "交出來之前先自檢：把壞的行為變成可執行的檢查，"
@@ -239,10 +253,12 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "交最快達到驗收（priority=fastest）與限制內整體最佳（priority=best）各一案，在 rework_plan 引用退回原因。",
         "同解法設計：追出會碰到的系統、畫兩種形狀、"
         "挑狀態只有一個擁有者的那個；理由從紀錄來。",
+        "同樣要**指認具體對象**（檔案／端點／欄位／指令），不可寫空泛建議。",
     ],
     workflow.REWORK_ACCEPTANCE_DESIGN: [
         "同驗收方式設計，但**門檻只能更嚴**、required 不可降級。",
         "選的是**這一輪**的重工解法，不是第一輪的。",
+        "同樣要指向具體東西：判準要能照著跑，不是照著想像。",
     ],
     workflow.REWORK_BUILD: [
         "同施工：依對策與這一輪的驗收方式做，先自檢再交。",
@@ -317,11 +333,6 @@ def issue_uuid(conn: sqlite3.Connection, session_id: str) -> str:
         "UPDATE roles SET uuid_sha256 = ? WHERE session_id = ?",
         (hash_uuid(value), session_id))
     return value
-
-
-def rotate_uuid(conn: sqlite3.Connection, session_id: str) -> str:
-    """撤銷舊 UUID、發新的。舊值立刻失效。"""
-    return issue_uuid(conn, session_id)
 
 
 # ---------------------------------------------------------------- 渲染
@@ -514,9 +525,9 @@ def render_session_prompt(conn: sqlite3.Connection, session_id: str,
 def render_grill_prompt(task_id: str, project_root: str = "") -> str:
     """專案啟動 → 生成工單前的 GRILL ME 派工提示詞（給 PLANNER）。
 
-    三段中的第 2 段：分析專案文件 → 釐清範圍／目標／產出 →
-    **用自己的話複述** → 問使用者是否同意。**不建工單**——
-    工單要等人類 `requirement confirm`（同意）之後才生成。
+    三段中的第 2 段：分析專案文件 → **事前驗尸（倒推 3 個死因）** →
+    釐清範圍／目標／產出 → **用自己的話複述** → 問使用者是否同意。
+    **不建工單**——工單要等人類 `requirement confirm`（同意）之後才生成。
     """
     documents = []
     if project_root:
@@ -536,31 +547,42 @@ def render_grill_prompt(task_id: str, project_root: str = "") -> str:
         "根目錄現有的常用文件：" + ("、".join(documents) or "未列出") + "。優先核對使用者指定的資料。",
         "1. 草擬規格：依現有資料建立或更新同一份功能規格草稿，"
         "涵蓋目標、範圍、具體交付物與可驗證的完成條件。將未決事項標在草稿中。",
-        "2. 釐清歧義：只追問仍會影響範圍、結果或驗收的歧義。"
+        "2. **事前驗尸（Pre-mortem）**：先假設這個需求**六個月後徹底失敗**，"
+        "毫不留情地倒推**最致命的 3 個死因**——每個死因都要寫成"
+        "「什麼事會讓這整件事歸零」，不准客氣、不准只挑技術風險。"
+        "接著跟使用者討論出**解決這些死因的對策**：每一個死因都要對應到"
+        "**一條要問使用者的問題**或**一條成功條件**。"
+        "**把 3 筆死因與對策放進 fbflow_requirement_draft 的 premortem**"
+        "（沒填滿 3 筆、對策空白，引擎會退件；需求沒倒推過死因，"
+        "人類也不能確認它）。",
+        "3. 釐清歧義：只追問仍會影響範圍、結果或驗收的歧義——"
+        "**先問那 3 個死因對應的問題**。"
         "已清楚的項目直接沿用；沒有實質缺口就跳過提問。一次只問一題，"
         "附上你的建議答案，並把使用者的答案回寫到同一份草稿。",
-        "2b. **問清楚驗證邊界要切到哪一層**（這是需求的一部分，不是細節）："
+        "4. **問清楚驗證邊界要切到哪一層**（這是需求的一部分，不是細節）："
         "邏輯（程式分支與防護行為正確，mock 可驗）／"
         "鏈路（上游真的收件、下游真的執行，必須真打）／"
         "產出（真產出的人眼可感知品質，必須真打＋人工看）。"
         "含「history 真的回 X」「API 真的收到」「隊列真的有」字樣的是鏈路層，"
         "mock 驗不了它。**把答案放進 fbflow_requirement_draft 的 validation_layers**。",
-        "3. 檢查規格：檢查規格是否完整、明確、一致且可驗證，"
+        "5. 檢查規格：檢查規格是否完整、明確、一致且可驗證，"
         "依工作檢查適用的例外與邊界。若找到實質缺口，回到釐清步驟 並更新草稿後重查。"
         "這份清單只檢查需求品質，由審閱者確認；實作驗收方式留待 acceptance_design。",
         "   沿用專案的需求文件；沒有既有位置時在對話中整理同一份草稿。",
-        "4. 規格清楚後，用**自己的話**複述目標、範圍、交付物與完成條件。"
-        "用 fbflow_requirement_draft 儲存草稿，將需求 ID 和版本一起交給使用者確認。若有規格檔，附上路徑。",
+        "6. 規格清楚後，用**自己的話**複述目標、範圍、交付物與完成條件。"
+        "用 fbflow_requirement_draft 儲存草稿，將需求 ID 和版本一起交給使用者確認。若有規格檔，附上路徑。"
+        "複述時**也要把 3 個死因與對策講出來**——使用者要確認的是他看過的那一版。",
         "   複述完，明確問使用者：「以上理解是否同意？同意後才會生成工單。」",
         "",
         "## 禁止",
         "- 不要用 fbflow_work_create（需求未經人類確認前不得建工單）。",
         "- 不要直接讀寫正本資料庫——一切走 MCP 工具。",
         "- 使用者還沒說同意，就不要往下走。",
+        "- **不准跳過事前驗尸**——三個死因沒倒推過，草稿就存不進去。",
         "",
         "## 給人類的三段說明",
         "段 1：三個角色席位加入（join 已建 P1／T1／W1；session 認領或 tick 自動 enroll）。",
-        "段 2：你現在這一段——GRILL ME 釐清 + 複述 + 問同意。",
+        "段 2：你現在這一段——GRILL ME 倒推 3 個死因 + 釐清 + 複述 + 問同意。",
         "段 3：人類跑 `fbf.py requirement confirm --id <需求 ID> --version <草稿版本>` 後，",
         "      engine 才生成工單、走 design→…→closed。",
         "",
@@ -662,6 +684,74 @@ def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
         "讀正本（唯讀）：",
         "  fbflow_status()",
         "  fbflow_read(target_kind=requirement, target_id=<需求 id>)",
+    ]
+    lines.extend(rule_lines())
+    return "\n".join(lines)
+
+
+def render_capacity_prompt(task_id: str, advisory_id: str, project_root: str = "",
+                           idle_roles: Optional[List[str]] = None,
+                           blocked_works: Optional[List[str]] = None,
+                           question: str = "") -> str:
+    """**產能諮詢**的派工提示詞（給 PLANNER）——2026-12-04 DEC-025。
+
+    **這一段的形狀**：引擎看到「席位閒著、待做的單全卡在前置依賴」→
+    派這一段給 PLANNER → **PLANNER 去問人**「要不要多開席位」
+    → PLANNER 用 `fbflow_report_capacity` 回報人的決定 → 引擎才執行。
+
+    **為什麼是 PLANNER 去問、而不是引擎直接開席位**：
+    「要不要多開席位」是**產能與成本的裁決**（多開席位＝多一條 session 在燒 token），
+    只有人（真正付錢、真正在場的那位）能做這個判斷。
+    引擎的責任是**把問題送到人面前**，不是替人決定。
+
+    **這裡不教它怎麼排兵布陣**（那是 PLANNER 拆單的專業），
+    只要求它**把事實講清楚、把選項擺出來、把人的原話帶回來**。
+    """
+    roles = "、".join(idle_roles or []) or "（未列）"
+    works = "、".join(blocked_works or []) or "（未列）"
+    lines = [
+        "【FBF ENGINE 產能諮詢 · 請問人】",
+        "task_id: %s" % task_id,
+        "advisory_id: %s" % advisory_id,
+        "stage: %s" % workflow.STAGE_CAPACITY,
+        "role: PLANNER",
+        "",
+        "## 引擎看到的情況",
+        question or "席位閒著，但待做的單全都卡在前置工單沒結案。",
+        "",
+        "- 閒著的席位：%s" % roles,
+        "- 卡在前置依賴、所以誰都接不到的工單：%s" % works,
+        "- 專案根目錄：%s" % (project_root or "（未指定）"),
+        "",
+        "**這代表什麼**：那些工單要等前置**結案**才能派（`depends_on` 的語意），",
+        "而前置還在別人手上 → 現在沒有任何一張單可以往前跑，席位在空轉。",
+        "",
+        "## 你要做的事（**去問人**）",
+        "1. **用你自己的話把情況講清楚**給使用者聽（不要貼原始 log）：",
+        "   現在哪幾個席位閒著、哪些單卡在誰的前置上、為什麼誰都接不到。",
+        "2. **把選項擺出來**，讓使用者決定。至少包含這四個：",
+        "   - **加席位**：多開一個 %s 席位（會多一條 session 在跑、會多燒 token）" % (
+            "／".join(sorted(set(idle_roles or ["WORKER"]))) or "WORKER"),
+        "   - **照現況**：不加（也可能是對的——產能夠用就不必多燒）。",
+        "   - **開一張不依賴前置的新單**：你自己開（不依賴任何前置 → 可以立刻開工）。",
+        "   - **放寬 depends_on**：讓下游在**前置的關鍵棒完成**時就能開始"
+        "（＝改成契約先行 `contract_on`，需要另外開一張一致性比對單）"
+        "——**這是改規格**，要先得到使用者的明確同意。",
+        "3. **一次只問一題**，附上你的建議答案。",
+        "4. 拿到答案後，**用 fbflow_report_capacity 回報**（不要自己動席位）：",
+        "   - fbflow_report_capacity(task_id=\"%s\", decision=..., note=...)" % task_id,
+        "   - decision 只能是這四個："
+        "`add_seats`（要加席位）／`keep_as_is`（照現況）／"
+        "`open_parallel_work`（你要另外開不依賴前置的單）／"
+        "`relax_dependency`（要放寬 depends_on 語意）。",
+        "   - decision 是 `add_seats` 時，note 裡**必須寫清楚加哪個角色、幾個**，",
+        "     例如「WORKER ×1」（引擎只認得出角色與數量，別寫太模糊）。",
+        "   - note 裡**附上使用者的原話**（稽核用，引擎會記下來）。",
+        "",
+        "## 禁止",
+        "- 禁止自己開席位、叫 session 認領、或自己改 depends_on → 那是人的決定。",
+        "- 禁止跳過回報就結束回合 → 引擎會以為沒人回答，然後過了冷卻期才敢再問。",
+        "- 禁止把「使用者沒回答」當成「使用者說不用」——沒回答就**不要**回報 decision。",
     ]
     lines.extend(rule_lines())
     return "\n".join(lines)
