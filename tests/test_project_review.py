@@ -144,7 +144,7 @@ class TestProjectReviewTrigger(ProjectReviewMixin):
 
     def test_no_dispatch_while_milestone_review_is_running(self):
         """**段末對照優先**：里程碑還在檢視中 → 不做專案層級判定（順序不可反）。"""
-        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果")
+        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         self.make_work(milestone_id=milestone_id)
         self.coordinator.tick()
         self._closed_work()

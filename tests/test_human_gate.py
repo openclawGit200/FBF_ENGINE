@@ -91,7 +91,7 @@ class TestHumanDecisionCountsAtClosureLevel(HumanGateHarness):
 
     def test_milestone_continue_passes_after_human_decision(self):
         """人裁決收掉 W-030 → `continue MS-002` 不該再被總判擋下。"""
-        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果")
+        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         work_id = self._closed_work_with_residual(milestone_id)
         self.coordinator.tick()
         task = self._milestone_review_task()

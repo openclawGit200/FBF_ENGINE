@@ -1266,7 +1266,7 @@ class TestMilestone(Harness):
         return work_id
 
     def test_milestone_moves_to_reviewing_when_all_closed(self):
-        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果")
+        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         self._closed_work(milestone_id)
         self.coordinator.tick()
         row = self.conn.execute("SELECT * FROM milestones WHERE id = ?",
@@ -1274,7 +1274,7 @@ class TestMilestone(Harness):
         self.assertEqual(row["state"], workflow.MS_REVIEWING)
 
     def test_milestone_continue_marks_done(self):
-        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果")
+        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         self._closed_work(milestone_id)
         self.coordinator.tick()
         task = self.conn.execute(
@@ -1287,7 +1287,7 @@ class TestMilestone(Harness):
         self.assertEqual(row["state"], workflow.MS_DONE)
 
     def test_milestone_invalid_action_rejected(self):
-        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果")
+        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         self._closed_work(milestone_id)
         self.coordinator.tick()
         task = self.conn.execute(
@@ -1992,7 +1992,7 @@ class TestEveryDispatchCarriesTaskId(Harness):
         self.assertNotIn("answer_or_work", "\n".join(lines))
 
     def test_milestone_dispatch_carries_task_id_and_read_hint(self):
-        ms = self.coordinator.create_milestone(1, "A", "第一段成果")
+        ms = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         work_id = self.make_work(milestone_id=ms)
         self.coordinator.tick()
         for stage, payload, session in (
@@ -2553,8 +2553,8 @@ class TestAuditFindings(Harness):
 
     def test_milestone_review_cannot_use_another_milestones_task(self):
         """用 A 的檢視任務回報 B → 拒絕，B 不得被結案。"""
-        ms_a = self.coordinator.create_milestone(1, "A", "第一段成果")
-        ms_b = self.coordinator.create_milestone(2, "B", "第二段成果")
+        ms_a = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
+        ms_b = self.coordinator.create_milestone(2, "B", "第二段成果", ["R-001"])
         self._closed_work(ms_a)
         self.coordinator.tick()
         result = self.coordinator.apply_milestone_review(
@@ -2568,7 +2568,7 @@ class TestAuditFindings(Harness):
 
     def test_milestone_review_rejects_stale_version(self):
         """帶過期版本 → 拒絕，里程碑不動。"""
-        ms = self.coordinator.create_milestone(1, "A", "第一段成果")
+        ms = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         self._closed_work(ms)
         self.coordinator.tick()
         result = self.coordinator.apply_milestone_review(
@@ -2581,7 +2581,7 @@ class TestAuditFindings(Harness):
 
     def test_milestone_review_cannot_be_resubmitted(self):
         """已完成的檢視單不得重送（同一張單只准結案一次）。"""
-        ms = self.coordinator.create_milestone(1, "A", "第一段成果")
+        ms = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         self._closed_work(ms)
         self.coordinator.tick()
         task = self._review_task()
@@ -2599,7 +2599,7 @@ class TestAuditFindings(Harness):
 
     def test_milestone_review_rejects_other_session(self):
         """不是受派者 → 拒絕。"""
-        ms = self.coordinator.create_milestone(1, "A", "第一段成果")
+        ms = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         self._closed_work(ms)
         self.coordinator.tick()
         result = self.coordinator.apply_milestone_review(

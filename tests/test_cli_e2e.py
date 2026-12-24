@@ -387,8 +387,10 @@ class TestCliEndToEnd(unittest.TestCase):
             uuids[session] = result["data"]["session_uuid"]
 
         # 5) 建里程碑 → 建工單
+        #    里程碑必須宣告它交付哪條需求（沒有需求的段落＝空段落，會擋死後面的段）。
         result = self.call(server, "fbflow_milestone_create",
-                           {"seq": 1, "name": "A", "outcome": "做出燈具"}, PLANNER)
+                           {"seq": 1, "name": "A", "outcome": "做出燈具",
+                            "requirement_ids": ["R-001"]}, PLANNER)
         self.assertTrue(result["ok"], result)
         milestone_id = result["data"]["milestone_id"]
 

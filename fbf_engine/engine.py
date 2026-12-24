@@ -1684,16 +1684,56 @@ class Coordinator:
 
     # ------------------------------------------------------------ 建立
 
-    def create_milestone(self, seq: int, name: str, outcome: str) -> str:
-        """建立里程碑。**outcome 必須在派第一張單前寫定**。"""
+    def create_milestone(self, seq: int, name: str, outcome: str,
+                         requirement_ids: Optional[List[str]] = None) -> str:
+        """建立里程碑。**outcome 必須在派第一張單前寫定**。
+
+        **它必須宣告這一段交付哪條需求**（2026-12-24，live 實測 NEXTFLOW-MVP）。
+
+        **為什麼**：空里程碑（本來就沒有任何工單的段落）會讓整條工作流卡死——
+        它擋住後面的段，卻不會觸發段末對照自己收掉
+        → 沒有棒、沒人在等、單子卻沒結案 → **引擎靜靜停擺**。
+        所以**根本不該讓它存在**（使用者裁決 2026-12-24：
+        「沒有工單的里程碑在 MCP 就要用程式碼鎖死，不能出現」）。
+
+        **鎖鏈**：里程碑宣告需求 → 拆單時每條需求都要有工單 →
+        工單只能掛在宣告它的那個里程碑 → **里程碑底下必然有工單**。
+
+        規則：
+        - `requirement_ids` **至少一條**；
+        - 每條需求都要存在**且已有人確認**（沒人確認的需求不能當段的依據）。
+
+        （同一條需求可以出現在多段——一條大需求拆成兩段施工是合理的；
+        真正要守的是「**每個里程碑底下都要有工單**」，由拆單放行守門把關。）
+        """
+        wanted = [str(r).strip() for r in (requirement_ids or []) if str(r).strip()]
+        if not wanted:
+            raise ValueError(
+                "里程碑必須宣告它交付哪條需求（requirement_ids 至少一條）——"
+                "沒有需求的段落不會有任何工單，會把後面的段擋死")
+        if len(set(wanted)) != len(wanted):
+            raise ValueError("requirement_ids 裡有重複的需求")
         with store.tx(self.conn):
+            for rid in wanted:
+                row = self.conn.execute(
+                    "SELECT id, confirmed_at FROM requirements WHERE id = ?",
+                    (rid,)).fetchone()
+                if row is None:
+                    raise ValueError("需求不存在：%s" % rid)
+                if not (row["confirmed_at"] or "").strip():
+                    raise ValueError("需求還沒有人確認，不能當里程碑的依據：%s" % rid)
             milestone_id = store.next_id(self.conn, "milestones", "MS", 3)
             self.conn.execute(
                 "INSERT INTO milestones(id, seq, name, outcome, state, review_count,"
                 " created_at, updated_at) VALUES (?,?,?,?,?,0,?,?)",
                 (milestone_id, int(seq), name, outcome, workflow.MS_OPEN,
                  store.now(), store.now()))
-            store.journal(self.conn, "milestone.create", milestone_id, detail={"seq": seq})
+            for rid in wanted:
+                self.conn.execute(
+                    "INSERT INTO milestone_requirements(milestone_id, requirement_id)"
+                    " VALUES (?,?)", (milestone_id, rid))
+            store.journal(self.conn, "milestone.create", milestone_id,
+                          detail={"seq": seq, "requirements": wanted})
             return milestone_id
 
     def create_work(self, title: str, requirement_id: str, content: str,
@@ -1736,6 +1776,23 @@ class Coordinator:
                 "SELECT COUNT(*) AS n FROM milestones").fetchone()["n"]
             if has_milestone and not milestone_id:
                 raise ValueError("此專案有里程碑，工單必須指定 milestone_id")
+            if milestone_id:
+                # **工單必須掛在「宣告它那條需求」的里程碑上**（2026-12-24）。
+                #
+                # 這是「空里程碑不能出現」的鎖鏈第三環：
+                # 里程碑宣告需求 → 拆單時每條需求都要有工單 → 工單只能掛在
+                # 宣告它的那一段 → **里程碑底下必然有工單**。
+                #
+                # **舊里程碑沒有宣告**（2026-12-24 之前建的）→ 不追溯、不擋。
+                declared = self.conn.execute(
+                    "SELECT requirement_id FROM milestone_requirements"
+                    " WHERE milestone_id = ?", (milestone_id,)).fetchall()
+                if declared:
+                    allowed = {r["requirement_id"] for r in declared}
+                    if requirement_id not in allowed:
+                        raise ValueError(
+                            "需求 %s 不屬於里程碑 %s（它宣告的是 %s）"
+                            % (requirement_id, milestone_id, "、".join(sorted(allowed))))
             work_id = store.next_id(self.conn, "works", "W", 3)
             dependencies = [] if depends_on is None else depends_on
             if not isinstance(dependencies, list):
@@ -2410,6 +2467,9 @@ class Coordinator:
         for row in self.conn.execute(
                 "SELECT id FROM milestones WHERE state = ?", (workflow.MS_OPEN,)).fetchall():
             self._maybe_review_milestone(row["id"])
+        # **舊的、從來沒有任何工單的里程碑 → 自動收掉**（2026-12-24）。
+        # 放在這裡（在段末對照之前）：空段會擋住後面的段，先清掉再談段末對照。
+        self._void_empty_legacy_milestones(report)
         self._review_milestones(report)
         # 3-0b) **段末對照還沒做 → 先前搶跑的專案審視棒要收掉**（2026-12-17 修）。
         #
@@ -4222,9 +4282,41 @@ class Coordinator:
             # **沒有歸屬＝責任真空**（實例 W-010：鏈路層沒人負責，
             # 驗收 PASS 但上線即壞，8.5 小時白燒）。
             self._guard_layer_coverage()
+            self._guard_milestones_have_works()
             self.conn.execute("UPDATE tasks SET status='done', updated_at=? WHERE id=?",
                               (store.now(), task_id))
             store.journal(self.conn, "decompose.close", task_id, session_id=session_id)
+
+    def _guard_milestones_have_works(self) -> None:
+        """**每個里程碑底下都要有工單**（2026-12-24，live 實測 NEXTFLOW-MVP）。
+
+        **病根**：空里程碑（本來就沒有任何工單的段落）會讓整條工作流卡死——
+        它擋住後面的段，卻不會觸發段末對照自己收掉 →
+        沒有棒、沒人在等、單子卻沒結案 → **引擎靜靜停擺**。
+
+        **兩道鎖**（使用者裁決 2026-12-24：「沒有工單的里程碑在 MCP 就要用
+        程式碼鎖死，不能出現」）：
+        1. **建立時**：`fbflow_milestone_create` 必須宣告它交付哪條需求
+           → 沒有需求的段落建不出來（見 `create_milestone`）；
+        2. **放行時**（這裡）：每個里程碑宣告的需求都必須有工單，
+           而且工單必須掛在**那個里程碑**底下
+           → 宣告了需求卻沒拆出工單 → 拆單不放行。
+
+        沒有第 2 道，第 1 道只是「宣告」——宣告了卻不拆，段落還是空的。
+        """
+        for row in self.conn.execute(
+                "SELECT m.id AS milestone_id, r.requirement_id FROM milestones m"
+                " JOIN milestone_requirements r ON r.milestone_id = m.id"
+                " WHERE m.state <> ?", (workflow.MS_DONE,)).fetchall():
+            has_work = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?"
+                " AND requirement_id = ? AND COALESCE(superseded_by, '') = ''",
+                (row["milestone_id"], row["requirement_id"])).fetchone()["n"]
+            if not int(has_work or 0):
+                raise ValueError(
+                    "里程碑 %s 宣告要交付需求 %s，但底下沒有任何工單——"
+                    "這一段是空的，會把後面的段擋死。請為它建工單，"
+                    "或改用別的里程碑。" % (row["milestone_id"], row["requirement_id"]))
 
     def _guard_layer_coverage(self) -> None:
         """**每一層都要有歸屬方**——沒有歸屬就是責任真空（2026-12-02 DEC-022）。
@@ -4503,6 +4595,9 @@ class Coordinator:
         problems.extend(self._dummy_without_comparison())
         # 8) **叫不醒 → 先講原因**（2026-12-02）：喚醒用完仍沒交件。
         problems.extend(self._unwakeable_problems())
+        # 9) **里程碑閘擋住，而且當前段落沒東西可做**（2026-12-24）：
+        #    沒有棒、沒人在等、單子卻沒結案 → 引擎靜靜停擺，必須講出原因。
+        problems.extend(self._milestone_gate_problems())
         return problems
 
     # ------------------------------------------------- 單張太大（Lean）
@@ -4922,6 +5017,145 @@ class Coordinator:
                                   "message": message})
         report["errors"].append(message)
 
+    def _milestone_live_works(self, milestone_id: str) -> int:
+        """這個里程碑底下**還活著的工單**有幾張（未結案、未被取代）。"""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?"
+            " AND state <> ? AND COALESCE(superseded_by, '') = ''",
+            (milestone_id, workflow.CLOSED)).fetchone()
+        return int(row["n"] or 0)
+
+    def _note_milestone_gate(self, work: Dict[str, Any], current: Dict[str, Any],
+                             report: Dict[str, Any]) -> None:
+        """**里程碑閘擋住派工 → 講出原因**（2026-12-24 live 實測）。
+
+        **病根**：當前里程碑底下**一張工單都沒有**時，這一段不會有任何棒開著
+        → 段末對照不會觸發 → 里程碑不會收掉 → 後面的段永遠輪不到 →
+        **沒有棒、沒人在等、單子卻沒結案** → 引擎靜靜停擺，
+        而且 tick 報告裡什麼痕跡都沒有（`deferred_dispatch` 也是空的）。
+
+        live 實測：`NEXTFLOW-MVP` 的 MS-002 底下 0 張工單，
+        W-013 掛在 MS-003 → 被里程碑閘擋住、派不出去。
+
+        **要講的兩件事**：① 被誰擋住；② 當前里程碑底下有沒有活工單
+        （有 → 只是還沒輪到；沒有 → 這一段沒東西可做，要人裁決）。
+        """
+        mine = work.get("milestone_id") or ""
+        live = self._milestone_live_works(current["id"])
+        message = ("工單 %s 掛在 %s，但當前里程碑是 %s（底下 %d 張活著的工單）"
+                   "→ 里程碑閘擋住，現在不派"
+                   % (work["id"], mine or "（未掛）", current["id"], live))
+        flag = "milestone_gate:%s:%s" % (current["id"], work["id"])
+        with store.tx(self.conn):
+            seen = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM counters WHERE name = ?",
+                (flag,)).fetchone()["n"]
+            if not seen:
+                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
+                                  " ON CONFLICT(name) DO NOTHING", (flag,))
+                store.journal(self.conn, "dispatch.milestone_gate", work["id"],
+                              detail={"milestone": current["id"],
+                                      "work_milestone": mine,
+                                      "live_works": live, "message": message})
+        report.setdefault("deferred_dispatch", []).append(
+            {"kind": "work", "target": work["id"], "state": work["state"],
+             "role": "", "reason": message})
+
+    def _milestone_gate_problems(self) -> List[Dict[str, Any]]:
+        """**里程碑閘擋住而且當前段落沒有東西可做 → 問人**（2026-12-24）。
+
+        判準（全成立才算）：
+        1. 還有工單沒結案；
+        2. **沒有任何開著的棒**（有棒 → 有人在做，這不是停擺）；
+        3. 當前里程碑底下**沒有任何活著的工單**（這一段沒有東西可做）；
+        4. 有工單被里程碑閘擋在後面的段（派不出去）。
+
+        **為什麼要問人**：解法是設計裁決，引擎不能自己決定——
+        要嘛補一張當前里程碑的工單，要嘛讓這一段收掉（里程碑檢視 → 下一段），
+        要嘛把那張單改掛到當前里程碑。哪一條對，是 PLANNER／人的判斷。
+        """
+        problems: List[Dict[str, Any]] = []
+        current = self._current_milestone()
+        if current is None:
+            return problems
+        open_work = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM works WHERE state <> ?"
+            " AND COALESCE(superseded_by, '') = ''",
+            (workflow.CLOSED,)).fetchone()["n"]
+        if not int(open_work or 0):
+            return problems
+        open_tasks = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").fetchone()["n"]
+        if int(open_tasks or 0):
+            return problems
+        if self._milestone_live_works(current["id"]):
+            return problems
+        blocked = self.conn.execute(
+            "SELECT id, title, milestone_id FROM works"
+            " WHERE state <> ? AND COALESCE(superseded_by, '') = ''"
+            " AND (milestone_id IS NULL OR milestone_id <> '')",
+            (workflow.CLOSED,)).fetchall()
+        blocked = [dict(r) for r in blocked
+                   if (r["milestone_id"] or "") != current["id"]]
+        if not blocked:
+            return problems
+        ids = "、".join(r["id"] for r in blocked)
+        problems.append({
+            "code": "milestone_gate", "kind": "milestone", "id": current["id"],
+            "message": ("里程碑 %s（%s）底下**沒有任何活著的工單** → 這一段沒東西可做；"
+                        "而 %s 掛在後面的段 → 被里程碑閘擋住、派不出去。"
+                        "沒有棒開著、沒人在等、單子卻沒結案 → **引擎停擺**。"
+                        "需要人裁決：補一張 %s 的工單／讓這一段收掉（里程碑檢視）"
+                        "／把那張單改掛到 %s。"
+                        % (current["id"], current["name"] or "", ids,
+                           current["id"], current["id"])),
+            "blocked_works": ids,
+            "age_minutes": 0})
+        return problems
+
+    def _void_empty_legacy_milestones(self, report: Dict[str, Any]) -> None:
+        """**舊的、從來沒有任何工單的里程碑 → 自動收掉**（2026-12-24）。
+
+        **為什麼需要**：2026-12-24 之前建立的里程碑沒有「宣告需求」這件事，
+        所以可能留下一段**底下永遠不會有工單**的段落（live 實測 NEXTFLOW-MVP
+        的 MS-002：18:22 的 W-012 掛在 MS-003，卻被 MS-002 擋住 →
+        沒有棒、沒人在等、單子卻沒結案 → 引擎靜靜停擺）。
+
+        **為什麼是「自動收掉」而不是問人**：使用者裁決 2026-12-24——
+        「**空里程碑本來就不該出現**」。既然它不該存在，遇到了就清掉，
+        讓流程往前；**不刪資料**（只標成 done，journal 留下原因）。
+
+        **只收「舊的」**：新建立的里程碑一定宣告了需求 → 不會被這裡碰到
+        （宣告了需求卻沒拆出工單 → 由拆單放行守門擋下，不是這裡）。
+        """
+        rows = self.conn.execute(
+            "SELECT id, name FROM milestones WHERE state = ?", (workflow.MS_OPEN,)
+        ).fetchall()
+        for row in rows:
+            milestone_id = row["id"]
+            declared = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM milestone_requirements WHERE milestone_id = ?",
+                (milestone_id,)).fetchone()["n"]
+            if int(declared or 0):
+                continue
+            has_work = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?",
+                (milestone_id,)).fetchone()["n"]
+            if int(has_work or 0):
+                continue
+            # 這一張單都沒有、也沒宣告需求 → 這一段沒有內容 → 收掉。
+            with store.tx(self.conn):
+                self.conn.execute(
+                    "UPDATE milestones SET state = ?, updated_at = ? WHERE id = ?",
+                    (workflow.MS_DONE, store.now(), milestone_id))
+                store.journal(self.conn, "milestone.void", milestone_id,
+                              detail={"reason": "這一段底下從來沒有任何工單，"
+                                                "而且沒宣告需求 → 自動收掉，"
+                                                "讓後面的段能往前"})
+            report.setdefault("voided_milestones", []).append(
+                {"milestone": milestone_id, "name": row["name"] or "",
+                 "reason": "底下沒有任何工單 → 自動收掉"})
+
     def _notify_deferred(self, kind: str, target_id: str, state: str,
                          role: str, report: Dict[str, Any]) -> None:
         """**席位忙 → 延後派工**（2026-11-27 使用者裁決「一張一張派」）。
@@ -4984,6 +5218,14 @@ class Coordinator:
                 if current is not None:
                     mine = work.get("milestone_id")
                     if mine and mine != current["id"]:
+                        # **里程碑閘擋住**：這張單掛在後面的段 → 現在不能派。
+                        #
+                        # **為什麼要把原因講出來**（2026-12-24 live 實測）：
+                        # 當前里程碑底下**一張工單都沒有**時，這一段永遠不會觸發
+                        # 段末對照 → 里程碑不會收掉 → 後面的段永遠輪不到 →
+                        # 沒有棒、沒人在等、單子卻沒結案 → 引擎靜靜停擺，
+                        # 而且 tick 報告裡什麼痕跡都沒有。
+                        self._note_milestone_gate(work, current, report)
                         continue  # 還沒輪到這一段
                 backlog = work["state"] == workflow.BACKLOG
                 stage = workflow.DESIGN if backlog else work["state"]

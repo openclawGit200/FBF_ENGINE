@@ -53,7 +53,7 @@ class TestSupersededDoesNotBlock(Harness):
 
     def test_被取代的單不算里程碑的未結案(self):
         """**里程碑不會被一張已被取代的單卡住**（live 停擺主因）。"""
-        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果")
+        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         self._closed_work(milestone_id)
         self._superseded_open_work(milestone_id, "W-999")
         # 取代之前：pending=1 → 里程碑進不了 reviewing
@@ -169,7 +169,7 @@ class TestMilestoneReviewComesFirst(Harness):
 
     def test_段末對照沒做完時_不派專案審視(self):
         """里程碑還在段末對照中 → 專案審視棒不派（前提不成立）。"""
-        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果")
+        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         work_id = self.make_work(milestone_id=milestone_id)
         with store.tx(self.conn):
             self.conn.execute(
@@ -184,7 +184,7 @@ class TestMilestoneReviewComesFirst(Harness):
 
     def test_搶跑的專案審視棒會被收掉(self):
         """**先前搶跑的專案審視棒，前提不成立就要收掉**（live 實測 2026-12-17 07:50）。"""
-        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果")
+        milestone_id = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         work_id = self.make_work(milestone_id=milestone_id)
         with store.tx(self.conn):
             self.conn.execute(
@@ -211,7 +211,7 @@ class TestMilestoneReviewComesFirst(Harness):
 
     def test_空的里程碑不會被當成做完了(self):
         """**還沒開工的里程碑不是「做完了」** → 不派段末對照棒。"""
-        self.coordinator.create_milestone(1, "A", "第一段成果")
+        self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
         report = {"project_reviews": [], "milestones": []}
         self.coordinator.tick()
         self.assertEqual(report["milestones"], [],

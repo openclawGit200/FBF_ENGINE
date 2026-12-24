@@ -304,6 +304,20 @@ CREATE TABLE IF NOT EXISTS milestones (
     updated_at   TEXT NOT NULL
 );
 
+--- **里程碑宣告它交付哪條需求**（2026-12-24）。
+---
+--- **為什麼要這個欄位**：空里程碑（本來就沒有任何工單的段落）會讓整條工作流
+--- 卡死——它擋住後面的段，卻不會觸發段末對照自己收掉（live 實測 NEXTFLOW-MVP
+--- 的 MS-002）。所以**根本不該讓它存在**：里程碑必須指向需求，
+--- 而需求必須有工單 → 里程碑底下必然有工單。
+---
+--- 格式：JSON 陣列（需求 id）。既有里程碑是空字串（`''`）＝舊資料，不追溯。
+CREATE TABLE IF NOT EXISTS milestone_requirements (
+    milestone_id  TEXT NOT NULL,
+    requirement_id TEXT NOT NULL,
+    PRIMARY KEY (milestone_id, requirement_id)
+);
+
 --- **專案代碼**（2026-11-28 使用者裁決）。
 ---
 --- **為什麼需要這張表**：以前「這個專案是誰」有三套並存的識別——

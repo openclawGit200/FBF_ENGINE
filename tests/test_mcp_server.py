@@ -385,8 +385,11 @@ class TestRoleGate(MCPHarness):
 
     def test_worker_cannot_create_milestone(self):
         self.bind_all()
+        # 參數給齊（**含 requirement_ids**）——這個測試要驗的是**角色守門**，
+        # 不是缺欄位；缺欄位會在更前面的輸入檢查就被擋掉。
         result = self.call("fbflow_milestone_create",
-                           {"seq": 1, "name": "A", "outcome": "成果"}, session=THINKER)
+                           {"seq": 1, "name": "A", "outcome": "成果",
+                            "requirement_ids": ["R-001"]}, session=THINKER)
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], mcp_server.CODE_ROLE_DENIED)
 

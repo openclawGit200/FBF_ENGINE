@@ -502,15 +502,20 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "fbflow_milestone_create",
         "title": "建立里程碑",
-        "description": "建立一段任務。outcome 必須在派第一張單前寫定。",
+        "description": "建立一段任務。outcome 必須在派第一張單前寫定。"
+                       "**必須宣告這一段交付哪條需求**（requirement_ids，至少一條已確認需求）——"
+                       "沒有需求的段落不會有任何工單，會把後面的段擋死（空里程碑＝引擎停擺）。",
         "for_roles": ["PLANNER"],
-        "allowed": {"seq", "name", "outcome"},
-        "required": ["seq", "name", "outcome"],
+        "allowed": {"seq", "name", "outcome", "requirement_ids"},
+        "required": ["seq", "name", "outcome", "requirement_ids"],
         "inputSchema": _schema({
             "seq": _INT,
             "name": _STR,
             "outcome": _STR,
-        }, ["seq", "name", "outcome"]),
+            "requirement_ids": {"type": "array", "items": _STR, "min_items": 1,
+                                "description": "這一段要交付哪幾條需求（需求 id；"
+                                               "必須已有人確認，且不能已被別的里程碑認領）"},
+        }, ["seq", "name", "outcome", "requirement_ids"]),
     },
     {
         "name": "fbflow_status",
@@ -1372,8 +1377,14 @@ class MCPServer:
 
     def _tool_milestone_create(self, coordinator: Any, session_id: str,
                                args: Dict[str, Any]) -> Dict[str, Any]:
+        wanted = args.get("requirement_ids")
+        if not isinstance(wanted, list) or not wanted:
+            return fail("milestone.no_requirement",
+                        "里程碑必須宣告它交付哪條需求（requirement_ids 至少一條）——"
+                        "沒有需求的段落不會有任何工單，會把後面的段擋死")
         milestone_id = coordinator.create_milestone(
-            int(args["seq"]), str(args["name"]), str(args["outcome"]))
+            int(args["seq"]), str(args["name"]), str(args["outcome"]),
+            [str(r) for r in wanted])
         return ok({"milestone_id": milestone_id})
 
     # -- 狀態 ---------------------------------------------------------
