@@ -1071,6 +1071,9 @@ class MCPServer:
                 "last_rejection": {} if is_thinker else workflow.last_rejection(conn, "work", target_id),
                 "checks": checks,
                 "results": results,
+                # **待人測清單**（2026-12-24 DEC-053）：`execution_kind=manual`
+                # 的條款＝需要真實資源、功能完成後由人測 → 開發流程不判定。
+                "manual_tests": workflow.pending_manual_checks(conn, target_id),
                 "solutions": solutions,
                 "handoff": json.loads(handoff["payload"]) if handoff else {},
                 "handoff_from_state": handoff["from_state"] if handoff else "",

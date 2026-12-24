@@ -6,7 +6,7 @@
 > PLANNER 的需求訪談受 Matt Pocock 的 **GRILL ME** 啟發。三個角色的規劃、施工與驗收方式
 > 則參考 Lauren Tan（poteto）的 **PSTACK**。詳見[致謝與各角色的做法](#13-致謝與授權)。**採用 [The Unlicense](LICENSE)**。
 >
-> 引擎版本 `20261217b`（2026-12-17）。自 2026-11-25 公開版之後新增了什麼，見[版本紀錄](#12-自上次公開版之後的新增)。
+> 引擎版本 `20261224a`（2026-12-24）。自 2026-11-25 公開版之後新增了什麼，見[版本紀錄](#12-自上次公開版之後的新增)。
 >
 > **第一次用？直接看〈[開始使用](#開始使用從-github-下載到第一次跑起來)〉**——
 > 從下載、裝進宿主、讓你的專案加入，到第一次跑起來，大約九個步驟。
@@ -372,6 +372,8 @@ engine status          協調器現況（含健康巡檢、待人裁決、收合
 awaiting list          列出待人裁決項
 awaiting resolve       裁決待人處理項
 threshold approve      核准某一條驗收門檻的修訂（一次核准只對一次修訂有效）
+manual list            列出還沒人測的待人測條款（需要真實資源、功能完成後由人測）
+manual resolve         人把一條待人測條款的結果記進正本（passed／failed）
 project close          專案結案（需通過雙向追溯）
 project reopen         專案已結案 → 開新專案（發新的專案代碼）
 project codes          這個專案開過幾輪（每一輪一個專案代碼）
@@ -497,7 +499,7 @@ backlog → design → acceptance_design → build → verify → adjudicate
 |---|---|---|---|
 | **GRILL** | 讀專案文件；一次只問一題、每題附上自己的猜測；**用自己的話**複述任務／範圍／目標／預期產出；**問清楚這需求要驗到哪一層**（邏輯／鏈路／產出）；問你同不同意 | 需求草稿（`fbflow_requirement_draft`：文字＋完成條件＋`validation_layers`）＋問題（**不建工單**） | 未經人確認需求就建工單 → `requirement.unconfirmed`；鏈路字樣卻只宣告邏輯層 → `layer.conflict`；沒宣告層級 → `layer.missing` |
 | **DECOMPOSE** | 三句話原則拆單；垂直切片；**一張工單＝一條端到端可驗收的路徑**；標題出現「而且」就拆；**逐張宣告本單驗哪幾層**，需求宣告但本單不驗的層要指明歸屬哪張單 | 新工單（`fbflow_work_create`）＋拆單完成交件（`fbflow_decompose_complete`） | 需求未確認 → `requirement.unconfirmed`；層級超出需求 → `layer.not_declared`；層沒歸屬 → `layer.ownership_missing`；需求沒工單負責 → `layer.uncovered` |
-| **acceptance_design** | 為這張單設計**可執行的驗收方式**：每條 check 指向一條已確認需求，寫明 `method`／`scope`／`threshold`／`evidence`／`required`／`execution_kind`／**`layer`**（驗哪一層）；挑選 THINKER 的哪一案（`selection`）；**靠外部閘門「接受」當證據的 check 必須再加一條對帳條款** | `selection`, `checks` | 沒選案 → `selection.missing`；案號不存在 → `selection.unknown_solution`；沒檢查 → `checks.missing`；check 指向未確認需求 → `check.requirement_unknown`；門檻被放寬 → `check.threshold_lowered`；required 被降級 → `check.required_downgraded`；check 沒標層 → `check.layer_missing`；**鏈路層用 mock 取證 → `check.chain_mocked`** |
+| **acceptance_design** | 為這張單設計**可執行的驗收方式**：每條 check 指向一條已確認需求，寫明 `method`／`scope`／`threshold`／`evidence`／`required`／`execution_kind`／**`layer`**（驗哪一層）；挑選 THINKER 的哪一案（`selection`）；**靠外部閘門「接受」當證據的 check 必須再加一條對帳條款**；**需要真實資源才能驗的條款（信箱／SMTP 帳號／API 金鑰）宣告成 `execution_kind=manual` ＋ `manual_needs`／`manual_how`**（待人測，開發流程不判定） | `selection`, `checks` | 沒選案 → `selection.missing`；案號不存在 → `selection.unknown_solution`；沒檢查 → `checks.missing`；check 指向未確認需求 → `check.requirement_unknown`；門檻被放寬 → `check.threshold_lowered`；required 被降級 → `check.required_downgraded`；check 沒標層 → `check.layer_missing`；**鏈路層用 mock 取證 → `check.chain_mocked`**；**待人測條款沒說明要備什麼真實資源 → `check.manual_needs_missing`** |
 | **milestone_review** | 對照里程碑的 `outcome` 判斷要不要繼續 | `action`＝`continue`／`add_work`／`await_human` | 動作不合法 → `review.diagnosis_invalid`；動作與處置不匹配 → `review.remedy_invalid` |
 | **adjudicate** | 看驗收結果裁決：`close`（附 `close_reason`）／`rework`（附 `rework_reason` + `rework_type`：施工錯／驗收錯／解法錯）／`review`（附 `diagnosis` + `remedy`） | 依 `action` 只交需要的那組欄位 | 動作不合法 → `action.invalid`；`rework_type` 不合法 → `rework_type.invalid`；重工次數到上限 → `rework.limit_reached` |
 | **project_review** | **專案層級**判定「任務目標到底有沒有達成」＋順便做引擎復盤 | `action`＋`improvements` | 動作不合法 → `action.invalid` |
@@ -532,7 +534,7 @@ backlog → design → acceptance_design → build → verify → adjudicate
 | **ISSUE 結案** | 對策生效 → `resolution`；沒生效 → `return_reason`（**二選一，不可都給**） | 依動作只交一項 | 二選一都給 → `issue.field_missing` |
 
 **WORKER 的紅線**：不決定驗收標準，也不宣布過不過；**案例數不得灌水**（純文件／人工檢視要
-自報 `execution_kind=review` 並附審閱紀錄）；**不要自己改驗收方式**——那是 PLANNER 的權限。
+自報 `execution_kind=review` 並附審閱紀錄；整張單都是待人測時填 0 並自報 `execution_kind=manual`）；**不要自己改驗收方式**——那是 PLANNER 的權限。
 
 ---
 
@@ -880,6 +882,36 @@ PLANNER 要多做兩件事（寫契約摘要、記得開比對單）——引擎
 | 5 | 每條 check 必須標 layer | 沒標 → `check.layer_missing`；不在本單宣告的層 → `check.layer_not_in_work` |
 | 6 | **鏈路層不得用 mock 取證** | mock 取證 → `check.chain_mocked` |
 
+### 4.14b 待人測（manual）：需要真實資源的驗收不進開發流程
+
+有些驗收**需要真實資源**才能做——真實收信匣、SMTP 帳號密碼、第三方 API 金鑰。
+這類條款寫成必驗 check，在開發過程中**根本跑不成** → verify 報錯 → 整條工作流被逼停下來。
+
+**解法：第三種驗收種類 `manual`（待人測）。**
+
+```jsonc
+{
+  "id": "AC-02", "requirement_id": "R-001",
+  "method": "用真實信箱收一封信", "scope": "寄信模組",
+  "threshold": "收到信", "evidence": "寄測試信（由人測時補截圖）",
+  "required": true, "execution_kind": "manual",
+  "manual_needs": "一個可收信的信箱（密碼走環境變數，不寫進正本）",
+  "manual_how": "在後台按「寄測試信」，確認收件匣收到"
+}
+```
+
+| 事 | 規則 | 為什麼 |
+|---|---|---|
+| 宣告要說清楚 | 缺 `manual_needs` → `check.manual_needs_missing` | 否則待人測清單只是「有一條沒測」，人不知道要備什麼 |
+| 開發流程不判定 | 不要求交結果、不計入總判 | 跑不成的東西不該把流程卡死 |
+| **不准假綠燈** | agent 交上來的 PASS 會被**忽略**並留下 journal | 人根本還沒測過，標 PASS 就是造假 |
+| 一定要人測 | 條款留在**待人測清單**：`fbf.py manual list` | 不能因為「不判定」就消失 |
+| 人測有回路 | `fbf.py manual resolve --work W-001 --check AC-02 --status passed\|failed` | `failed` → 總判 fail → 里程碑追溯攔下來 |
+| 改寫要有痕跡 | 從必驗改成 manual 會寫 journal（`check.to_manual`） | 人要看得見誰改的、為什麼要人測 |
+
+**待人測不等於放水**：它只是把「這條要人用真實資源測」從開發流程搬到人手上；
+要判過還是要人判，而且人判不通過照樣擋住整條工作流。
+
 ### 4.15 門檻不得降低 → 唯一的出路是「人已核准的修訂」
 
 驗收方式不得放寬（門檻不得降低、`required` 不得從 true 改成 false）——
@@ -987,7 +1019,7 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 - **同一份定義兩處用**：`workflow.stage_contract` 同時供守衛檢查與提示詞渲染——
   **不可能「提示詞說要交 A、守衛卻要求 B」**。
 
-### 5.2 第二層：守衛與缺口代碼（64 個）
+### 5.2 第二層：守衛與缺口代碼（65 個）
 
 每個硬拒絕都回傳**穩定缺口代碼 ＋ 缺哪個欄位 ＋ 可行下一步**——
 只丟代碼，角色看不懂就改不對。代碼集中在 `fbf_engine/workflow.py` 的 `GAP_HINTS`，
@@ -996,7 +1028,7 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 | 類別 | 缺口代碼 | 擋什麼 |
 |---|---|---|
 | **需求與解法** | `requirement.unconfirmed`、`requirement.unknown`、`solutions.count`、`solution.field_missing`、`solution.too_similar`、`solution.priority_invalid`、`solution.not_concrete`、`design_note.missing`、`selection.missing`、`selection.unknown_solution` | 沒人確認就開工；只交一個案子；兩案其實同一案；**兩案沒分 fastest／best**；**解法寫不出任何具體東西（檔案／端點／欄位／可跑指令）**；選了不存在的案 |
-| **驗收設計與驗證層級** | `checks.missing`、`check.field_missing`、`check.duplicate_id`、`check.requirement_unknown`、`check.requirement_mismatch`、`check.threshold_lowered`、`check.required_downgraded`、`check.layer_missing`、`check.layer_not_in_work`、`check.chain_mocked`、`check.result_deleted`、`acceptance.not_designed`、`layer.missing`、`layer.invalid`、`layer.conflict`、`layer.not_declared`、`layer.ownership_missing`、`layer.uncovered` | 驗收題目不完整／指向沒確認的需求／**偷偷放寬門檻**／把必檢降級／**鏈路層用 mock 取證**／**層級沒宣告或沒歸屬（責任真空）** |
+| **驗收設計與驗證層級** | `checks.missing`、`check.field_missing`、`check.duplicate_id`、`check.requirement_unknown`、`check.requirement_mismatch`、`check.threshold_lowered`、`check.required_downgraded`、`check.layer_missing`、`check.layer_not_in_work`、`check.chain_mocked`、`check.result_deleted`、`check.manual_needs_missing`、`acceptance.not_designed`、`layer.missing`、`layer.invalid`、`layer.conflict`、`layer.not_declared`、`layer.ownership_missing`、`layer.uncovered` | 驗收題目不完整／指向沒確認的需求／**偷偷放寬門檻**／把必檢降級／**鏈路層用 mock 取證**／**層級沒宣告或沒歸屬（責任真空）**／**待人測條款沒說明要備什麼真實資源** |
 | **交件內容與證據** | `outputs.missing`、`output.expected_path_missing`、`evidence.missing`、`evidence.hash_mismatch`、`cases_ran.zero`、`result.missing`、`result.status_invalid`、`result.evidence_missing`、`selfcheck.missing`、`done.missing`、`unfinished.invalid`、`handoff.missing` | 沒交產物／產物對不上／**宣稱驗過但一件案例都沒跑**／缺自檢／缺已完成事項／缺交接檔 |
 | **驗收誠信與總判** | `verify.self_conflict`、`verdict.pass`、`verdict.fail`、`verdict.partial` | **驗自己在本工單做的施工**；你說 close 但**程式算出的總判**不是 pass |
 | **結案與重工** | `action.invalid`、`action.missing`、`rework_type.invalid`、`rework_plan.missing`、`rework.limit_reached`、`revision.limit_reached`、`review.diagnosis_invalid`、`review.remedy_invalid`、`review.required`、`review.revise_not_allowed` | 動作不合法；**無限重工**；用無限修訂拖時間；診斷與處置不匹配 |
@@ -1228,7 +1260,7 @@ fbf_engine/
   project.py                專案加入：建正本／席位／設定檔 ＋ session→專案綁定
   coordinator.py            常駐協調器（timer ＋ 租約）
   engine.py                 協調器：tick、套用提交、派工、計數、租約、里程碑、ISSUE、結案檢視
-  workflow.py               規則正本：十狀態契約、交件契約、守衛、64 個缺口代碼與說明
+  workflow.py               規則正本：十狀態契約、交件契約、守衛、65 個缺口代碼與說明
   store.py                  SQLite schema、交易、租約、資料存取、WI／結案後詢問的表
   platform.py               派工（host CLI / OpenCode）與 presence、派工提示詞、message_id nonce
   hostterm.py               宿主終端層（host CLI terminal send、transcript 定位）
@@ -1282,6 +1314,7 @@ python -m unittest tests.test_package_hygiene -v
 | **核准驗收門檻** | 門檻在這台機器上**結構性不可達**（例：macOS TCC 擋掉 launchd 讀 `~/Documents`） | `python fbf.py threshold approve --work <工單> --check <check id> --reason "<為什麼不可達>"` |
 | **重連 MCP** | 引擎版本更新後，**還活著的 session 仍是舊版** → 看不到新工具與新參數 | 在每個 session 的輸入框輸入 `/mcp reconnect fbf-engine`（**不可 kill 行程**：kill 會造成「server disconnected」且不會自己回來） |
 | **裁決待人處理項** | 引擎把單子標成待人裁決（`awaiting_decision`） | `python fbf.py awaiting list` → `python fbf.py awaiting resolve` |
+| **人測待人測條款** | 有些驗收需要真實資源（信箱／SMTP 帳號／API 金鑰），開發流程跑不成 → 改成待人測（`execution_kind=manual`） | `python fbf.py manual list` → `python fbf.py manual resolve --work <工單> --check <check id> --status passed\|failed` |
 | **釋放席位** | 原本的 session 中斷，要讓新的 session 接管 | `python fbf.py role release --role <ROLE> --short-name <簡稱> --reason "<原因>"` |
 | **確認需求** | PLANNER 交上需求草稿 | `python fbf.py requirement confirm --id R-001 --version 1 --confirmed-by <你的名>` |
 | **重新開案** | 專案已結案但又有新工作 | `python fbf.py project reopen`（會發新的專案代碼） |
@@ -1293,12 +1326,13 @@ python -m unittest tests.test_package_hygiene -v
 
 ## 12. 自上次公開版之後的新增
 
-本節記錄 **2026-11-25 公開版 → 2026-12-17** 之間的新增與修改。
+本節記錄 **2026-11-25 公開版 → 2026-12-24** 之間的新增與修改。
 歷史決策見 `docs/decisions.md`（DEC-011～DEC-022）與 `DEVIATIONS.md`；
 目前行為與回歸驗證以 `fbf_engine/` 和 `tests/` 為準。
 
 | 日期 | 新增／修改 | 詳見 |
 |---|---|---|
+| 12-24 | **待人測（`execution_kind=manual`）**：需要真實資源的驗收不進開發流程——不要求交結果、不計入總判、agent 交的 PASS 會被忽略；人測清單＋`fbf.py manual list/resolve` | §4.14b |
 | 11-26 | **工作指示（WI）**：跨工單累積的經驗，派工時帶進提示詞（最多 3 條；THINKER 設計棒不帶，避免污染思路） | §4.7 |
 | 11-26 | **工單大小看失敗成本**：單張施工時間原則 30 分鐘（988 頁型錄實測：81.9% token／182 分鐘） | §4.7 |
 | 11-26 | **提示詞預算制**（上限 2,200）、**WI 寫入時蒸餾成摘要**、**引擎版本落後自動提醒重連** | §4.7、§11 |

@@ -488,10 +488,15 @@ CREATE TABLE IF NOT EXISTS checks (
     threshold      TEXT,
     evidence       TEXT,
     required       INTEGER NOT NULL DEFAULT 1,
-    execution_kind TEXT NOT NULL DEFAULT 'test', -- test / review
+    execution_kind TEXT NOT NULL DEFAULT 'test', -- test / review / manual（待人測）
     -- **這條 check 驗哪一層**（2026-12-02 DEC-022）：logic／chain／output。
     -- 必須是**這張單**宣告的層；鏈路層不得用 mock 取證（→ W-010 的裂縫）。
     layer          TEXT,
+    -- **待人測條款**（2026-12-24 DEC-053）：`execution_kind='manual'`。
+    -- 需要真實資源（信箱／SMTP 帳號／API 金鑰…）才能驗的條款不進開發流程的
+    -- 必驗集合，改列待人測清單，由功能完成後的人來測。
+    manual_needs   TEXT,                     -- 需要什麼真實資源（人測前要備好什麼）
+    manual_how     TEXT,                     -- 人怎麼測（功能完成後的步驟）
     created_at     TEXT NOT NULL,
     PRIMARY KEY (work_id, id)
 );
@@ -770,6 +775,11 @@ MIGRATIONS = [
     ("works", "validation_layers", "TEXT NOT NULL DEFAULT '[]'"),
     ("works", "layer_ownership", "TEXT NOT NULL DEFAULT '{}'"),
     ("checks", "layer", "TEXT"),
+    # **待人測條款**（2026-12-24 DEC-053）：`execution_kind='manual'` 的 check
+    # 要寫明「需要什麼真實資源」與「人怎麼測」→ 引擎把它列進待人測清單。
+    # 既有專案的資料庫是舊 schema 建的 → 第一次用到就會炸 → 必須有遷移。
+    ("checks", "manual_needs", "TEXT"),
+    ("checks", "manual_how", "TEXT"),
     ("solutions", "priority", "TEXT"),
     ("project_reviews", "closure_stats", "TEXT"),
     ("project_reviews", "human_feedback", "TEXT"),

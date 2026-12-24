@@ -177,11 +177,12 @@ class TestNothingElseWasRemoved(unittest.TestCase):
         """刪除不該動到任何契約的規模。"""
         self.assertEqual(len(workflow.WORK_STATES), 10)
         self.assertEqual(len(workflow.ISSUE_STATES), 6)
-        # 63 個（2026-12-15：新增 `solution.not_concrete`——解法要寫成
-        # 可實作的指示；2026-12-07：新增 `rework_plan.missing`——「重工解法設計中」
-        # 那一棒缺 rework_plan，舊版借用 `action.missing` → 訊息講「缺 action」，
-        # 但那一棒根本沒有 action 欄位）。
-        self.assertEqual(len(workflow.GAP_HINTS), 63)
+        # 64 個（2026-12-24：新增 `check.manual_needs_missing`——待人測條款
+        # 必須說明需要什麼真實資源；2026-12-15：新增 `solution.not_concrete`——
+        # 解法要寫成可實作的指示；2026-12-07：新增 `rework_plan.missing`——
+        # 「重工解法設計中」那一棒缺 rework_plan，舊版借用 `action.missing` →
+        # 訊息講「缺 action」，但那一棒根本沒有 action 欄位）。
+        self.assertEqual(len(workflow.GAP_HINTS), 64)
         # 16 個（2026-12-04：新增 `fbflow_request_seat_release`——請人釋放席位）。
         self.assertEqual(len(mcp_server.TOOLS), 17)
 

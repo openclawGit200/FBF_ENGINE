@@ -227,12 +227,35 @@ token（161M／197M），跑了 **182 分鐘**；而同一案裡 12 頁的試點
 | AC-EVIDENCE | 產物存在且未被竄改 | 大小與 SHA-256 與現檔相符 | 程式重算 | `evidence` 表 |
 | AC-CASES | 真的跑過案例 | `cases_ran ≥ 1` | 角色自報並附紀錄 | `works.cases_ran` |
 | AC-REVIEW | 純文件／人工檢視 | `execution_kind=review` 且附審閱紀錄 | 角色附上審閱內容 | `results.reason` |
+| AC-MANUAL | **待人測**（需要真實資源） | `execution_kind=manual` 且寫明 `manual_needs`／`manual_how` | 引擎列入待人測清單，人測完記結果 | `checks.manual_needs`／`manual list` |
 | AC-REQUIRED | 必要條件全過 | 所有 `required=true` 的 check 都 PASS | 程式算總判 | `works.verdict` |
 | AC-TRACE | 需求被涵蓋 | 每條已確認需求都有結案工單與通過證據 | 結案時雙向查核 | `decisions` |
 | AC-SELF | 不是自己驗自己 | 驗收 session ≠ 本工單施工 session | 程式比對 task 指派 | 守衛 |
 
 **門檻只能更嚴**：修訂驗收方式時門檻不得放寬、`required` 不可由 true 改 false、
 已有驗收結果的 check 不可刪、需求的 `success_criterion` 不可由 PLANNER 改。
+
+**待人測（`execution_kind=manual`）**：需要真實資源才能驗的條款
+（真實收信匣、SMTP 帳號密碼、第三方 API 金鑰…）**不要寫成必驗 check**——
+在開發過程中根本跑不成，寫進去只會讓 verify 報錯、把整條工作流逼停。
+改宣告成待人測：
+
+```jsonc
+{
+  "id": "AC-02", "requirement_id": "R-001",
+  "method": "用真實信箱收一封信", "scope": "寄信模組",
+  "threshold": "收到信", "evidence": "寄測試信（由人測時補截圖）",
+  "required": true, "execution_kind": "manual",
+  "manual_needs": "一個可收信的信箱（密碼走環境變數，不寫進正本）",
+  "manual_how": "在後台按「寄測試信」，確認收件匣收到"
+}
+```
+
+- **開發流程不判定它**：不要求交結果、不計入總判 → 不擋施工與結案。
+- **agent 交上來的結果會被忽略**（那是假綠燈：人根本還沒測過）。
+- 它會留在**待人測清單**裡：`fbf.py manual list`（人測完用
+  `fbf.py manual resolve --work W-001 --check AC-02 --status passed|failed` 記結果；
+  `failed` → 總判 fail → 里程碑追溯攔下來）。
 
 ## 規則全集 {#stage-thinker-rules}
 
@@ -400,7 +423,8 @@ token（161M／197M），跑了 **182 分鐘**；而同一案裡 12 頁的試點
 1. 這一招的必交欄位**每一個**都填了。
 2. 產物的路徑在專案根內，指紋是現算的（不是你記得的）。
 3. 案例數是**真的跑過的數量**。跑不了就把 `execution_kind` 設成 `review` 並附審閱紀錄，
-   **不要**把 0 說成 3。
+   **不要**把 0 說成 3。整張單都是待人測（`manual`）時，案例數填 0 並自報
+   `execution_kind=manual`——同樣不要灌水。
 4. 交接檔八欄都填了，「RULES AND NUMBERS IN FORCE」寫的是**目前**有效的值。
 5. `expected_version` 是你**剛剛讀到**的版本（不是記憶中的）。
 

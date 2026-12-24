@@ -476,7 +476,7 @@ MAX_REJECTION_SUMMARY = 30
 #:
 #: **改了引擎就要換版本號**：新版靠它判斷「持有者是不是舊版」並強制接手 ✓
 #: （同版本不會搶 → 舊行程會一直霸著租約，新程式碼永遠載入不了 ✓）。
-ENGINE_VERSION = "20261217b"
+ENGINE_VERSION = "20261224a"
 
 
 def role_of_stage(kind: str, stage: str) -> str:

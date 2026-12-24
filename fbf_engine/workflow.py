@@ -387,10 +387,20 @@ PARTIAL = "PARTIAL"
 NOT_RUN = "NOT_RUN"
 RESULT_STATUSES = (PASS, FAIL, PARTIAL, NOT_RUN)
 
-#: 驗收方式的執行種類：`test` 必須真的跑案例；`review` 是文件／人工檢視。
+#: 驗收方式的執行種類：
+#: - `test`   必須真的跑案例；
+#: - `review` 是文件／人工檢視（0 案例可以，但要有審閱紀錄）；
+#: - `manual` 是**待人測**——需要真實資源（信箱／SMTP 帳號／API 金鑰…）才能驗，
+#:   **開發流程不判定**，功能完成後由人來測（2026-12-24 DEC-053 使用者裁決）。
+#:
+#: **為什麼要第三種**：`test` 與 `review` 都要求「在開發過程中取得證據」。
+#: 需要真實憑据的驗收（真實收信匣、真實 SMTP 帳號、真實 API 金鑰）
+#: 在開發過程中根本跑不成 → 寫成 check 就會在 verify 報錯、把流程逼停。
+#: → 這類條款改宣告成 `manual`，引擎把它列進**待人測清單**，不擋流程。
 EXEC_TEST = "test"
 EXEC_REVIEW = "review"
-EXEC_KINDS = (EXEC_TEST, EXEC_REVIEW)
+EXEC_MANUAL = "manual"
+EXEC_KINDS = (EXEC_TEST, EXEC_REVIEW, EXEC_MANUAL)
 
 #: 退回類型（adjudicate 階段 PLANNER 填）。
 #: **不可與階段常數同名**：`REWORK_BUILD` 已是階段 `rework_build`，
@@ -498,6 +508,9 @@ GAP_CHECK_FIELD_MISSING = "check.field_missing"
 GAP_CHECK_THRESHOLD_LOWERED = "check.threshold_lowered"
 GAP_CHECK_REQUIRED_DOWNGRADED = "check.required_downgraded"
 GAP_CHECK_RESULT_DELETED = "check.result_deleted"
+#: 宣告成待人測（`execution_kind=manual`）的 check 沒說明**需要什麼真實資源**。
+#: 少了這句，待人測清單就只是「有一條東西沒測」——人拿到也不知道要備什麼。
+GAP_CHECK_MANUAL_NEEDS_MISSING = "check.manual_needs_missing"
 GAP_EVIDENCE_MISSING = "evidence.missing"
 GAP_EVIDENCE_HASH_MISMATCH = "evidence.hash_mismatch"
 GAP_CASES_ZERO = "cases_ran.zero"
@@ -596,6 +609,11 @@ GAP_HINTS: Dict[str, str] = {
     GAP_CHECK_THRESHOLD_LOWERED: "門檻被降低了——不得降低門檻。",
     GAP_CHECK_REQUIRED_DOWNGRADED: "required 被改成 false——不得把必驗項目拿掉。",
     GAP_CHECK_RESULT_DELETED: "已存在的驗收結果被刪了。",
+    GAP_CHECK_MANUAL_NEEDS_MISSING: (
+        "宣告成待人測（execution_kind=manual）的 check 必須寫明 **manual_needs**"
+        "（需要什麼真實資源：一個可收信的信箱／SMTP 帳號密碼／API 金鑰…）"
+        "與 **manual_how**（人怎麼測：功能完成後做哪幾步）。"
+        "沒有這兩句，人拿到待人測清單也不知道要備什麼、要怎麼測。"),
     GAP_EVIDENCE_MISSING: (
         "某一筆 outputs 的證據核不到。最常見：path 寫成**逃出專案根的絕對路徑**，"
         "或檔案在盤上確實不存在。path 請填**相對專案根**的路徑（例：fbf-e2e-checklist.md）；"
@@ -954,7 +972,8 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
             "min_items": 1,
             "note": "每條 check 必須指向一條已確認需求",
             "item_fields": ["id", "requirement_id", "method", "scope", "threshold",
-                            "evidence", "required", "execution_kind", "layer"],
+                            "evidence", "required", "execution_kind", "layer",
+                            "manual_needs", "manual_how"],
         },
     },
     BUILD: {
@@ -1018,7 +1037,8 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
             "min_items": 1,
             "note": "每條 check 必須指向一條已確認需求",
             "item_fields": ["id", "requirement_id", "method", "scope", "threshold",
-                            "evidence", "required", "execution_kind", "layer"],
+                            "evidence", "required", "execution_kind", "layer",
+                            "manual_needs", "manual_how"],
         },
     },
     REWORK_BUILD: {
@@ -1187,6 +1207,57 @@ def current_round(work: Dict[str, Any]) -> int:
 
 # ---------------------------------------------------------------- 總判
 
+#: **總判的三個值**（小寫）。
+#:
+#: 為什麼要獨立定義：結果狀態（`PASS`）是大寫的 `PASS`，
+#: 總判卻是小寫的 `pass`——兩者混用會讓「總判是 pass」那條判斷永遠不成立
+#: （實測：里程碑續段的「總判 pass」捷徑從來沒走過）。
+VERDICT_PASS = "pass"
+VERDICT_FAIL = "fail"
+VERDICT_PARTIAL = "partial"
+
+
+def human_result_for(results: Dict[str, Dict[str, Any]],
+                     check_id: str) -> Optional[Dict[str, Any]]:
+    """**人**記的驗收結果（`fbflow manual resolve` 寫的那筆）。
+
+    **怎麼分辨人記的跟 agent 交的**：agent 交的結果一定帶證據指紋
+    （守衛要求 evidence path → `evidence_id` 有值）；人記的那筆沒有。
+    → 所以「有結果但 evidence_id 是空的」＝人記的。
+    """
+    row = results.get(check_id)
+    if row is None:
+        return None
+    if str(row.get("evidence_id") or "").strip():
+        return None
+    return row
+
+
+def blocking_checks(conn: sqlite3.Connection, work_id: str) -> List[Dict[str, Any]]:
+    """`required` 且**會擋住結案**的 check。
+
+    **待人測（`execution_kind='manual'`）的條款在還沒有人測時不擋**——
+    它不是「沒做好」，是「等著人用真實資源測」（2026-12-24 DEC-053）。
+    人測完（`fbflow manual resolve` 記了結果）就回到正常判定：
+    PASS 算過、FAIL 算不過（FAIL 會在里程碑追溯時把流程攔下來）。
+
+    **注意**：待人測條款只看**人記的**結果——
+    它先前若是必驗條款、跑不成才改成 manual，那筆失敗紀錄是「跑不成」，
+    不是「不過」→ 不能再拿來擋（否則這條永遠過不了）。
+    """
+    checks = current_checks(conn, work_id)
+    results = results_for(conn, work_id)
+    out: List[Dict[str, Any]] = []
+    for check in checks.values():
+        if int(check.get("required") or 0) != 1:
+            continue
+        if check.get("execution_kind") == EXEC_MANUAL:
+            if human_result_for(results, check["id"]) is None:
+                continue
+        out.append(check)
+    return out
+
+
 def compute_verdict(conn: sqlite3.Connection, work_id: str) -> str:
     """**總判只由程式算**（規格第 5 節），不接受模型提交。
 
@@ -1194,21 +1265,140 @@ def compute_verdict(conn: sqlite3.Connection, work_id: str) -> str:
     - 任一 required check FAIL → `fail`
     - 其餘（有 required 但非全 PASS／有 NOT_RUN）→ `partial`
     - 沒有任何 required check → `partial`（沒有判準就沒有通過）
+    - **required 的 check 全是待人測（manual）→ `pass`**
+      （2026-12-24 DEC-053：功能完成、驗收待人；待人測清單另外列）
     """
-    checks = current_checks(conn, work_id)
-    required = [c for c in checks.values() if int(c.get("required") or 0) == 1]
+    required = blocking_checks(conn, work_id)
     if not required:
-        return "partial"
+        checks = current_checks(conn, work_id)
+        if any(int(c.get("required") or 0) == 1 for c in checks.values()):
+            # **required 的條款全是待人測** → 功能完成、驗收待人 → 算通過。
+            return VERDICT_PASS
+        return VERDICT_PARTIAL
     results = results_for(conn, work_id)
     statuses = []
     for check in required:
         row = results.get(check["id"])
         statuses.append(row["status"] if row else NOT_RUN)
     if all(s == PASS for s in statuses):
-        return "pass"
+        return VERDICT_PASS
     if any(s == FAIL for s in statuses):
-        return "fail"
-    return "partial"
+        return VERDICT_FAIL
+    return VERDICT_PARTIAL
+
+
+# ---------------------------------------------------------------- 待人測清單
+#
+#: **待人測（manual）條款**（2026-12-24 DEC-053 使用者裁決）：
+#:
+#: 有些驗收**需要真實資源**才能做——真實收信匣、SMTP 帳號密碼、第三方 API 金鑰。
+#: 這類驗收寫在開發過程中，會在 verify 報錯（跑不成）、把流程逼停。
+#: → **這類條款不寫成必驗 check**，而是宣告成 `execution_kind='manual'`：
+#:
+#: 1. 開發流程**不判定**它（不要求結果、不計入總判）→ 不會擋住施工與結案；
+#: 2. 引擎把它列進**待人測清單**（`pending_manual_checks`）→ 人看得見要測什麼；
+#: 3. 功能完成後**由人測**，用 `fbflow manual resolve` 記結果：
+#:    PASS 算過、FAIL 算不過（FAIL → 總判 fail → 里程碑追溯會攔下來）。
+
+#: 人測結果的合法值 → 正本結果狀態。
+MANUAL_RESOLVE_STATUSES = {
+    "passed": PASS,
+    "failed": FAIL,
+}
+
+
+def pending_manual_checks(conn: sqlite3.Connection,
+                          work_id: str) -> List[Dict[str, Any]]:
+    """這張單**還沒有人測**的待人測條款。
+
+    **只看人記的結果**：這條條款先前若是必驗、跑不成才改成 manual，
+    那筆失敗紀錄不算「人測過」→ 它還是待人測（人還沒測過它）。
+    """
+    checks = current_checks(conn, work_id)
+    results = results_for(conn, work_id)
+    out: List[Dict[str, Any]] = []
+    for check in checks.values():
+        if check.get("execution_kind") != EXEC_MANUAL:
+            continue
+        if human_result_for(results, check["id"]) is not None:
+            continue
+        out.append({
+            "id": check["id"],
+            "requirement_id": check.get("requirement_id") or "",
+            "method": check.get("method") or "",
+            "scope": check.get("scope") or "",
+            "threshold": check.get("threshold") or "",
+            "needs": check.get("manual_needs") or "",
+            "how": check.get("manual_how") or "",
+            "required": int(check.get("required") or 0),
+        })
+    return out
+
+
+def project_manual_tests(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """**整個專案**還沒人測的待人測條款（CLI `fbflow manual list`）。"""
+    rows = conn.execute(
+        "SELECT work_id, id, requirement_id, method, scope, threshold, required,"
+        " manual_needs, manual_how FROM checks WHERE execution_kind = ?"
+        " ORDER BY work_id, id", (EXEC_MANUAL,)).fetchall()
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        done = conn.execute(
+            "SELECT evidence_id FROM results WHERE work_id = ? AND check_id = ?"
+            " ORDER BY round DESC LIMIT 1", (row["work_id"], row["id"])).fetchone()
+        if done is not None and not str(done["evidence_id"] or "").strip():
+            continue
+        out.append({
+            "work_id": row["work_id"],
+            "id": row["id"],
+            "requirement_id": row["requirement_id"] or "",
+            "method": row["method"] or "",
+            "scope": row["scope"] or "",
+            "threshold": row["threshold"] or "",
+            "needs": row["manual_needs"] or "",
+            "how": row["manual_how"] or "",
+            "required": int(row["required"] or 0),
+        })
+    return out
+
+
+def resolve_manual_check(conn: sqlite3.Connection, work_id: str, check_id: str,
+                         status: str, note: str = "",
+                         actor: str = "human") -> Dict[str, Any]:
+    """**人**把一條待人測條款的結果記進正本（CLI `fbflow manual resolve`）。
+
+    - `status` 只能是 `passed`／`failed`（對應正本狀態 PASS／FAIL）。
+    - 記完之後這條 check **回到正常判定**：PASS 算過、FAIL 算不過。
+    - **只有人走這條路**——agent 不能自己把待人測條款標成通過（那是假綠燈）。
+
+    回傳 `{ok, check_id, status, work_id, verdict}`；`ok=False` 時 `error` 說明原因。
+    """
+    key = _text(status).lower()
+    if key not in MANUAL_RESOLVE_STATUSES:
+        return {"ok": False, "error": "status 只能是 passed 或 failed（收到 %r）" % status}
+    check = current_checks(conn, work_id).get(check_id)
+    if check is None:
+        return {"ok": False, "error": "工單 %s 沒有 %s 這條 check" % (work_id, check_id)}
+    if check.get("execution_kind") != EXEC_MANUAL:
+        return {"ok": False,
+                "error": "%s 不是待人測條款（execution_kind=%s）"
+                         % (check_id, check.get("execution_kind") or "test")}
+    work = load_work(conn, work_id)
+    if work is None:
+        return {"ok": False, "error": "工單 %s 不存在" % work_id}
+    round_no = current_round(work)
+    conn.execute(
+        "INSERT OR REPLACE INTO results(work_id, check_id, round, status, reason,"
+        " evidence_id, created_at) VALUES (?,?,?,?,?,?,?)",
+        (work_id, check_id, round_no, MANUAL_RESOLVE_STATUSES[key],
+         _text(note) or "人測結果：%s" % key, None, store.now()))
+    store.journal(conn, "manual.resolved", work_id, actor=actor,
+                  detail={"check_id": check_id, "status": key, "note": _text(note)})
+    verdict = compute_verdict(conn, work_id)
+    conn.execute("UPDATE works SET verdict = ?, updated_at = ? WHERE id = ?",
+                 (verdict, store.now(), work_id))
+    return {"ok": True, "work_id": work_id, "check_id": check_id,
+            "status": key, "verdict": verdict}
 
 
 # ---------------------------------------------------------------- 人的裁決在結案層生效
@@ -1294,15 +1484,20 @@ def gate_satisfied(conn: sqlite3.Connection,
     if work.get("state") != CLOSED:
         return False, "工單尚未結案（state=%s）" % work.get("state")
     verdict = compute_verdict(conn, work_id)
-    if verdict == PASS:
+    pending_manual = pending_manual_checks(conn, work_id)
+    if verdict == VERDICT_PASS:
+        if pending_manual:
+            return True, "總判 pass（另有 %d 條待人測：%s）" % (
+                len(pending_manual),
+                "、".join("%s(%s)" % (c["id"], c.get("needs") or "未寫明需要什麼")
+                          for c in pending_manual))
         return True, "總判 pass"
     closure = human_closure_decision(conn, work_id)
     if closure:
         return True, "人已裁決收掉（決策 %s）：%s" % (
             closure["decision_id"], closure["reason"][:160])
     approvals = approved_check_ids(conn, work_id)
-    required = [c for c in current_checks(conn, work_id).values()
-                if int(c.get("required") or 0) == 1]
+    required = blocking_checks(conn, work_id)
     if not required:
         return False, "總判 %s；這張單沒有 required check" % verdict
     results = results_for(conn, work_id)
@@ -1534,10 +1729,21 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
         check_id = _text(data.get("id"))
         requirement_id = _text(data.get("requirement_id"))
         method = _text(data.get("method"))
+        # **驗收種類要先正規化**（2026-12-24 DEC-053）：待人測（manual）的
+        # 必填欄位跟一般 check 不同——它要說明「需要什麼真實資源」。
+        kind = _text(data.get("execution_kind")) or EXEC_TEST
+        if kind not in EXEC_KINDS:
+            kind = EXEC_TEST
         missing = [f for f in ("id", "requirement_id", "method", "scope", "threshold",
                                "evidence") if not _text(data.get(f))]
         if missing:
             gaps.append(GAP_CHECK_FIELD_MISSING)
+        manual_needs = _text(data.get("manual_needs"))
+        manual_how = _text(data.get("manual_how"))
+        if kind == EXEC_MANUAL and not manual_needs:
+            # **待人測條款一定要說明需要什麼真實資源**——
+            # 否則待人測清單只是「有一條沒測」，人拿到也不知道要備什麼。
+            gaps.append(GAP_CHECK_MANUAL_NEEDS_MISSING)
         requirement = requirements.get(requirement_id)
         if requirement is None:
             gaps.append(GAP_CHECK_REQUIREMENT_UNKNOWN)
@@ -1547,9 +1753,6 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
             gaps.append("check.requirement_mismatch")
         if check_id in seen_ids:
             gaps.append("check.duplicate_id")
-        kind = _text(data.get("execution_kind")) or EXEC_TEST
-        if kind not in EXEC_KINDS:
-            kind = EXEC_TEST
         required = 1 if data.get("required", True) else 0
         threshold = _text(data.get("threshold"))
         seen_ids.add(check_id)
@@ -1574,7 +1777,11 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
             if int(previous.get("required") or 0) == 1 and required == 0 and not approved:
                 gaps.append(GAP_CHECK_REQUIRED_DOWNGRADED)
             if (not _threshold_not_lowered(previous.get("threshold"), threshold)
-                    and not approved):
+                    and not approved
+                    and kind != EXEC_MANUAL):
+                # **待人測條款不比門檻**（2026-12-24 DEC-053）：
+                # 它的門檻是「人怎麼判算過」，不是機器可比的數值——
+                # 用舊的數值門檻去比「收到信」這種寫法，只會擋下合法的改寫。
                 gaps.append(GAP_CHECK_THRESHOLD_LOWERED)
 
         prepared.append({
@@ -1587,6 +1794,8 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
             "required": required,
             "execution_kind": kind,
             "layer": check_layer,
+            "manual_needs": manual_needs,
+            "manual_how": manual_how,
         })
 
     # 已有驗收結果的 check 不可刪
@@ -1621,8 +1830,13 @@ def _guard_build(conn: sqlite3.Connection, work: Dict[str, Any],
 
     cases = _num(payload.get("cases_ran"))
     if cases is None or cases < 1:
-        # 純文件／人工檢視的單可以 0 案例，但必須自報 execution_kind=review
-        if _text(payload.get("execution_kind")) != EXEC_REVIEW:
+        # 純文件／人工檢視的單可以 0 案例，但必須自報 execution_kind=review。
+        # **整張單都是待人測（manual）時也允許 0 案例**（2026-12-24 DEC-053）：
+        # 沒有任何可在開發流程中跑的判準時，硬要求案例數只會逼人灌水。
+        checks = current_checks(conn, work["id"])
+        has_test = (not checks) or any(
+            c.get("execution_kind") == EXEC_TEST for c in checks.values())
+        if has_test and _text(payload.get("execution_kind")) != EXEC_REVIEW:
             gaps.append(GAP_CASES_ZERO)
     return gaps, {"outputs": _as_list(payload.get("outputs")),
                   "done": _as_list(payload.get("done")),
@@ -1653,6 +1867,14 @@ def _guard_verify(conn: sqlite3.Connection, work: Dict[str, Any],
         if check_id not in checks:
             gaps.append(GAP_RESULT_MISSING)
             continue
+        if checks[check_id].get("execution_kind") == EXEC_MANUAL:
+            # **待人測條款不收結果**（2026-12-24 DEC-053）。
+            # 這條還沒有人測——agent 交上來的 PASS 是**假綠燈**（人根本沒測過）。
+            # → 忽略它（不存），並留下痕跡，讓人知道有 agent 想把它「PASS」掉。
+            store.journal(conn, "check.manual_result_ignored", work["id"],
+                          actor=session_id or "unknown",
+                          detail={"check_id": check_id, "status": status})
+            continue
         reason = _text(data.get("reason"))
         evidence = _as_dict(data.get("evidence"))
         if not reason:
@@ -1666,7 +1888,10 @@ def _guard_verify(conn: sqlite3.Connection, work: Dict[str, Any],
             "evidence": evidence,
         })
 
-    for check_id in checks:
+    for check_id, check in checks.items():
+        # **待人測條款不用交結果**——它由人測完再記（CLI `fbflow manual resolve`）。
+        if check.get("execution_kind") == EXEC_MANUAL:
+            continue
         if check_id not in seen:
             gaps.append(GAP_RESULT_MISSING)
 
@@ -1700,7 +1925,7 @@ def _guard_adjudicate(conn: sqlite3.Connection, work: Dict[str, Any],
 
     if action == "close":
         verdict = compute_verdict(conn, work["id"])
-        if verdict != "pass":
+        if verdict != VERDICT_PASS:
             gaps.append("verdict.%s" % verdict)
         if not _text(payload.get("close_reason")):
             gaps.append(GAP_ACTION_MISSING)
@@ -2030,7 +2255,10 @@ FIELD_STANDARDS: Dict[str, Dict[str, str]] = {
                        "example": "改用方案甲重跑，並以 out.txt 的雜湊對上為準"},
     "checks": {"type": "清單（至少 1 條）",
                "rule": "每條 check 必須指向一條**已確認**需求，"
-                       "並標明它驗的是哪一層（layer）",
+                       "並標明它驗的是哪一層（layer）；"
+                       "**需要真實資源才能驗的條款（信箱／SMTP 帳號／API 金鑰…）"
+                       "請用 execution_kind=manual + manual_needs 宣告成待人測**，"
+                       "不要寫成必驗 check",
                "example": '[{"id": "AC-01", "requirement_id": "R-001",'
                           ' "method": "跑測試", "scope": "全部", "threshold": "100%",'
                           ' "evidence": "out.txt", "required": true,'
@@ -2047,9 +2275,19 @@ FIELD_STANDARDS: Dict[str, Dict[str, str]] = {
                  "example": "out.txt"},
     "required": {"type": "true／false", "rule": "是否必驗（**不得從 true 改成 false**）",
                  "example": "true"},
-    "execution_kind": {"type": "test 或 review",
-                       "rule": "執行的種類；純文件／人工檢視填 review",
+    "execution_kind": {"type": "test／review／manual",
+                       "rule": "執行的種類：test＝要真的跑案例；"
+                              "review＝純文件／人工檢視；"
+                              "**manual＝待人測**（需要真實資源：信箱／SMTP 帳號／API 金鑰…，"
+                              "開發流程不判定，功能完成後由人測）",
                        "example": "test"},
+    "manual_needs": {"type": "字串",
+                     "rule": "**manual 條款必填**：需要什麼真實資源才能測"
+                             "（一個可收信的信箱／SMTP 帳號密碼／第三方 API 金鑰…）",
+                     "example": "一個可收信的 Gmail 帳號（密碼走環境變數，不寫進正本）"},
+    "manual_how": {"type": "字串",
+                   "rule": "manual 條款建議填：人怎麼測（功能完成後做哪幾步、看到什麼算過）",
+                   "example": "在後台按「寄測試信」，確認收件匣收到那封信"},
     "layer": {"type": "logic／chain／output",
               "rule": "這條 check 驗的是哪一層：logic（邏輯，mock 可驗）／"
                       "chain（鏈路，上下游真的動，**必須真打**）／"
@@ -2072,7 +2310,8 @@ FIELD_STANDARDS: Dict[str, Dict[str, str]] = {
     "selfcheck": {"type": "字串", "rule": "自檢結果（做了哪些驗證、結論是什麼）",
                   "example": "跑完 254 項測試全過"},
     "cases_ran": {"type": "數字",
-                  "rule": "實際跑的案例數；純文件／人工檢視填 0 並自報 execution_kind=review",
+                  "rule": "實際跑的案例數；純文件／人工檢視填 0 並自報 execution_kind=review；"
+                          "整張單都是待人測（manual）時也填 0",
                   "example": "12"},
     "results": {"type": "清單（至少 1 條）",
                 "rule": "每條 check 都要有結果，id 要跟 checks 對得上",
@@ -2505,7 +2744,8 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
                 if not approved:
                     raise ValueError("check %s 的 required 不可從 true 改成 false" % check["id"])
                 revised.append(check["id"])
-            if not _threshold_not_lowered(previous.get("threshold"), check["threshold"]):
+            if (not _threshold_not_lowered(previous.get("threshold"), check["threshold"])
+                    and check["execution_kind"] != EXEC_MANUAL):
                 if not approved:
                     raise ValueError("check %s 的門檻不可放寬" % check["id"])
                 if check["id"] not in revised:
@@ -2514,11 +2754,31 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
         for check in new_checks:
             conn.execute(
                 "INSERT INTO checks(work_id, id, requirement_id, method, scope, threshold,"
-                " evidence, required, execution_kind, layer, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " evidence, required, execution_kind, layer, manual_needs, manual_how,"
+                " created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (work_id, check["id"], check["requirement_id"], check["method"],
                  check["scope"], check["threshold"], check["evidence"], check["required"],
-                 check["execution_kind"], check.get("layer") or None, store.now()))
+                 check["execution_kind"], check.get("layer") or None,
+                 check.get("manual_needs") or None, check.get("manual_how") or None,
+                 store.now()))
+        # **改成待人測要留痕跡**（2026-12-24 DEC-053）：
+        # 從必驗改成 manual＝這條從「開發流程要擋」變成「等人測」→
+        # 人必須看得見是誰改的、要備什麼真實資源。
+        for check in new_checks:
+            previous = old.get(check["id"])
+            if previous is None:
+                continue
+            old_kind = previous.get("execution_kind") or EXEC_TEST
+            if check["execution_kind"] == EXEC_MANUAL and old_kind != EXEC_MANUAL:
+                store.journal(conn, "check.to_manual", work_id,
+                              actor="acceptance_design",
+                              detail={"check_id": check["id"], "from": old_kind,
+                                      "needs": check.get("manual_needs") or "",
+                                      "how": check.get("manual_how") or "",
+                                      "previous_result": (
+                                          (old_results.get(check["id"]) or {}).get("status")
+                                          or "")})
         # **人已核准的修訂：用掉就失效**（一次核准只對一次修訂有效）。
         # → 下一次再放寬同一條門檻，還要人再核准一次。
         for check_id in revised:

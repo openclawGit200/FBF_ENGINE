@@ -145,8 +145,12 @@ class TestPackageHygiene(unittest.TestCase):
         found = []
         for base, dirs, files in os.walk(doc):
             for name in dirs:
+                if is_sidecar(name):
+                    continue
                 found.append(_rel(os.path.join(base, name)) + "/")
             for name in files:
+                if is_sidecar(name):
+                    continue
                 found.append(_rel(os.path.join(base, name)))
         self.assertEqual(sorted(found),
                          ["doc/README.md", "doc/spec-fbflow-v2-first-principles.md"],
@@ -158,8 +162,13 @@ class TestPackageHygiene(unittest.TestCase):
         found = []
         for base, dirs, files in os.walk(decisions):
             for name in dirs:
+                if is_sidecar(name):
+                    continue
                 found.append(_rel(os.path.join(base, name)) + "/")
             for name in files:
+                # **副作用檔不算內容**（見 `tests.is_sidecar`）。
+                if is_sidecar(name):
+                    continue
                 found.append(_rel(os.path.join(base, name)))
         self.assertEqual(sorted(found), ["docs/decisions.md"],
                          "docs/ 只能有決策紀錄")

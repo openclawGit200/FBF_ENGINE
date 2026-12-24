@@ -524,6 +524,44 @@ def cmd_threshold_approve(args: argparse.Namespace) -> int:
         coordinator.close()
 
 
+# ---------------------------------------------------------------- manual（待人測）
+
+def cmd_manual_list(args: argparse.Namespace) -> int:
+    """**待人測清單**：需要真實資源、功能完成後由人測的驗收條款。
+
+    這些條款在開發流程中**不判定**（不要求結果、不計入總判）——
+    所以不會把工作流卡住，但它們也不會消失：人測完用
+    `fbflow manual resolve` 記結果，才算真的過。
+    """
+    conn = _conn(args)
+    try:
+        items = workflow.project_manual_tests(conn)
+        return _out({"ok": True, "count": len(items), "manual_tests": items})
+    finally:
+        conn.close()
+
+
+def cmd_manual_resolve(args: argparse.Namespace) -> int:
+    """**人**把一條待人測條款的結果記進正本（passed／failed）。
+
+    - `passed` → 這條回到正常判定（算通過）。
+    - `failed` → 總判變 fail → 里程碑追溯會攔下來 → 要開新單處理。
+
+    **只有人走這條路**：agent 不能自己把待人測條款標成通過（那是假綠燈）。
+    """
+    conn = _conn(args)
+    try:
+        result = workflow.resolve_manual_check(
+            conn, args.work, args.check, args.status, args.note or "",
+            actor=args.by or "human")
+        if not result.get("ok"):
+            return _err("manual.resolve_failed", str(result.get("error") or ""),
+                        work=args.work, check=args.check)
+        return _out(result)
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- dashboard
 
 def cmd_office(args: argparse.Namespace) -> int:
@@ -1313,6 +1351,23 @@ def build_parser() -> argparse.ArgumentParser:
                              help="核准者（預設 human）")
     p_thr_appr.set_defaults(func=cmd_threshold_approve)
     p_thr.set_defaults(func=lambda a: _err("usage", "threshold 要指定子命令"))
+
+    p_manual = sub.add_parser(
+        "manual", help="待人測清單（需要真實資源、功能完成後由人測的驗收條款）")
+    p_manual_sub = p_manual.add_subparsers(dest="action")
+    p_manual_list = p_manual_sub.add_parser("list", help="列出還沒人測的條款")
+    p_manual_list.set_defaults(func=cmd_manual_list)
+    p_manual_resolve = p_manual_sub.add_parser(
+        "resolve", help="人把一條待人測條款的結果記進正本")
+    p_manual_resolve.add_argument("--work", required=True, help="工單 ID")
+    p_manual_resolve.add_argument("--check", required=True, help="check id（例：AC-03）")
+    p_manual_resolve.add_argument("--status", required=True,
+                                  choices=["passed", "failed"],
+                                  help="人測結果：passed＝過；failed＝不過")
+    p_manual_resolve.add_argument("--note", default="", help="人測說明（測了什麼、看到什麼）")
+    p_manual_resolve.add_argument("--by", default="", help="測的人（預設 human）")
+    p_manual_resolve.set_defaults(func=cmd_manual_resolve)
+    p_manual.set_defaults(func=lambda a: _err("usage", "manual 要指定子命令"))
 
     p_dash = sub.add_parser("dashboard", help="後台網頁（唯讀儀表板）")
     p_dash.add_argument("--host", default=dashboard.DEFAULT_HOST,
