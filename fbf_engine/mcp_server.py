@@ -53,7 +53,7 @@ import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import compact, engine, paths, project, prompts, store, workflow
+from . import compact, engine, office, paths, project, prompts, store, workflow
 
 #: MCP 協定版本
 PROTOCOL_VERSION = "2024-11-05"
@@ -515,7 +515,9 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "fbflow_status",
         "title": "看自己的狀態",
-        "description": "自己的 tasks、待處理缺口、目前里程碑。",
+        "description": "自己的 tasks、待處理缺口、目前里程碑，"
+                       "還有**辦公室網址**（`office.url`——人問「辦公室在哪／現在長什麼樣」"
+                       "就用它回覆；`office.running` 是 false 就說還沒開）。",
         "for_roles": None,
         "allowed": set(),
         "required": [],
@@ -1424,6 +1426,10 @@ class MCPServer:
             # 放在這裡是因為 **status 是每輪都會呼叫的工具**，
             # 提示詞有 1,500 字上限，沒空間放這種提醒。
             "engine": coordinator.session_engine_status(session_id),
+            # **辦公室開在哪**：辦公室是 `fbf.py office` 起的另一個行程，
+            # 網址只有那個行程知道 → 沒有這一段，session 答不出「辦公室在哪」
+            # （實測：PLANNER 找不到開啟辦公室的指令，規格裡也沒寫）。
+            "office": office.lookup_office(coordinator.root),
         })
 
     # ------------------------------------------------------------ JSON-RPC

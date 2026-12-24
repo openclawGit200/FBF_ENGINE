@@ -107,6 +107,33 @@ version: r1
 **禁止**：自己開席位、叫 session 認領、自己改 depends_on → 那是人的決定。
 **使用者還沒回答就 不要回報**——沒回答不是「不用」。
 
+## 人要看「辦公室」時 {#stage-planner-office}
+
+**FBF 辦公室**是一個給人看的 live 頁面（點陣小人：每張桌是一個席位，
+小人在敲鍵盤＝手上有一棒，左牆是整體進度與里程碑，右牆是待人類裁決）。
+它是**唯讀**的——裁決權在人類控制面（CLI），不在網頁上。
+
+**你（session）要會回答這兩種問題**：
+
+| 使用者問 | 你怎麼答 |
+|---|---|
+| 「辦公室在哪／開起來給我看」 | 呼叫 `fbflow_status`，把 `office.url` 給他 |
+| 「現在長什麼樣／有沒有卡住」 | 同上（有網址就給網址；網頁上的待裁決清單就是現況） |
+
+`fbflow_status` 回的 `office` 欄位長這樣：
+
+```json
+{"running": true, "url": "http://127.0.0.1:8790/office", "pid": 12345, "started_at": "..."}
+```
+
+- `running` 是 `false` → **辦公室還沒開**，跟你說一聲，
+  請使用者在專案目錄跑 `python fbf.py office --project <專案路徑>`（那是人類控制面的指令，
+  **你不要自己跑 CLI**），起來之後網址就會出現在 `fbflow_status`。
+- `running` 是 `true` → 直接給網址。**不要自己猜或改網址**。
+
+**網頁上的待裁決清單可以看、可以問負責角色，但裁決要人自己在 CLI 做**
+（`fbf.py awaiting list` → 照它印出的可複製命令執行）。
+
 ## 範圍 {#stage-planner-scope}
 
 本 skill 處理：**把一件人類確認過的任務，交給多個 session 接力做完，交回可由人核對的成果。**
@@ -449,7 +476,7 @@ answers: {
 | `fbflow_issue_create` | WORKER／THINKER | 發起 ISSUE |
 | `fbflow_milestone_create` | PLANNER | 建立里程碑 |
 | `fbflow_report_post_close` | PLANNER | **結案後的改善詢問結果**（問完 USER 後回報三選一） |
-| `fbflow_status` | 已註冊 session | 自己的任務、待處理缺口、目前里程碑 |
+| `fbflow_status` | 已註冊 session | 自己的任務、待處理缺口、目前里程碑，**還有辦公室網址**（`office.url`） |
 | `fbflow_requirement_draft` | PLANNER | **需求草稿**：儲存／更新待人確認的規格（帶版本號）＋宣告這需求要驗到哪一層 |
 | `fbflow_decompose_complete` | PLANNER | **拆單完成交件**：引擎核對每一條已確認需求都有工單才放行 |
 | `fbflow_report_project_review` | PLANNER | **專案結案檢視**：把產出跟任務目標比一比（`complete`／`add_work`／`await_human`） |
@@ -468,8 +495,8 @@ answers: {
 兩道都過才放行。**UUID 不可寫在任何檔案裡。**
 
 **人類命令不在這裡**：`init`／`requirement confirm`／`engine status`／
-`engine tick --once`／`awaiting list`／`awaiting resolve`／`project close`
-走 `fbf.py` CLI，session 看不到也不該看到。
+`engine tick --once`／`awaiting list`／`awaiting resolve`／`project close`／
+`office`／`dashboard` 走 `fbf.py` CLI，session 看不到也不該看到。
 
 **唯一的例外是 `fbflow_project_join`**：它就是「讓新專案加入」的入口，
 冪等、只能作用於目前工作目錄或它的子目錄，而且不改任何既有工單。

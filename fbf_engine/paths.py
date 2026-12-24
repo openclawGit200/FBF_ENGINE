@@ -38,6 +38,22 @@ def mcp_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def looks_like_engine_dir(path: str) -> bool:
+    """這個目錄**看起來像一份引擎的安裝目錄**（有 `fbf.py` ＋ `fbf_engine/`）。
+
+    **為什麼需要**：這台機器上可能有同一份引擎的**多個副本**
+    （例如同步過去的另一個路徑）。原本的守門只認「自己這份」的根目錄——
+    副本 A 的守門看不到副本 B，於是副本 A 就能在副本 B 的目錄裡建立正本，
+    留下 `fbf_engine.db`（實測 2026-12-24：兩份副本各留一個 1 位元組的殘檔，
+    讓 MCP 伺服器把安裝目錄認成專案根）。
+
+    所以守門不能只看「我是誰」，也要看「這裡是不是引擎的目錄」。
+    """
+    target = os.path.realpath(os.path.expanduser(path))
+    return (os.path.isfile(os.path.join(target, "fbf.py"))
+            and os.path.isdir(os.path.join(target, "fbf_engine")))
+
+
 def is_under_mcp_root(path: str) -> bool:
     """這個路徑**是不是在** MCP 根目錄之內（**含根目錄本身與所有子目錄**）。
 
@@ -45,6 +61,9 @@ def is_under_mcp_root(path: str) -> bool:
     底下的子目錄也不行。那棵樹裡放的是引擎的程式與規格；
     放專案正本會讓「安裝狀態」跟「專案」綁在一起（規格第 4、11 節），
     而且 MCP 伺服器解析專案時會把安裝目錄認錯成專案根。
+
+    **而且不只自己這一份**：任何一份引擎副本的目錄（含其子目錄）都不算專案目錄
+    ——見 `looks_like_engine_dir()` 的說明。
 
     兩邊都取 `realpath` 再比：macOS 的 `/tmp` 其實是 `/private/tmp` 的 symlink，
     不解析就會跟實際路徑比不相等。比較時用 `root + os.sep` 起頭，
@@ -56,7 +75,17 @@ def is_under_mcp_root(path: str) -> bool:
     root = os.path.realpath(mcp_root())
     if target == root:
         return True
-    return target.startswith(root + os.sep)
+    if target.startswith(root + os.sep):
+        return True
+    # 往上逐層找：命中任何一份引擎副本的目錄（或其子目錄）就算。
+    current = target
+    while True:
+        if looks_like_engine_dir(current):
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
 
 
 def resolve_python_command(explicit: str = "", host_root: str = "") -> str:

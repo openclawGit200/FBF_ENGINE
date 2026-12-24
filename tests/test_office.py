@@ -324,10 +324,22 @@ class TestOfficeServer(Harness):
 
     def setUp(self):
         super().setUp()
+        # **辦公室會把位址登記到全域狀態檔**——測試不能寫到使用者家目錄，
+        # 把登記檔指到暫存目錄（`office.ENV_OFFICE_REGISTRY`）。
+        self._real_registry_env = os.environ.get(office.ENV_OFFICE_REGISTRY)
+        os.environ[office.ENV_OFFICE_REGISTRY] = os.path.join(
+            self.tmp, "office-registry.json")
+        self.addCleanup(self._restore_registry_env)
         self.server = office.OfficeServer(self.tmp, port=0)
         self.port = self.server.start()
         self.addCleanup(self.server.stop)
         self.base = "http://127.0.0.1:%d" % self.port
+
+    def _restore_registry_env(self):
+        if self._real_registry_env is None:
+            os.environ.pop(office.ENV_OFFICE_REGISTRY, None)
+        else:
+            os.environ[office.ENV_OFFICE_REGISTRY] = self._real_registry_env
 
     def test_辦公室頁面可開(self):
         with urllib.request.urlopen(self.base + "/office", timeout=5) as res:

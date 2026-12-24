@@ -47,10 +47,108 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 
-from . import engine, hostterm, platform, store, workflow
+from . import engine, hostterm, platform, project, store, workflow
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
+
+#: 辦公室位址登記檔（**執行期狀態，不是正本**）。
+#:
+#: 為什麼需要：辦公室是 `fbf.py office` 起的**另一個行程**，網址只有那個行程知道。
+#: session 從 MCP 看不到它 → 人問「辦公室在哪」時，PLANNER 答不出來。
+#: 這裡把位址寫進全域狀態檔（同 `~/.fbflow` 的其他執行期資料），
+#: 讓 `fbflow_status` 能回報網址；**不寫正本**（辦公室對正本仍是唯讀的）。
+#:
+#: 位置可用 `FBF_OFFICE_REGISTRY` 覆寫——測試用它把登記檔指到暫存目錄，
+#: 不然每次跑測試都會動到使用者家目錄裡的狀態檔。
+OFFICE_REGISTRY_FILE = "office.json"
+ENV_OFFICE_REGISTRY = "FBF_OFFICE_REGISTRY"
+
+
+def registry_path() -> str:
+    """位址登記檔路徑（全域執行期狀態）。"""
+    override = os.environ.get(ENV_OFFICE_REGISTRY, "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(project.global_state_dir(), OFFICE_REGISTRY_FILE)
+
+
+def _read_registry() -> Dict[str, Any]:
+    try:
+        with open(registry_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_registry(data: Dict[str, Any]) -> None:
+    path = registry_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
+def register_office(root: str, url: str) -> None:
+    """登記「這個專案的辦公室開在哪」。"""
+    key = os.path.abspath(os.path.expanduser(root))
+    data = _read_registry()
+    data[key] = {"url": url, "pid": os.getpid(),
+                 "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    _write_registry(data)
+
+
+def unregister_office(root: str) -> None:
+    """辦公室停了 → 拿掉登記（不留死網址）。"""
+    key = os.path.abspath(os.path.expanduser(root))
+    data = _read_registry()
+    if key in data:
+        del data[key]
+        _write_registry(data)
+
+
+def _pid_alive(pid: int) -> bool:
+    """這個 pid 還活著嗎？（辦公室可能被強制中止，登記就變成死網址。）"""
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # 存在但不是我們的行程 → 算活著（不要亂判）。
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def lookup_office(root: str) -> Dict[str, Any]:
+    """這個專案的辦公室現在開著嗎？網址是多少？
+
+    **沒起就回 `{"running": False, "url": ""}`**——不要猜網址，
+    也不要讓人拿到一個打不開的位址。
+
+    **辦公室被強制中止時**（行程被殺、機器重開）登記會變成死網址 →
+    這裡查 pid 是否還活著，死了就算沒開（並順手清掉那筆死登記）。
+    """
+    key = os.path.abspath(os.path.expanduser(root))
+    registry = _read_registry()
+    record = registry.get(key)
+    if not isinstance(record, dict):
+        return {"running": False, "url": ""}
+    url = str(record.get("url") or "")
+    pid = int(record.get("pid") or 0)
+    if not url or not _pid_alive(pid):
+        registry.pop(key, None)
+        _write_registry(registry)
+        return {"running": False, "url": ""}
+    return {"running": True, "url": url, "pid": pid,
+            "started_at": str(record.get("started_at") or "")}
+
 
 #: 角色 → 中文名（名牌上顯示）
 ROLE_NAMES: Dict[str, str] = {
@@ -910,6 +1008,8 @@ class OfficeServer:
         self._thread = threading.Thread(target=httpd.serve_forever,
                                         name="fbf-office", daemon=True)
         self._thread.start()
+        # 登記位址 → session 才答得出「辦公室在哪」（見 `lookup_office`）。
+        register_office(self.project_root, self.url)
         return self.port
 
     @property
@@ -925,3 +1025,5 @@ class OfficeServer:
         if self._thread is not None:
             self._thread.join(timeout=3)
             self._thread = None
+        # 位址不再有效 → 撤掉登記，免得 session 給人一個打不開的網址。
+        unregister_office(self.project_root)

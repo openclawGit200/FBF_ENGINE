@@ -144,7 +144,6 @@ class TestResolveProjectIgnoresMcpRoot(unittest.TestCase):
 
 class TestRealMcpRootHasNoProject(unittest.TestCase):
     """第 3 道：真實的安裝目錄底下沒有專案正本。"""
-
     def test_no_project_database_in_real_mcp_root(self):
         path = os.path.join(paths.mcp_root(), store.DB_FILENAME)
         self.assertFalse(
@@ -202,6 +201,52 @@ class TestJoinRefusesInstallingDirectory(unittest.TestCase):
                 "被拒了就不該留下正本")
             self.assertFalse(os.path.exists(os.path.join(target, "opencode.json")),
                              "被拒了就不該寫 MCP 設定")
+
+
+class TestOtherEngineCopyIsAlsoProtected(unittest.TestCase):
+    """**另一份引擎副本的目錄也不准放專案正本**（2026-12-24）。
+
+    實測：這台機器上同一份引擎有兩個路徑（同步過去的副本）。
+    原本的守門只認「自己這份」的根目錄 → 副本 A 的守門看不到副本 B，
+    於是能在副本 B 的目錄裡建立正本，留下 1 位元組的殘檔，
+    還讓 MCP 伺服器把安裝目錄認成專案根。
+
+    所以守門不能只看「我是誰」，也要看「這裡是不是引擎的目錄」。
+    """
+
+    def _make_engine_like(self, tmp: str) -> str:
+        """做一份「看起來像引擎」的目錄（`fbf.py` ＋ `fbf_engine/`）。"""
+        root = os.path.join(tmp, "engine-copy")
+        os.makedirs(root)
+        with open(os.path.join(root, "fbf.py"), "w") as fh:
+            fh.write("# engine copy\n")
+        os.makedirs(os.path.join(root, "fbf_engine"))
+        return root
+
+    def test_另一份副本也算安裝目錄(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_engine_like(tmp)
+            self.assertTrue(paths.looks_like_engine_dir(root))
+            self.assertTrue(paths.is_under_mcp_root(root))
+            # 連它的子目錄也不行。
+            sub = os.path.join(root, "demo")
+            os.makedirs(sub)
+            self.assertTrue(paths.is_under_mcp_root(sub))
+
+    def test_一般專案目錄不算(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = os.path.join(tmp, "my-project")
+            os.makedirs(plain)
+            self.assertFalse(paths.looks_like_engine_dir(plain))
+            self.assertFalse(paths.is_under_mcp_root(plain))
+
+    def test_副本裡不建立正本(self):
+        """被拒了就不該留下殘檔。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_engine_like(tmp)
+            with self.assertRaises(store.McpRootProject):
+                store.connect(root)
+            self.assertFalse(os.path.exists(os.path.join(root, store.DB_FILENAME)))
 
 
 if __name__ == "__main__":
