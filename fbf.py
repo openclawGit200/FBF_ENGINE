@@ -43,8 +43,8 @@ from typing import Any, Dict, List, Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fbf_engine import (claude_command, compact, dashboard, engine, ocserver,  # noqa: E402
-                        office, opencode_command, paths, project, prompts, store,
-                        workflow)
+                        office, opencode_command, paths, project, prompts,
+                        skill_library, store, workflow)
 from fbf_engine.mcp_server import CREDENTIALS_DIR, CREDENTIALS_FILE  # noqa: E402
 
 #: 專案代碼格式：PRJ- + 6 碼大寫英數
@@ -1098,6 +1098,54 @@ def cmd_role_list(args: argparse.Namespace) -> int:
         coordinator.close()
 
 
+def _skill_library_files() -> Dict[str, str]:
+    """共用庫裡 FBF skill 的檔案對應（檔名 → 引擎正本）。
+
+    庫裡放的是**指向正本的連結**：實體檔只有引擎裡那一份，
+    規則改了所有 harness 立刻同步。
+    """
+    root = paths.mcp_root()
+    return {
+        "SKILL.md": os.path.join(root, "SKILL.md"),
+        "README.md": os.path.join(root, "README.md"),
+        "工作流正本.md": os.path.join(root, "spec", "FBF ENGINE工作流.md"),
+    }
+
+
+def _resolve_library(path: str = "") -> str:
+    """決定這次用哪個共用庫。給了 `--skill-library` 就順便寫進設定檔。"""
+    if path:
+        return skill_library.set_library(path)
+    return skill_library.library_dir()
+
+
+def _point_harnesses(library: str) -> List[Dict[str, Any]]:
+    """把各 harness 的 `FBF_ENGINE_MCP` skill 目錄指向共用庫。"""
+    if not library:
+        return []
+    installed = skill_library.install_skill(
+        skill_library.SKILL_ID, _skill_library_files(), library=library)
+    rows: List[Dict[str, Any]] = []
+    for name, directory in skill_library.harness_skill_dirs().items():
+        result = skill_library.point_harness(
+            os.path.join(directory, skill_library.SKILL_ID), installed.get("path", ""))
+        rows.append({"harness": name, "path": result.get("path", ""),
+                     "changed": result.get("changed", False),
+                     "backup": result.get("backup", ""),
+                     "reason": result.get("reason", "")})
+    return rows
+
+
+def _harness_status() -> List[Dict[str, Any]]:
+    """各 harness 的 FBF skill 目錄現在是什麼狀態。"""
+    rows: List[Dict[str, Any]] = []
+    for name, directory in skill_library.harness_skill_dirs().items():
+        target = os.path.join(directory, skill_library.SKILL_ID)
+        rows.append({"harness": name, "path": target,
+                     "state": skill_library.describe(target)})
+    return rows
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     """**安裝這個 MCP**（全域範圍）：只放引擎入口，**不跟任何專案綁定**。
 
@@ -1122,9 +1170,16 @@ def cmd_install(args: argparse.Namespace) -> int:
                                  python_command=command)
     skill_path = paths.to_host_path(
         os.path.join(paths.mcp_root(), "SKILL.md"), args.host_root)
+    library = _resolve_library(args.skill_library)
     try:
         cmd_result = opencode_command.install_command(config, skill_path)
-        skill_result = opencode_command.ensure_skill(config, skill_path)
+        if library:
+            # 共用庫在本機 → 用本機路徑，不用主機對映後的路徑。
+            skill_result = opencode_command.ensure_skill(
+                config, os.path.join(paths.mcp_root(), "SKILL.md"), library=library)
+            skill_result["harnesses"] = _point_harnesses(library)
+        else:
+            skill_result = opencode_command.ensure_skill(config, skill_path)
     except OSError as exc:
         return _err("install.failed", "建立斜線指令或 skill 註冊失敗：%s" % exc)
     return _out({"ok": True, "scope": "global", "config": written,
@@ -1132,6 +1187,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                  "python": command,
                  "command": cmd_result,
                  "skill": skill_result,
+                 "library": library,
                  "note": "這是全域安裝，不綁任何專案。要讓某個專案用它，"
                          "在那個專案裡跑 `fbf.py join --project <該專案>`。"
                          "斜線指令：/FBF_ENGINE_MCP（OpenCode 設定變更即時生效，不用重啟）。"})
@@ -1153,17 +1209,60 @@ def cmd_install_claude_command(args: argparse.Namespace) -> int:
     """
     skill_path = paths.to_host_path(
         os.path.join(paths.mcp_root(), "SKILL.md"), args.host_root)
+    library = _resolve_library(args.skill_library)
     try:
         command = claude_command.install_command(skill_path)
-        skill = claude_command.ensure_skill(
-            paths.to_host_path(os.path.join(paths.mcp_root(), "SKILL.md"),
-                               ""))
+        if library:
+            skill = claude_command.ensure_skill(
+                os.path.join(paths.mcp_root(), "SKILL.md"), library=library)
+            skill["harnesses"] = _point_harnesses(library)
+        else:
+            skill = claude_command.ensure_skill(
+                paths.to_host_path(os.path.join(paths.mcp_root(), "SKILL.md"), ""))
     except OSError as exc:
         return _err("install.failed", "建立 Claude 斜線指令或 skill 註冊失敗：%s" % exc)
     return _out({"ok": True, "scope": "global", "host": "claude",
                  "command": command, "skill": skill,
+                 "library": library,
                  "note": "Claude Code 會在使用者層級 ~/.claude/commands/ 找斜線指令；"
                          "已開著的 session 可能要重開才認得新指令。"})
+
+
+def cmd_skill_library(args: argparse.Namespace) -> int:
+    """**管理共用 skill 庫**：所有 harness 指向同一份 skill。
+
+    - `--path <庫>`：設定共用庫（寫進 `~/.config/fbf-engine/settings.json`），
+      建立庫裡的 `FBF_ENGINE_MCP`，並把 claude／opencode／minimax 三個
+      harness 的 skill 目錄指向它。
+    - 不給參數：只報目前狀態。
+    - `--clear`：把設定檔裡的路徑拿掉（環境變數仍優先）。
+    """
+    if args.clear:
+        removed = skill_library.clear_library()
+        return _out({"ok": True, "removed": removed,
+                     "library": skill_library.library_dir(),
+                     "harnesses": _harness_status(),
+                     "note": "已清除設定檔裡的共用庫路徑。各 harness 的連結仍指著舊庫"
+                             "（連結本身還能用）；要回到原本的散落方式，"
+                             "重新跑 `fbf.py install`（不帶 --skill-library）。"})
+    library = _resolve_library(args.path)
+    if not library:
+        return _out({"ok": True, "library": "",
+                     "settings": skill_library.settings_path(),
+                     "harnesses": _harness_status(),
+                     "note": "還沒設共用庫。給一個路徑："
+                             "`fbf.py skill-library --path <庫>`。"
+                             "也可以設環境變數 " + skill_library.ENV_SKILL_LIBRARY + "。"})
+    try:
+        rows = _point_harnesses(library)
+    except OSError as exc:
+        return _err("skill_library.failed", "建立共用庫或指向失敗：%s" % exc)
+    return _out({"ok": True, "library": library,
+                 "settings": skill_library.settings_path(),
+                 "skill": os.path.join(library, skill_library.SKILL_ID),
+                 "harnesses": rows,
+                 "note": "實體檔仍在引擎裡那一份；庫裡與各 harness 都是指向它的連結，"
+                         "所以規則改一次，所有 harness 同步生效。"})
 
 
 def cmd_join(args: argparse.Namespace) -> int:
@@ -1411,6 +1510,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--python", default="",
                            help="寫進設定的 Python 命令（預設：就是現在跑這個安裝器的"
                                 "那個 Python）。替別台主機產生設定時必須指定對方的命令")
+    p_install.add_argument("--skill-library", default="",
+                           help="共用 skill 庫路徑（設定後所有 harness 共用同一份 skill）")
     p_install.set_defaults(func=cmd_install)
 
     p_cc = sub.add_parser(
@@ -1418,7 +1519,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="安裝 Claude Code 的 /FBF_ENGINE_MCP 斜線指令檔（全域喚醒靠它）")
     p_cc.add_argument("--host-root", default="",
                       help="本機哪個前綴對應到目標主機的 /（寫進指令檔的路徑）")
+    p_cc.add_argument("--skill-library", default="",
+                      help="共用 skill 庫路徑（設定後所有 harness 共用同一份 skill）")
     p_cc.set_defaults(func=cmd_install_claude_command)
+
+    p_sl = sub.add_parser("skill-library",
+                          help="管理共用 skill 庫（所有 harness 指向同一份 skill）")
+    p_sl.add_argument("--path", default="",
+                      help="共用庫路徑（會寫進 ~/.config/fbf-engine/settings.json）")
+    p_sl.add_argument("--clear", action="store_true",
+                      help="清除設定檔裡的共用庫路徑")
+    p_sl.set_defaults(func=cmd_skill_library)
 
     p_join = sub.add_parser("join", help="某個專案加入這個 MCP")
     p_join.add_argument("--root", default="", help="專案根目錄（預設：--project）")

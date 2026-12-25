@@ -29,6 +29,8 @@ import shutil
 import time
 from typing import Any, Dict
 
+from . import skill_library
+
 #: 指令名＝指令檔名去掉 `.md`（兩邊的規則一致）。
 COMMAND_NAME = "FBF_ENGINE_MCP"
 
@@ -122,14 +124,36 @@ def install_command(skill_path: str = "") -> Dict[str, Any]:
             "backup": backup, "changed": True}
 
 
-def ensure_skill(skill_source: str) -> Dict[str, Any]:
+def ensure_skill(skill_source: str, library: str = "") -> Dict[str, Any]:
     """確保 `FBF_ENGINE_MCP` 這個 skill 有註冊（Claude Code 的 `skills/`）。
 
+    **指定了共用 skill 庫時**（`library` 非空）：
+    實體只放在共用庫一份，Claude Code 的 skill 目錄**指向那一份**
+    → 所有 harness 共用同一個 skill（規則改了全部同步生效）。
+
+    **沒給共用庫時**（預設）：沿用舊行為——
     - 已經是指向引擎 `SKILL.md` 的連結 → 不動它。
     - 是指向別處的連結 → **先備份**它指向的檔案，再重新連到引擎的正本
       （規則改了卻讀到舊的，比沒有還糟）。
     - 是實體檔 → 不動它（使用者自己放的），回報原因。
+
+    共用庫由呼叫端（CLI）決定，**這裡不自己去讀設定**——
+    行為要可預測，也要能測。
     """
+    if library:
+        root = os.path.dirname(os.path.abspath(skill_source))
+        installed = skill_library.install_skill(SKILL_ID, {
+            "SKILL.md": skill_source,
+            "README.md": os.path.join(root, "README.md"),
+            "工作流正本.md": os.path.join(root, "spec", "FBF ENGINE工作流.md"),
+        }, library=library)
+        pointed = skill_library.point_harness(
+            os.path.join(skill_dir(), SKILL_ID), installed.get("path", ""))
+        return {"ok": True, "path": pointed.get("path", ""),
+                "created": installed.get("created", False),
+                "library": installed.get("path", ""),
+                "backup": pointed.get("backup", ""),
+                "reason": pointed.get("reason", "")}
     target_dir = os.path.join(skill_dir(), SKILL_ID)
     target = os.path.join(target_dir, "SKILL.md")
     if os.path.islink(target):

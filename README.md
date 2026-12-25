@@ -6,7 +6,7 @@
 > PLANNER 的需求訪談受 Matt Pocock 的 **GRILL ME** 啟發。三個角色的規劃、施工與驗收方式
 > 則參考 Lauren Tan（poteto）的 **PSTACK**。詳見[致謝與各角色的做法](#13-致謝與授權)。**採用 [The Unlicense](LICENSE)**。
 >
-> 引擎版本 `20261224a`（2026-12-24）。自 2026-11-25 公開版之後新增了什麼，見[版本紀錄](#12-自上次公開版之後的新增)。
+> 引擎版本 `20261225a`（2026-12-25）。自 2026-11-25 公開版之後新增了什麼，見[版本紀錄](#12-自上次公開版之後的新增)。
 >
 > **第一次用？直接看〈[開始使用](#開始使用從-github-下載到第一次跑起來)〉**——
 > 從下載、裝進宿主、讓你的專案加入，到第一次跑起來，大約九個步驟。
@@ -364,6 +364,7 @@ init                  建立專案正本
 join                  某個專案加入這個 MCP（段 1）
 install               安裝這個 MCP（全域，不綁任何專案）
 install-claude-command  安裝 Claude Code 的 /FBF_ENGINE_MCP 斜線指令檔（全域喚醒靠它）
+skill-library         管理共用 skill 庫（--path <庫>／--clear；不帶參數＝只看現況）
 
 requirement confirm    確認需求（或建立並確認）——＝你按下「同意」；可加 --id --version 確認指定版本
                       建立並確認時要帶 --premortem「死因=對策」×3（事前驗尸，硬門檻）
@@ -417,14 +418,72 @@ contract               印出交件契約
 | `DEVIATIONS.md` | 人類 | **偏離規格的地方與為什麼**（含實測證據） |
 | `HANDOFF.md` | 人類 | 本機交接紀錄，由 Git 排除 |
 
-**安裝成 Skill**（讓 Claude Code／OpenCode 直接認得這套方法）：
+**安裝成 Skill**（讓 Claude Code／OpenCode／MiniMax Code 直接認得這套方法）：
 
 ```bash
-# Claude Code
+# 不設共用庫（預設）：各自連到引擎正本
 ln -s <引擎路徑>/SKILL.md ~/.claude/skills/FBF_ENGINE_MCP/SKILL.md
-# OpenCode
 ln -s <引擎路徑>/SKILL.md ~/.config/opencode/skills/FBF_ENGINE_MCP/SKILL.md
 ```
+
+想讓**所有 harness 共用同一份 skill**，見下一節。
+
+### 3.3b 共用 skill 庫：一份實體，各 harness 都指過去
+
+**問題**：每個 harness 各自在自己的設定目錄放一份 skill 註冊（`~/.claude/skills/`、
+`~/.config/opencode/skills/`、`~/.minimax/skills/`…），裡面是指向引擎正本的連結。
+看起來各有一份，實際是**散落各處的捷徑森林**：想找「我的 skill 在哪」得翻三個目錄；
+每次重裝都在三處各留一份備份檔；harness 越多，越容易各自指向不同的地方。
+
+**做法**：實體只放在 `<庫>/<skill id>/` 一處，各 harness 的 skill 目錄**指向那一份**。
+
+```bash
+# 設定共用庫（會寫進 ~/.config/fbf-engine/settings.json）並讓各 harness 指向它
+python fbf.py skill-library --path ~/Documents/預設專案/SKILL
+
+# 看現況（各 harness 現在指到哪裡）
+python fbf.py skill-library
+
+# 拿掉設定（各 harness 的連結仍指著舊庫；連結本身還能用）
+python fbf.py skill-library --clear
+```
+
+`install` 與 `install-claude-command` 也接受 `--skill-library <庫>`（順便把路徑寫進設定檔）。
+
+**庫裡放的是連結，不是複製一份**：
+
+```
+<庫>/FBF_ENGINE_MCP/SKILL.md      → <引擎>/SKILL.md
+<庫>/FBF_ENGINE_MCP/README.md     → <引擎>/README.md
+<庫>/FBF_ENGINE_MCP/工作流正本.md   → <引擎>/spec/FBF ENGINE工作流.md
+~/.claude/skills/FBF_ENGINE_MCP    → <庫>/FBF_ENGINE_MCP
+~/.config/opencode/skills/FBF_ENGINE_MCP → <庫>/FBF_ENGINE_MCP
+~/.opencode/skills/FBF_ENGINE_MCP  → <庫>/FBF_ENGINE_MCP
+~/.minimax/skills/FBF_ENGINE_MCP   → <庫>/FBF_ENGINE_MCP
+```
+
+所以**規則正本永遠只有一份**（引擎裡那個），規則改一次，所有 harness 同步生效。
+
+**庫裡還放著第三方那一整池 skill**（原本在 `~/.agents/skills/`，128 個實體）。
+`~/.agents/skills` 現在**指向共用庫** → 技能商店（`oc-skills`／`skillhub`）裝、
+升級時寫進同一個根，不會又散落成兩份。
+
+OpenCode 的 skill 掃描位置（[官方文件](https://opencode.ai/docs/skills/)）是
+`~/.config/opencode/skills`、`~/.claude/skills`、`~/.agents/skills`——
+**三個位置現在全部落在共用庫裡**，所以 OpenCode 讀到的就是同一份實體
+（實測：OpenCode 的檔案監看器會直接訂閱 `<庫>` 目錄）。
+
+行為守則：
+
+- **沒有設定就沒有改變**（預設沿用原本的散落方式，不是例外）。
+- 原本是散落的實體資料夾 → **先改名備份**（`.bak-<時間戳>`）再換成指向庫的連結。
+- 使用者自己放的實體檔 → 不動（只回報）。
+- 重跑同一個指令 → 全部顯示「已經指向共用庫」，不製造垃圾檔。
+- 庫的路徑來源：**環境變數 `FBF_SKILL_LIBRARY` > 設定檔 > 沒有**。
+  環境變數優先，臨時換一個庫測試不必改設定檔。
+
+**不動的部分**：MiniMax Code 與 Claude Code 各自帶的 `caveman`、`ponytail`
+（內容與技能商店版本不同，是 harness 自己那份）維持原樣。
 
 ### 3.4 斜線指令 `/FBF_ENGINE_MCP`（OpenCode 與 Claude Code）
 
@@ -439,6 +498,9 @@ ln -s <引擎路徑>/SKILL.md ~/.config/opencode/skills/FBF_ENGINE_MCP/SKILL.md
 | 斜線指令（Claude Code） | `~/.claude/commands/FBF_ENGINE_MCP.md` | **人**打 `/FBF_ENGINE_MCP` |
 | skill 正本（OpenCode） | `~/.config/opencode/skills/FBF_ENGINE_MCP/SKILL.md`（連到引擎） | **模型**自己決定載入 |
 | skill 正本（Claude Code） | `~/.claude/skills/FBF_ENGINE_MCP/SKILL.md`（連到引擎） | **模型**自己決定載入 |
+
+> 設了[共用 skill 庫](#33b-共用-skill-庫一份實體各-harness-都指過去)時，
+> 上面兩個路徑會**指向庫裡那一份**，庫裡再連到引擎正本——層數多一層，規則正本仍只有一份。
 
 `fbf.py install` 裝 OpenCode 那份；**Claude Code 那份用 `fbf.py install-claude-command`**
 （兩個宿主各自掃自己的目錄，指令檔不存在＝那個宿主沒有這個指令）。
@@ -1290,7 +1352,7 @@ tests/                      自動化測試
 ## 10. 測試
 
 ```bash
-# 全部測試（670 項，34 個檔）
+# 全部測試（969 項，57 個檔）
 python -m unittest discover -s tests
 
 # Hygiene 守門（禁寫宿主名稱、絕對路徑、舊正本檔名）
@@ -1299,7 +1361,7 @@ python -m unittest tests.test_package_hygiene -v
 
 > 建議使用 Python 3.10 以上。引擎與測試使用標準函式庫。Windows PowerShell 的預設編碼若不是 UTF-8，請先執行 `$env:PYTHONUTF8 = '1'`，讓測試啟動的子程序也使用 UTF-8。
 >
-> 本版驗證結果：**670 項完整測試全過**；hygiene 守門 **8 項全過**。
+> 本版驗證結果：**969 項完整測試全過**；hygiene 守門 **8 項全過**。
 
 ---
 
@@ -1326,12 +1388,13 @@ python -m unittest tests.test_package_hygiene -v
 
 ## 12. 自上次公開版之後的新增
 
-本節記錄 **2026-11-25 公開版 → 2026-12-24** 之間的新增與修改。
+本節記錄 **2026-11-25 公開版 → 2026-12-25** 之間的新增與修改。
 歷史決策見 `docs/decisions.md`（DEC-011～DEC-022）與 `DEVIATIONS.md`；
 目前行為與回歸驗證以 `fbf_engine/` 和 `tests/` 為準。
 
 | 日期 | 新增／修改 | 詳見 |
 |---|---|---|
+| 12-25 | **共用 skill 庫**：實體只放一份，各 harness（Claude Code／OpenCode／MiniMax Code）的 skill 目錄全部指向它——規則改一次，全部同步生效。`fbf.py skill-library --path <庫>`（`--clear` 拿掉設定）＋ `install`／`install-claude-command` 的 `--skill-library` | §3.3b |
 | 12-24 | **待人測（`execution_kind=manual`）**：需要真實資源的驗收不進開發流程——不要求交結果、不計入總判、agent 交的 PASS 會被忽略；人測清單＋`fbf.py manual list/resolve` | §4.14b |
 | 11-26 | **工作指示（WI）**：跨工單累積的經驗，派工時帶進提示詞（最多 3 條；THINKER 設計棒不帶，避免污染思路） | §4.7 |
 | 11-26 | **工單大小看失敗成本**：單張施工時間原則 30 分鐘（988 頁型錄實測：81.9% token／182 分鐘） | §4.7 |

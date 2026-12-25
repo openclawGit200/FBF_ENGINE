@@ -4143,3 +4143,104 @@ live 正本（2026-12-17 07:3x）：
 - agent 若把需要真實資源的條款**誤寫成必驗 check**，正規出路是
   重工支線（`rework_type=驗收錯`）把它改成待人測——引擎允許這條路。
 - 引擎**只改規則與呈現層**，沒有動任何 live 正本資料。
+
+---
+
+## DEC-054 — 共用 skill 庫：一份實體，各 harness 都指過去（2026-12-25）
+
+**狀態**　ACTIVE（已實作於工作區 `20261225a`）
+**來源**　使用者規劃（2026-12-25）：
+「所有 harness 共用同一個 skill 庫」，庫的位置定在
+`~/Documents/預設專案/SKILL/`；先搬引擎自己的 `FBF_ENGINE_MCP`。
+
+### 一、病根
+
+每個 harness 各自在自己的設定目錄放一份 skill 註冊：
+
+- `~/.claude/skills/FBF_ENGINE_MCP/`
+- `~/.config/opencode/skills/FBF_ENGINE_MCP/`
+- `~/.minimax/skills/`（MiniMax Code）
+
+裡面是指向引擎正本的連結。**看起來各有一份，實際是散落各處的捷徑森林**：
+想找「我的 skill 在哪」得翻三個目錄；每次重裝都在三處各留一份備份檔
+（實測：`SKILL.md.bak-*` 累積了三份）；harness 越多，越容易各自指向不同的地方。
+
+### 二、裁決
+
+實體只放在 `<庫>/<skill id>/` 一處，各 harness 的 skill 目錄**指向那一份**。
+
+```
+<庫>/FBF_ENGINE_MCP/SKILL.md          → <引擎>/SKILL.md
+<庫>/FBF_ENGINE_MCP/README.md         → <引擎>/README.md
+<庫>/FBF_ENGINE_MCP/工作流正本.md       → <引擎>/spec/FBF ENGINE工作流.md
+~/.claude/skills/FBF_ENGINE_MCP        → <庫>/FBF_ENGINE_MCP
+~/.config/opencode/skills/FBF_ENGINE_MCP → <庫>/FBF_ENGINE_MCP
+~/.minimax/skills/FBF_ENGINE_MCP       → <庫>/FBF_ENGINE_MCP
+```
+
+**庫裡放連結、不複製一份**——複製會分叉（規則改了只有一份跟得上）。
+**規則正本永遠只有一份**（引擎裡那個），規則改一次，所有 harness 同步生效。
+
+### 三、機制
+
+| 項目 | 做法 |
+|---|---|
+| 庫路徑來源 | 環境變數 `FBF_SKILL_LIBRARY` **>** 設定檔 `~/.config/fbf-engine/settings.json` **>** 沒有 |
+| 指令 | `fbf.py skill-library --path <庫>`／`--clear`／不帶參數＝看現況 |
+| 附帶旗標 | `fbf.py install`／`install-claude-command` 都接受 `--skill-library <庫>` |
+| 冪等 | 重跑同一個指令 → 「已經指向共用庫」，不寫檔、不備份、不留垃圾 |
+
+### 四、守則（每條都有測試）
+
+1. **沒有設定就沒有改變**——`ensure_skill(..., library="")` 走原本的散落行為，
+   預設不是例外。
+2. 原本是散落的實體資料夾 → **先改名備份**（`.bak-<時間戳>`）再換成指向庫的連結。
+3. 使用者自己放的實體檔 → 不動（只回報）。
+4. 設定檔寫入前先備份。
+5. 共用庫由**呼叫端**決定（CLI 傳進來），函式自己不偷偷去讀設定 → 行為可預測、也可測。
+
+### 五、邊界
+
+- **這個庫只放引擎自己的 skill**（`FBF_ENGINE_MCP`）。
+  其他第三方 skill（`~/.agents/skills/` 那一整池，有自己的更新機制與 `.skill-lock.json` 版本鎖）
+  **不動**——搬進來會跟原本的更新機制打架。
+- 共用庫在本機；`--host-root`（替別台主機產生設定）那條路徑仍用原本的散落方式。
+- 這是**安裝層**的改動，不動任何工作流規則、資料庫結構或 live 正本資料。
+
+### 六、驗證
+
+- 新增 `tests/test_skill_library.py`（**16 項**）：路徑來源／備份／冪等／
+  連結不是複製／實體檔不動／散落資料夾先備份／兩個 harness 都指向庫／
+  沒給庫時沿用舊行為。
+- 全套 `pytest`：**953 → 969 passed**（16 subtests）。
+- 實機驗證：`fbf.py skill-library --path "~/Documents/預設專案/SKILL"`
+  → 三個 harness 的 skill 目錄全部改指向庫；重跑顯示「已經指向共用庫」；
+  `fbf.py install` 與 `install-claude-command` 走同一條路徑，
+  `~/.config/opencode/opencode.json` 重跑前後**無差異**。
+
+### 七、補：第三方 skill 池也收進同一個庫（2026-12-25 追加）
+
+使用者補充「這電腦上還有 opencode」。查證後發現兩個事實：
+
+1. **OpenCode 的 skill 掃描位置有三個**（[官方文件](https://opencode.ai/docs/skills/)）：
+   `~/.config/opencode/skills`（全域）、`~/.claude/skills` 與 `~/.agents/skills`（相容）、
+   專案層 `.opencode/skills`／`.claude/skills`／`.agents/skills`。
+   實機日誌也證實：OpenCode 的檔案監看器會訂閱這幾個目錄。
+2. **第三方那一整池 skill（128 個實體）本來就在 `~/.agents/skills`**，
+   而且那是 OpenCode 與 MiniMax Code 的相容來源 → 它才是「共用」的真正瓶頸。
+
+**裁決**：把 `~/.agents/skills` 的實體搬進共用庫，`~/.agents/skills` 改成**指向共用庫的連結**。
+各 harness 原本就指著 `~/.agents/skills/<名稱>`（相對連結）→ 一行都不用改，
+實體全部集中到庫裡，技能商店（`oc-skills`／`skillhub`）的安裝／升級也寫進同一個根。
+
+驗證：
+
+- `~/.agents/skills` → `<庫>`（連結），128 個 skill 搬完後逐一可讀。
+- 技能商店的狀態檔 `~/.agents/.skill-lock.json` **記的是相對路徑**（`skillPath`），
+  沒有家目錄路徑 → 整池搬走不會讓它對不上（它本來就記在 `~/.agents/` 沒搬）。
+- OpenCode 日誌：`watcher subscribe path=<共用庫>`
+  → **OpenCode 直接訂閱共用庫**，不再經過中間層。
+- 舊版 OpenCode 的全域目錄 `~/.opencode/skills` 也納入 harness 清單（原本漏掉）。
+
+**不動的**：`caveman`、`ponytail` 在 MiniMax Code／Claude Code 裡是 harness 自己那份
+（內容與技能商店版本不同），維持原樣、沒有覆蓋。
