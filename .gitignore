@@ -29,3 +29,8 @@ opencode.json
 .env.*
 *.log
 .venv/
+
+# 覆蓋率量測產物（測量用，不進版控）
+.coverage
+# nanolize 執行期狀態（官方要求不進版控）
+.nanolize/

@@ -217,11 +217,9 @@ def start_new_project(conn: sqlite3.Connection, actor: str = "human",
         for stage, op in ((workflow.STAGE_POST_CLOSE, "post_close.cancel"),
                           (workflow.STAGE_PROJECT_REVIEW, "project_review.cancel")):
             for r in conn.execute(
-                    "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
+                    store.SQL_TASK_IDS_OPEN_BY_STAGE,
                     (stage,)).fetchall():
-                conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                    (store.now(), r["id"]))
+                store.cancel_task(conn, r["id"])
                 store.journal(conn, op, r["id"], actor=actor,
                               detail={"reason": "專案重新開案", "project_code": new_code})
                 stale.append(r["id"])
@@ -521,8 +519,7 @@ def owner_session_for(conn: sqlite3.Connection, kind: str, target_id: str,
             return row["assigned_session"]
     # **沒有同角色的前棒** → 退回「同一棒」的舊規則。
     row = conn.execute(
-        "SELECT assigned_session FROM tasks WHERE %s = ? AND stage = ?"
-        " ORDER BY created_at DESC, id DESC LIMIT 1" % column,
+        store.SQL_TASK_LAST_ASSIGNED_BY_COLUMN % column,
         (target_id, stage)).fetchone()
     return (row["assigned_session"] or "") if row else ""
 
@@ -751,7 +748,7 @@ class Coordinator:
         cancelled = 0
         with store.tx(self.conn):
             row = self.conn.execute(
-                "SELECT * FROM roles WHERE role = ? AND short_name = ?",
+                store.SQL_ROLE_BY_ROLE_AND_NAME,
                 (role, short_name)).fetchone()
             if row is None:
                 return {"ok": False, "code": "ROLE-SLOT-NOT-FOUND",
@@ -763,19 +760,14 @@ class Coordinator:
                 (store.now(), role, short_name))
             dropped = 0
             if previous:
-                cur = self.conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', updated_at = ?"
-                    " WHERE assigned_session = ? AND status = 'open'",
-                    (store.now(), previous))
-                cancelled = cur.rowcount
+                cancelled = store.cancel_tasks_of_session(self.conn, previous)
                 # **沒送出去的派工也要清**（與 `_rebind_by_title` 同一條路）：
                 # 收件人是已死的 session → 送不出去，只會每 30 秒重查一次、
                 # 一直累積 `unknown`，還可能誤把工單標成待人處理。
                 # 喚醒類的 outbox **查不到對應 task** → 不會被「task 已關閉」
                 # 那條孤兒檢查撿到 → 只能在這裡清。
                 dropped = self.conn.execute(
-                    "UPDATE outbox SET status = ?, last_error = ?, updated_at = ?"
-                    " WHERE recipient_session = ? AND status IN (?,?,?)",
+                    store.SQL_OUTBOX_FAIL_BY_SESSION,
                     (OUT_FAILED, "session 已釋放，遺留派工", store.now(), previous,
                      OUT_QUEUED, OUT_UNKNOWN, OUT_SENDING)).rowcount
             store.journal(self.conn, "role.release", "%s/%s" % (role, short_name),
@@ -817,7 +809,7 @@ class Coordinator:
             last_activity = ""
             if session_id:
                 last_activity = self.conn.execute(
-                    "SELECT MAX(ts) AS ts FROM journal WHERE session_id = ?",
+                    store.SQL_JOURNAL_LAST_TS,
                     (session_id,)).fetchone()["ts"] or ""
             idle_hours = _idle_hours(last_activity)
             out.append({
@@ -860,7 +852,7 @@ class Coordinator:
                     "message": "要寫原因：人要知道為什麼要釋放這個席位"}
         with store.tx(self.conn):
             seat = self.conn.execute(
-                "SELECT * FROM roles WHERE role = ? AND short_name = ?",
+                store.SQL_ROLE_BY_ROLE_AND_NAME,
                 (role, short_name)).fetchone()
             if seat is None:
                 return {"ok": False, "code": "ROLE-SLOT-NOT-FOUND",
@@ -935,7 +927,7 @@ class Coordinator:
         的回覆 → 這段問題自己帶著「同意 SR-001」也不會被誤判成同意 ✓。
         """
         holder = self.conn.execute(
-            "SELECT session_id FROM roles WHERE role = ? AND short_name = ?",
+            store.SQL_ROLE_SESSION_BY_ROLE_AND_NAME,
             (req["role"], req["short_name"])).fetchone()
         holder_id = (holder["session_id"] if holder else "") or "（查不到）"
         return (
@@ -1070,7 +1062,7 @@ class Coordinator:
 
     def _current_milestone(self) -> Optional[Dict[str, Any]]:
         row = self.conn.execute(
-            "SELECT * FROM milestones WHERE state <> 'done' ORDER BY seq LIMIT 1").fetchone()
+            store.SQL_MILESTONE_NEXT).fetchone()
         return dict(row) if row else None
 
     # ------------------------------------------------------------ 席位對位
@@ -1204,7 +1196,7 @@ class Coordinator:
             # 已經綁到別的角色 → 不改綁，但**把 tab 標題補成新格式**
             #（帶專案名），這樣宿主重啟後才有專案段的證據可對位。
             existing = self.conn.execute(
-                "SELECT * FROM roles WHERE session_id = ?", (handle,)).fetchone()
+                store.SQL_ROLE_BY_SESSION, (handle,)).fetchone()
             if existing:
                 wanted = self._seat_title(existing["role"], existing["short_name"])
                 if wanted != str(row.get("pane_title") or "").strip():
@@ -1270,8 +1262,7 @@ class Coordinator:
 
         bound = 0
         rows = self.conn.execute(
-            "SELECT role, short_name, session_id FROM roles"
-            " WHERE session_id IS NOT NULL AND session_id <> ''").fetchall()
+            store.SQL_ROLES_WITH_SESSION).fetchall()
         project_name = self._project_name().casefold()
         for slot in rows:
             current = slot["session_id"] or ""
@@ -1319,14 +1310,10 @@ class Coordinator:
                 # 舊 session 名下的 open task 不會再有 session 接手（派工照 roles
                 # 的 session 派，新主人是新 session）→ 留著會讓 `_dispatch_pending`
                 # 以為工單已經有人在辦，永遠不再派。作廢它，讓下一趟重派。
-                cancelled = self.conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', updated_at = ?"
-                    " WHERE assigned_session = ? AND status = 'open'",
-                    (store.now(), current)).rowcount
+                cancelled = store.cancel_tasks_of_session(self.conn, current)
                 # 還沒送出的派工同樣作廢（收件人已經不在了，硬送只會累積錯誤）
                 dropped = self.conn.execute(
-                    "UPDATE outbox SET status = ?, last_error = ?, updated_at = ?"
-                    " WHERE recipient_session = ? AND status IN (?,?,?)",
+                    store.SQL_OUTBOX_FAIL_BY_SESSION,
                     (OUT_FAILED, "session 已隨宿主重啟消失", store.now(), current,
                      OUT_QUEUED, OUT_UNKNOWN, OUT_SENDING)).rowcount
                 # 把 still-pending 的派工收件人換成新 handle——否則重試時仍用死 handle。
@@ -1371,8 +1358,7 @@ class Coordinator:
         第一趟只記錄（journal `role.seat_missing`），第二趟仍不見才釋放。
         """
         rows = self.conn.execute(
-            "SELECT role, short_name, session_id FROM roles"
-            " WHERE session_id IS NOT NULL AND session_id <> ''").fetchall()
+            store.SQL_ROLES_WITH_SESSION).fetchall()
         released = 0
         for slot in rows:
             handle = slot["session_id"] or ""
@@ -1389,7 +1375,7 @@ class Coordinator:
                 continue                     # 閒置缺席：不擋流程，留著
             flag = "seat_missing:%s" % handle
             seen = self.conn.execute(
-                "SELECT value FROM counters WHERE name = ?", (flag,)).fetchone()
+                store.SQL_COUNTER_VALUE, (flag,)).fetchone()
             if seen is None or int(seen["value"]) < 1:
                 # **第一次不見 → 只記錄，不釋放**（掃描可能瞬時不完整）。
                 with store.tx(self.conn):
@@ -1480,8 +1466,7 @@ class Coordinator:
         """
         column = "work_id" if kind == "work" else "issue_id"
         row = self.conn.execute(
-            "SELECT assigned_session FROM tasks WHERE %s = ? AND stage = ?"
-            " ORDER BY created_at DESC, id DESC LIMIT 1" % column,
+            store.SQL_TASK_LAST_ASSIGNED_BY_COLUMN % column,
             (target_id, stage)).fetchone()
         return (row["assigned_session"] or "") if row else ""
 
@@ -1566,13 +1551,8 @@ class Coordinator:
         flag = "owner_lock_journaled:%s:%s:%s:%s" % (kind, target_id, stage, state)
         with store.tx(self.conn):
             if state == "owner_busy":
-                seen = self.conn.execute(
-                    "SELECT COUNT(*) AS n FROM counters WHERE name = ?",
-                    (flag,)).fetchone()["n"]
-                if seen:
+                if not store.counter_mark_once(self.conn, flag):
                     return
-                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
-                                  " ON CONFLICT(name) DO NOTHING", (flag,))
             store.journal(self.conn, op, target_id, session_id=owner,
                           detail={"kind": kind, "stage": stage, "owner_session": owner,
                                   "state": state})
@@ -1607,7 +1587,7 @@ class Coordinator:
         if presence != hostterm.UNKNOWN:
             return presence
         row = self.conn.execute(
-            "SELECT agent FROM roles WHERE session_id = ?", (session_id,)).fetchone()
+            store.SQL_ROLE_AGENT_BY_SESSION, (session_id,)).fetchone()
         agent = ((row["agent"] if row else "") or "").strip().lower()
         if agent == "opencode":
             return platform.presence_of(self.endpoint, session_id, self.binary)
@@ -1635,8 +1615,7 @@ class Coordinator:
         if not role or not session_id:
             return False
         inflight = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM tasks WHERE assigned_session = ?"
-            " AND status = 'open' AND stage <> ?", (session_id, workflow.STAGE_CAPACITY)
+            store.SQL_TASK_COUNT_OPEN_BY_ASSIGNEE, (session_id, workflow.STAGE_CAPACITY)
         ).fetchone()["n"]
         if inflight:
             return False
@@ -1767,7 +1746,7 @@ class Coordinator:
         # 全都走這裡。掛在別處就會漏掉某條路。
         with store.tx(self.conn):
             requirement = self.conn.execute(
-                "SELECT * FROM requirements WHERE id = ?", (requirement_id,)).fetchone()
+                store.SQL_REQUIREMENT_BY_ID, (requirement_id,)).fetchone()
             if requirement is None:
                 raise ValueError("找不到需求 %s" % requirement_id)
             if not requirement["confirmed_at"]:
@@ -1964,12 +1943,10 @@ class Coordinator:
         cancelled: List[str] = []
         with store.tx(self.conn):
             stale = [r["id"] for r in self.conn.execute(
-                "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
+                store.SQL_TASK_IDS_OPEN_BY_STAGE,
                 (workflow.STAGE_PROJECT_REVIEW,)).fetchall()]
             for task_id in stale:
-                self.conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                    (store.now(), task_id))
+                store.cancel_task(self.conn, task_id)
                 store.journal(self.conn, "project_review.cancel", task_id,
                               actor="engine",
                               detail={"reason": "專案有了新工單 %s" % work_id,
@@ -1987,11 +1964,11 @@ class Coordinator:
             # 現在有新工單 → 前提不成立（跟上面收掉檢視單是同一個理由）。
             # 人既然用「開新工單」表達了新的局面 → 舊的裁決問題交給下一輪審視重問。
             row = self.conn.execute(
-                "SELECT state FROM project_reviews WHERE id = ?",
+                store.SQL_PROJECT_REVIEW_STATE_BY_ID,
                 (project.review_id(self.conn),)).fetchone()
             if row is not None and row["state"] == workflow.PR_AWAITING:
                 self.conn.execute(
-                    "UPDATE project_reviews SET state = ?, updated_at = ? WHERE id = ?",
+                    store.SQL_PROJECT_REVIEW_SET_STATE,
                     (workflow.PR_REOPENED, store.now(), project.review_id(self.conn)))
                 store.journal(self.conn, "project_review.reopen", project.review_id(self.conn),
                               actor="engine",
@@ -2004,12 +1981,10 @@ class Coordinator:
         cancelled: List[str] = []
         with store.tx(self.conn):
             for row in self.conn.execute(
-                    "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
+                    store.SQL_TASK_IDS_OPEN_BY_STAGE,
                     (workflow.STAGE_PROJECT_REVIEW,)).fetchall():
                 task_id = row["id"]
-                self.conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                    (store.now(), task_id))
+                store.cancel_task(self.conn, task_id)
                 store.journal(self.conn, "project_review.cancel", task_id, actor="engine",
                               detail={"reason": reason, "stage": workflow.STAGE_PROJECT_REVIEW})
                 cancelled.append(task_id)
@@ -2045,8 +2020,7 @@ class Coordinator:
             raise ValueError("必須指定取代它的新工單（replacement_work_ids）")
 
         with store.tx(self.conn):
-            work = self.conn.execute(
-                "SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
+            work = store.fetch_work(self.conn, work_id)
             if work is None:
                 raise ValueError("找不到工單 %s" % work_id)
             if work["state"] == workflow.CLOSED:
@@ -2063,8 +2037,7 @@ class Coordinator:
             for rid in replacements:
                 if rid == work_id:
                     raise ValueError("工單不能取代自己")
-                row = self.conn.execute(
-                    "SELECT * FROM works WHERE id = ?", (rid,)).fetchone()
+                row = store.fetch_work(self.conn, rid)
                 if row is None:
                     raise ValueError("找不到取代者工單 %s" % rid)
                 if row["state"] == workflow.CLOSED:
@@ -2072,10 +2045,7 @@ class Coordinator:
                 if row["superseded_by"]:
                     raise ValueError("取代者 %s 本身已被取代——取代鏈只留一層" % rid)
 
-            cancelled = self.conn.execute(
-                "UPDATE tasks SET status = 'cancelled', updated_at = ?"
-                " WHERE work_id = ? AND status = 'open'",
-                (store.now(), work_id)).rowcount
+            cancelled = store.cancel_tasks_of_work(self.conn, work_id)
             self.conn.execute(
                 "UPDATE works SET superseded_by = ?, supersede_reason = ?,"
                 " updated_at = ? WHERE id = ?",
@@ -2144,7 +2114,7 @@ class Coordinator:
                     "message": "角色、簡稱、session id 都要有"}
         with store.tx(self.conn):
             row = self.conn.execute(
-                "SELECT * FROM roles WHERE role = ? AND short_name = ?",
+                store.SQL_ROLE_BY_ROLE_AND_NAME,
                 (role, short_name)).fetchone()
             if row is None:
                 return {"ok": False, "code": "ROLE-SLOT-NOT-FOUND",
@@ -2219,7 +2189,7 @@ class Coordinator:
         → 所以引擎的責任是**把這件事講清楚**，讓 session 裡的 agent 轉告人。
         """
         row = self.conn.execute(
-            "SELECT engine_version FROM roles WHERE session_id = ?",
+            store.SQL_ROLE_ENGINE_VERSION_BY_SESSION,
             (session_id,)).fetchone()
         if row is None:
             # 還沒認領席位 → 用「未知」而不是「舊版」（它可能根本沒連上）。
@@ -2265,7 +2235,7 @@ class Coordinator:
         if not session_id:
             return
         row = self.conn.execute(
-            "SELECT engine_version FROM roles WHERE session_id = ?",
+            store.SQL_ROLE_ENGINE_VERSION_BY_SESSION,
             (session_id,)).fetchone()
         if row is None:
             return
@@ -2478,7 +2448,7 @@ class Coordinator:
         # → 收掉它（跟 `_cancel_stale_project_review` 同一個道理），
         # 段末對照做完後 `_maybe_review_project` 會重新派。
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM milestones WHERE state = ?",
+                store.SQL_MILESTONE_COUNT_BY_STATE,
                 (workflow.MS_REVIEWING,)).fetchone()["n"]:
             self._cancel_project_review_task(
                 "還有里程碑在段末對照中 → 專案結案判定的前提不成立")
@@ -2565,7 +2535,7 @@ class Coordinator:
                 return
             with store.tx(self.conn):
                 self.conn.execute(
-                    "UPDATE submissions SET status = ?, gaps = ?, updated_at = ? WHERE id = ?",
+                    store.SQL_SUBMISSION_SET_STATUS,
                     (SUB_UNVERIFIED,
                      json.dumps([receipt.get("reason") or "receipt.unverified"]),
                      store.now(), submission["id"]))
@@ -2590,12 +2560,11 @@ class Coordinator:
             if not self._lease_ok():
                 report["errors"].append("lease-lost")
                 return
-            row = self.conn.execute("SELECT * FROM submissions WHERE id = ?",
+            row = self.conn.execute(store.SQL_SUBMISSION_BY_ID,
                                     (submission["id"],)).fetchone()
             if row is None or row["status"] != submission["status"]:
                 return  # 別的 tick 已經處理過
-            task = self.conn.execute("SELECT * FROM tasks WHERE id = ?",
-                                     (submission["task_id"],)).fetchone()
+            task = store.fetch_task(self.conn, submission["task_id"])
             if task is None or task["status"] != "open":
                 self._mark_submission(submission["id"], SUB_STALE, ["task.not_open"])
                 report["stale"].append(submission["id"])
@@ -2617,12 +2586,9 @@ class Coordinator:
         跟清停等人時重置的那個名字一致。
         """
         name = "receipt_expires:%s" % target_id
-        self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 0) "
-                          "ON CONFLICT(name) DO NOTHING", (name,))
-        self.conn.execute("UPDATE counters SET value = value + 1 WHERE name = ?", (name,))
-        row = self.conn.execute("SELECT value FROM counters WHERE name = ?",
-                                (name,)).fetchone()
-        return int(row["value"]) if row else 0
+        self.conn.execute(store.SQL_COUNTER_INSERT_ZERO, (name,))
+        self.conn.execute(store.SQL_COUNTER_INCREMENT, (name,))
+        return store.counter_value(self.conn, name)
 
     def _receipt_timeout(self, submission: Dict[str, Any],
                          receipt: Dict[str, Any], scan_id: str,
@@ -2660,14 +2626,10 @@ class Coordinator:
             # **停等人**：這張單在等人裁決，不是「忘了回應」。
             if is_issue:
                 self.conn.execute(
-                    "UPDATE issues SET awaiting_human = 1, awaiting_reason = ?,"
-                    " updated_at = ? WHERE id = ?",
+                    store.SQL_ISSUE_SET_AWAITING,
                     ("receipt_timeout", store.now(), submission["issue_id"]))
             else:
-                self.conn.execute(
-                    "UPDATE works SET awaiting_human = 1, awaiting_reason = ?,"
-                    " updated_at = ? WHERE id = ?",
-                    ("receipt_timeout", store.now(), submission["work_id"]))
+                store.mark_work_awaiting(self.conn, submission["work_id"], "receipt_timeout")
             report["awaiting"].append({"target": target_id,
                                        "reason": "receipt_timeout",
                                        "receipts": count,
@@ -2784,8 +2746,7 @@ class Coordinator:
             # 所以用 mark stale 標記，讓下一棒重讀正本後再做）。
             raise _StaleSubmission("works version mismatch at apply time")
 
-        self.conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
-                          (store.now(), task["id"]))
+        store.mark_task_done(self.conn, task["id"])
         self._mark_submission(submission["id"], SUB_APPLIED, [])
 
         receipt_id = ""
@@ -2807,9 +2768,7 @@ class Coordinator:
         # rework_build、計數卻仍是 3，下一次到期即卡死）。推進就清零，讓每棒
         # 都有 `max_receipt_expires` 次補齊機會，而不是被上一棒吃掉。
         if target and target != workflow.CLOSED:
-            self.conn.execute(
-                "UPDATE counters SET value = 0 WHERE name = ?",
-                ("receipt_expires:%s" % work["id"],))
+            store.counter_reset(self.conn, "receipt_expires:%s" % work["id"])
 
         # 先保留下一棒的狀態，席位尚未認領時由後續 tick 補派。
         if target and target != workflow.CLOSED:
@@ -2910,8 +2869,7 @@ class Coordinator:
             report["stale"].append(submission["id"])
             return
 
-        self.conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
-                          (store.now(), task["id"]))
+        store.mark_task_done(self.conn, task["id"])
         self._mark_submission(submission["id"], SUB_APPLIED, [])
         store.record_decision(self.conn, scan_id, "applied", target_id=issue["id"],
                               from_state=issue["state"], to_state=target,
@@ -2927,9 +2885,7 @@ class Coordinator:
         else:
             # 向前推進（不是退回）＝換新一棒 → 重置回執重試配額。
             # 退回是同一棒內的重試，保留原配額；推進才給全新機會。
-            self.conn.execute(
-                "UPDATE counters SET value = 0 WHERE name = ?",
-                ("receipt_expires:%s" % issue["id"],))
+            store.counter_reset(self.conn, "receipt_expires:%s" % issue["id"])
         # 其他轉態的下一棒由 `_dispatch_issues` 派（同一趟 tick 就會派）。
 
     def _check_issue_stage(self, issue: Dict[str, Any],
@@ -3013,8 +2969,7 @@ class Coordinator:
         if new_count >= max_return:
             with store.tx(self.conn):
                 self.conn.execute(
-                    "UPDATE issues SET awaiting_human = 1, awaiting_reason = ?,"
-                    " updated_at = ? WHERE id = ?",
+                    store.SQL_ISSUE_SET_AWAITING,
                     ("issue_return_limit", store.now(), issue["id"]))
                 store.record_decision(self.conn, scan_id, "issue.awaiting_human",
                                       target_id=issue["id"],
@@ -3077,9 +3032,7 @@ class Coordinator:
         with store.tx(self.conn):
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             self.conn.execute(
-                "INSERT INTO tasks(id, work_id, issue_id, milestone_id, stage,"
-                " assigned_session, assigned_role, status, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?, 'open', ?, ?)",
+                store.SQL_TASK_INSERT,
                 (task_id, None, issue_id, None, state, session_id, assigned_role,
                  store.now(), store.now()))
             issue = workflow.load_issue(self.conn, issue_id) or issue
@@ -3182,7 +3135,7 @@ class Coordinator:
         for row in rows:
             issue = dict(row)
             if self.conn.execute(
-                    "SELECT COUNT(*) AS n FROM tasks WHERE issue_id = ? AND status = 'open'",
+                    store.SQL_TASK_COUNT_OPEN_BY_ISSUE,
                     (issue["id"],)).fetchone()["n"]:
                 continue
             state = issue["state"]
@@ -3254,12 +3207,11 @@ class Coordinator:
                     "reason_detail": "message %s 已被任務 %s 的回執用過"
                                       % (message_id, existing["task_id"])}
 
-        task = self.conn.execute("SELECT * FROM tasks WHERE id = ?",
-                                 (submission["task_id"],)).fetchone()
+        task = store.fetch_task(self.conn, submission["task_id"])
         if task is None:
             return None
         role_row = self.conn.execute(
-            "SELECT * FROM roles WHERE session_id = ?", (submission["session_id"],)).fetchone()
+            store.SQL_ROLE_BY_SESSION, (submission["session_id"],)).fetchone()
         agent = (role_row["agent"] if role_row else "opencode") or "opencode"
         # 路由跟派工同一套規則：看 handle 前綴，不看 roles.agent
         # （THINKER 席位 agent 欄記 opencode、實際卻是 host 終端裡的 Claude——
@@ -3326,7 +3278,7 @@ class Coordinator:
         """
         work_id = submission.get("work_id")
         if work_id:
-            row = self.conn.execute("SELECT version FROM works WHERE id = ?",
+            row = self.conn.execute(store.SQL_WORK_VERSION_BY_ID,
                                     (work_id,)).fetchone()
             if row is not None:
                 store.bump_version(self.conn, "works", work_id, int(row["version"]))
@@ -3353,7 +3305,7 @@ class Coordinator:
                          gaps: List[str],
                          details: Optional[List[Dict[str, Any]]] = None) -> None:
         self.conn.execute(
-            "UPDATE submissions SET status = ?, gaps = ?, updated_at = ? WHERE id = ?",
+            store.SQL_SUBMISSION_SET_STATUS,
             (status, json.dumps(gaps, ensure_ascii=False), store.now(), submission_id))
         if status == SUB_REJECTED:
             # **每一次退件都留下 LOG**（使用者規則 2026-11-24）：
@@ -3387,7 +3339,7 @@ class Coordinator:
         - **為了哪個欄位退件** → `fields`（逐欄位解說裡的欄位名）。
         - **退的是誰的件** → `session_id` ＋ `role` ＋ `short_name`。
         """
-        row = self.conn.execute("SELECT * FROM submissions WHERE id = ?",
+        row = self.conn.execute(store.SQL_SUBMISSION_BY_ID,
                                 (submission_id,)).fetchone()
         if row is None:
             return
@@ -3511,8 +3463,7 @@ class Coordinator:
         `detail` 是引擎實際擋下的原因（例：message X 已被提交 S-000016 用過）
         ——**要帶給角色**，否則它只知道「換一個 id」卻不知道原來那個撞到誰。
         """
-        task = self.conn.execute("SELECT * FROM tasks WHERE id = ?",
-                                 (submission["task_id"],)).fetchone()
+        task = store.fetch_task(self.conn, submission["task_id"])
         if task is None:
             return
         kind, target_id, _state = self._target_of(submission)
@@ -3585,12 +3536,7 @@ class Coordinator:
                    % (label, target_id, state, what, count, target_id))
         flag = "awaiting_notified:%s:%s:%s" % (kind, target_id, state)
         with store.tx(self.conn):
-            seen = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM counters WHERE name = ?",
-                (flag,)).fetchone()["n"]
-            if not seen:
-                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
-                                  " ON CONFLICT(name) DO NOTHING", (flag,))
+            if store.counter_mark_once(self.conn, flag):
                 store.journal(self.conn, "%s.awaiting_human" % kind, target_id,
                               detail={"kind": kind, "state": state,
                                       "reason_code": reason_code,
@@ -3608,8 +3554,7 @@ class Coordinator:
         state = task["stage"] or ""
         with store.tx(self.conn):
             self.conn.execute(
-                "UPDATE %s SET awaiting_human = 1, awaiting_reason = ?,"
-                " updated_at = ? WHERE id = ?" % table,
+                store.SQL_WORK_SET_TABLE_AWAITING % table,
                 ("stalled_limit", store.now(), target_id))
         self._notify_awaiting_human(kind, target_id, state, "stalled_limit",
                                      streak, report, what="被逾時收掉")
@@ -3638,8 +3583,7 @@ class Coordinator:
         if count > MAX_STAGE_REJECTIONS:
             with store.tx(self.conn):
                 self.conn.execute(
-                    "UPDATE %s SET awaiting_human = 1, awaiting_reason = ?,"
-                    " updated_at = ? WHERE id = ?"
+                    store.SQL_WORK_SET_TABLE_AWAITING
                     % ("works" if is_work else "issues"),
                     ("submit_rejected", store.now(), target_id))
                 # **收掉那一棒 → 釋放席位**（2026-12-14 DEC-033）。
@@ -3655,9 +3599,7 @@ class Coordinator:
                 # **收掉不會丟失工作**：那一棒交過的內容都在正本與 rejection_log，
                 # 人裁決之後引擎會**重新派同一棒**（版本 +1，角色重讀正本再交）。
                 if task is not None and task["id"]:
-                    self.conn.execute(
-                        "UPDATE tasks SET status = 'cancelled', updated_at = ?"
-                        " WHERE id = ?", (store.now(), task["id"]))
+                    store.cancel_task(self.conn, task["id"])
                     store.journal(self.conn, "task.awaiting_decision", task["id"],
                                   session_id=task["assigned_session"],
                                   detail={"kind": kind, "target_id": target_id,
@@ -3679,9 +3621,7 @@ class Coordinator:
 
         # 舊的那一棒收掉（角色改交新的 task）
         with store.tx(self.conn):
-            self.conn.execute(
-                "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                (store.now(), task["id"]))
+            store.cancel_task(self.conn, task["id"])
 
         note = self._rejection_note(gaps, kind, detail if is_work else "", details)
         if is_work:
@@ -3898,7 +3838,7 @@ class Coordinator:
         人跑 `requirement confirm` 就是同意 → 這段結束。
         """
         row = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM requirements WHERE confirmed_at IS NOT NULL"
+            store.SQL_REQUIREMENT_COUNT_CONFIRMED
         ).fetchone()
         return int(row["n"]) == 0
 
@@ -3914,17 +3854,15 @@ class Coordinator:
             # 人類已確認 → 收掉還開著的 grill task（同意就是這段的完成訊號）
             with store.tx(self.conn):
                 open_ids = [r["id"] for r in self.conn.execute(
-                    "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
+                    store.SQL_TASK_IDS_OPEN_BY_STAGE,
                     (workflow.STAGE_GRILL,)).fetchall()]
                 for task_id in open_ids:
-                    self.conn.execute(
-                        "UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
-                        (store.now(), task_id))
+                    store.mark_task_done(self.conn, task_id)
                     store.journal(self.conn, "grill.close", task_id,
                                   detail={"reason": "requirement.confirmed"})
             return
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
                 (workflow.STAGE_GRILL,)).fetchone()["n"]:
             return
         assigned = self._pick_free_session("PLANNER")
@@ -3933,9 +3871,7 @@ class Coordinator:
         with store.tx(self.conn):
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             self.conn.execute(
-                "INSERT INTO tasks(id, work_id, issue_id, milestone_id, stage,"
-                " assigned_session, assigned_role, status, created_at, updated_at)"
-                " VALUES (?,?,NULL,NULL,?,?,?, 'open', ?, ?)",
+                store.SQL_TASK_INSERT_WORK_ONLY,
                 (task_id, None, workflow.STAGE_GRILL,
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
             text = prompts.render_grill_prompt(task_id, self.root)
@@ -3955,14 +3891,14 @@ class Coordinator:
         - PLANNER 席位沒綁 session → 等下一輪。
         """
         confirmed = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM requirements WHERE confirmed_at IS NOT NULL"
+            store.SQL_REQUIREMENT_COUNT_CONFIRMED
         ).fetchone()["n"]
         if not confirmed:
             return
         if not self._undecomposed_requirements():
             return
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
                 (workflow.STAGE_DECOMPOSE,)).fetchone()["n"]:
             return
         assigned = self._pick_free_session("PLANNER")
@@ -3971,9 +3907,7 @@ class Coordinator:
         with store.tx(self.conn):
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             self.conn.execute(
-                "INSERT INTO tasks(id, work_id, issue_id, milestone_id, stage,"
-                " assigned_session, assigned_role, status, created_at, updated_at)"
-                " VALUES (?,?,NULL,NULL,?,?,?, 'open', ?, ?)",
+                store.SQL_TASK_INSERT_WORK_ONLY,
                 (task_id, None, workflow.STAGE_DECOMPOSE,
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
             text = prompts.render_decompose_prompt(task_id, self.root)
@@ -4052,9 +3986,7 @@ class Coordinator:
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             advisory_id = store.next_id(self.conn, "capacity_advisories", "CA", 3)
             self.conn.execute(
-                "INSERT INTO tasks(id, work_id, issue_id, milestone_id, stage,"
-                " assigned_session, assigned_role, status, created_at, updated_at)"
-                " VALUES (?,?,NULL,NULL,?,?,?, 'open', ?, ?)",
+                store.SQL_TASK_INSERT_WORK_ONLY,
                 (task_id, None, workflow.STAGE_CAPACITY,
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
             self.conn.execute(
@@ -4196,9 +4128,7 @@ class Coordinator:
                 "UPDATE capacity_advisories SET status='answered', decision=?,"
                 " decision_note=?, decided_at=?, updated_at=? WHERE id=?",
                 (decision, str(note or ""), store.now(), store.now(), advisory["id"]))
-            self.conn.execute(
-                "UPDATE tasks SET status='done', updated_at=? WHERE id=?",
-                (store.now(), task_id))
+            store.mark_task_done(self.conn, task_id)
             store.journal(self.conn, "capacity.decision", advisory["id"],
                           session_id=session_id,
                           detail={"decision": decision, "note": str(note or ""),
@@ -4283,8 +4213,7 @@ class Coordinator:
             # 驗收 PASS 但上線即壞，8.5 小時白燒）。
             self._guard_layer_coverage()
             self._guard_milestones_have_works()
-            self.conn.execute("UPDATE tasks SET status='done', updated_at=? WHERE id=?",
-                              (store.now(), task_id))
+            store.mark_task_done(self.conn, task_id)
             store.journal(self.conn, "decompose.close", task_id, session_id=session_id)
 
     def _guard_milestones_have_works(self) -> None:
@@ -4451,9 +4380,7 @@ class Coordinator:
 
         # 2) 有開著的 task，但派工送不到（session 不在角色表 → 換過人或死掉了）
         rows = self.conn.execute(
-            "SELECT t.id AS task_id, t.work_id, t.issue_id, t.stage, t.assigned_session,"
-            "       t.assigned_role, t.created_at"
-            " FROM tasks t WHERE t.status = 'open'").fetchall()
+            store.SQL_TASK_OPEN_ROWS).fetchall()
         for row in rows:
             bound = self.conn.execute(
                 "SELECT session_id FROM roles WHERE role = ? AND session_id IS NOT NULL"
@@ -4675,9 +4602,7 @@ class Coordinator:
         """
         problems: List[Dict[str, Any]] = []
         rows = self.conn.execute(
-            "SELECT t.id AS task_id, t.work_id, t.issue_id, t.stage, t.assigned_session,"
-            "       t.assigned_role, t.created_at FROM tasks t"
-            " WHERE t.status = 'open'").fetchall()
+            store.SQL_TASK_OPEN_ROWS).fetchall()
         for row in rows:
             task_id = row["task_id"]
             count = self._counter_value("wakeups:%s" % task_id)
@@ -4685,8 +4610,7 @@ class Coordinator:
                 continue
             # 這一棒自己已有交件在途 → 角色有在做事，不用問。
             inflight = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM submissions WHERE task_id = ?"
-                " AND status IN (?,?)", (task_id, SUB_PENDING, SUB_UNVERIFIED)
+                store.SQL_SUBMISSION_COUNT_OPEN_BY_TASK, (task_id, SUB_PENDING, SUB_UNVERIFIED)
             ).fetchone()["n"]
             if inflight:
                 continue
@@ -4730,9 +4654,7 @@ class Coordinator:
         → 那些單現在誰都接不到（連鎖），而席位在空轉 → 產能白放。
         """
         seats = self.conn.execute(
-            "SELECT role, session_id FROM roles"
-            " WHERE status = 'active' AND session_id IS NOT NULL"
-            " AND session_id <> ''").fetchall()
+            store.SQL_ROLES_ACTIVE).fetchall()
         idle_roles = [seat["role"] for seat in seats
                       if seat["role"] and seat["session_id"]
                       and self._seat_is_idle(seat["role"], seat["session_id"])]
@@ -4767,8 +4689,7 @@ class Coordinator:
         """
         blocked: List[str] = []
         for row in self.conn.execute(
-                "SELECT id, state, depends_on FROM works WHERE state <> ?"
-                " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0",
+                store.SQL_WORK_LIVE_IDS,
                 (workflow.CLOSED,)).fetchall():
             if self._waiting_predecessors(row["id"], row["depends_on"]):
                 blocked.append(str(row["id"]))
@@ -4780,9 +4701,7 @@ class Coordinator:
         與 `_seat_blocked_problems` 用同一套判準（`_seat_is_idle`）。
         """
         seats = self.conn.execute(
-            "SELECT role, session_id FROM roles"
-            " WHERE status = 'active' AND session_id IS NOT NULL"
-            " AND session_id <> ''").fetchall()
+            store.SQL_ROLES_ACTIVE).fetchall()
         return [seat["role"] for seat in seats
                 if seat["role"] and seat["session_id"]
                 and self._seat_is_idle(seat["role"], seat["session_id"])]
@@ -4887,10 +4806,7 @@ class Coordinator:
         人工放行之後**不會歸零** → 放行完馬上又被同一個門檻絆住。
         所以另外記一個可重置的連續計數：交件成功重置、人工放行重置。
         """
-        row = self.conn.execute(
-            "SELECT value FROM counters WHERE name = ?",
-            ("stall_streak:%s:%s" % (kind, target_id),)).fetchone()
-        return int(row["value"]) if row else 0
+        return store.counter_value(self.conn, "stall_streak:%s:%s" % (kind, target_id))
 
     def _bump_stall_streak(self, kind: str, target_id: str) -> int:
         name = "stall_streak:%s:%s" % (kind, target_id)
@@ -4902,8 +4818,7 @@ class Coordinator:
 
     def _reset_stall_streak(self, kind: str, target_id: str) -> None:
         with store.tx(self.conn):
-            self.conn.execute("UPDATE counters SET value = 0 WHERE name = ?",
-                              ("stall_streak:%s:%s" % (kind, target_id),))
+            store.counter_reset(self.conn, "stall_streak:%s:%s" % (kind, target_id))
 
     def _stalls_since_last_report(self, kind: str, target_id: str) -> Tuple[int, str]:
         """這張單**自上次交件之後**被「逾時收掉重派」了幾次（以及最後一次的時間）。"""
@@ -4980,12 +4895,8 @@ class Coordinator:
         for problem in problems:
             flag = "health:%s:%s:%s" % (problem["code"], problem["kind"], problem["id"])
             with store.tx(self.conn):
-                seen = self.conn.execute(
-                    "SELECT COUNT(*) AS n FROM counters WHERE name = ?", (flag,)).fetchone()["n"]
-                if seen:
+                if not store.counter_mark_once(self.conn, flag):
                     continue
-                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
-                                  " ON CONFLICT(name) DO NOTHING", (flag,))
                 store.journal(self.conn, "health.problem", problem["id"],
                               detail={"code": problem["code"], "kind": problem["kind"],
                                       "message": problem["message"],
@@ -5006,12 +4917,8 @@ class Coordinator:
                        % (target_id, state, role))
         flag = "no_seat_notified:%s:%s:%s" % (kind, target_id, state)
         with store.tx(self.conn):
-            seen = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM counters WHERE name = ?", (flag,)).fetchone()["n"]
-            if seen:
+            if not store.counter_mark_once(self.conn, flag):
                 return
-            self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
-                              " ON CONFLICT(name) DO NOTHING", (flag,))
             store.journal(self.conn, "dispatch.no_seat", target_id,
                           detail={"kind": kind, "state": state, "role": role,
                                   "message": message})
@@ -5020,8 +4927,7 @@ class Coordinator:
     def _milestone_live_works(self, milestone_id: str) -> int:
         """這個里程碑底下**還活著的工單**有幾張（未結案、未被取代）。"""
         row = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?"
-            " AND state <> ? AND COALESCE(superseded_by, '') = ''",
+            store.SQL_WORK_COUNT_LIVE_BY_MILESTONE,
             (milestone_id, workflow.CLOSED)).fetchone()
         return int(row["n"] or 0)
 
@@ -5047,12 +4953,7 @@ class Coordinator:
                    % (work["id"], mine or "（未掛）", current["id"], live))
         flag = "milestone_gate:%s:%s" % (current["id"], work["id"])
         with store.tx(self.conn):
-            seen = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM counters WHERE name = ?",
-                (flag,)).fetchone()["n"]
-            if not seen:
-                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
-                                  " ON CONFLICT(name) DO NOTHING", (flag,))
+            if store.counter_mark_once(self.conn, flag):
                 store.journal(self.conn, "dispatch.milestone_gate", work["id"],
                               detail={"milestone": current["id"],
                                       "work_milestone": mine,
@@ -5079,13 +4980,12 @@ class Coordinator:
         if current is None:
             return problems
         open_work = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE state <> ?"
-            " AND COALESCE(superseded_by, '') = ''",
+            store.SQL_WORK_COUNT_LIVE,
             (workflow.CLOSED,)).fetchone()["n"]
         if not int(open_work or 0):
             return problems
         open_tasks = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").fetchone()["n"]
+            store.SQL_TASK_COUNT_OPEN).fetchone()["n"]
         if int(open_tasks or 0):
             return problems
         if self._milestone_live_works(current["id"]):
@@ -5139,14 +5039,14 @@ class Coordinator:
             if int(declared or 0):
                 continue
             has_work = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?",
+                store.SQL_WORK_COUNT_BY_MILESTONE,
                 (milestone_id,)).fetchone()["n"]
             if int(has_work or 0):
                 continue
             # 這一張單都沒有、也沒宣告需求 → 這一段沒有內容 → 收掉。
             with store.tx(self.conn):
                 self.conn.execute(
-                    "UPDATE milestones SET state = ?, updated_at = ? WHERE id = ?",
+                    store.SQL_MILESTONE_SET_STATE,
                     (workflow.MS_DONE, store.now(), milestone_id))
                 store.journal(self.conn, "milestone.void", milestone_id,
                               detail={"reason": "這一段底下從來沒有任何工單，"
@@ -5171,12 +5071,7 @@ class Coordinator:
         message = ("工單 %s 在 %s 等一等：%s 正在忙，做完才派下一張"
                    % (target_id, state, role or "該角色"))
         with store.tx(self.conn):
-            seen = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM counters WHERE name = ?",
-                (flag,)).fetchone()["n"]
-            if not seen:
-                self.conn.execute("INSERT INTO counters(name, value) VALUES (?, 1)"
-                                  " ON CONFLICT(name) DO NOTHING", (flag,))
+            if store.counter_mark_once(self.conn, flag):
                 store.journal(self.conn, "dispatch.deferred", target_id,
                               detail={"kind": kind, "state": state, "role": role,
                                       "message": message})
@@ -5275,16 +5170,12 @@ class Coordinator:
             "             AND s.status = 'rejected')").fetchall()
         for row in rows:
             with store.tx(self.conn):
-                self.conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                    (store.now(), row["task_id"]))
+                store.cancel_task(self.conn, row["task_id"])
             report["dispatched"].append({"task": row["task_id"],
                                          "note": "healed-rejected"})
 
     def _counter_value(self, name: str) -> int:
-        row = self.conn.execute("SELECT value FROM counters WHERE name = ?",
-                                (name,)).fetchone()
-        return int(row["value"]) if row else 0
+        return store.counter_value(self.conn, name)
 
     def _counter_set(self, name: str, value: int) -> None:
         self.conn.execute("INSERT INTO counters(name, value) VALUES (?, ?)"
@@ -5337,7 +5228,7 @@ class Coordinator:
         if not session_id:
             return {"state": hostact.STATE_UNKNOWN, "at": None, "source": "none"}
         row = self.conn.execute(
-            "SELECT agent FROM roles WHERE session_id = ?", (session_id,)).fetchone()
+            store.SQL_ROLE_AGENT_BY_SESSION, (session_id,)).fetchone()
         agent = (row["agent"] if row else "") or ""
         return hostact.session_activity(
             session_id, agent, endpoint=self.endpoint, binary=self.binary,
@@ -5453,8 +5344,7 @@ class Coordinator:
             task_id = row["task_id"]
             # 這一棒自己已經有提交在途 → 角色有在做事，不用叫
             inflight = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM submissions WHERE task_id = ?"
-                " AND status IN (?,?)", (task_id, SUB_PENDING, SUB_UNVERIFIED)).fetchone()["n"]
+                store.SQL_SUBMISSION_COUNT_OPEN_BY_TASK, (task_id, SUB_PENDING, SUB_UNVERIFIED)).fetchone()["n"]
             if inflight:
                 continue
             count = self._counter_value("wakeups:%s" % task_id)
@@ -5477,8 +5367,7 @@ class Coordinator:
                 continue
             # 這個角色最近有沒有別的動作？（同一個 session 可能在忙別的單）
             role_row = self.conn.execute(
-                "SELECT MAX(s.created_at) AS t FROM submissions s JOIN tasks t2"
-                " ON t2.id = s.task_id WHERE t2.assigned_role = ?",
+                store.SQL_SUBMISSION_LAST_BY_ROLE,
                 (row["assigned_role"] or "",)).fetchone()
             last_activity = max([x for x in [
                 (row["updated_at"] or ""), (row["created_at"] or ""),
@@ -5534,7 +5423,7 @@ class Coordinator:
             version = ""
             if row["work_id"]:
                 wrow = self.conn.execute(
-                    "SELECT version FROM works WHERE id = ?", (row["work_id"],)).fetchone()
+                    store.SQL_WORK_VERSION_BY_ID, (row["work_id"],)).fetchone()
                 version = wrow["version"] if wrow else ""
             message_id = platform.dispatch_message_id(
                 {"id": task_id, "created_at": row["created_at"]}, {"version": version})
@@ -5639,14 +5528,12 @@ class Coordinator:
         if not role or not session_id:
             return False
         inflight = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM tasks WHERE assigned_session = ?"
-            " AND status = 'open' AND stage <> ?", (session_id, workflow.STAGE_CAPACITY)
+            store.SQL_TASK_COUNT_OPEN_BY_ASSIGNEE, (session_id, workflow.STAGE_CAPACITY)
         ).fetchone()["n"]
         if inflight:
             return False
         for row in self.conn.execute(
-                "SELECT id, state, depends_on FROM works WHERE state <> ?"
-                " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0",
+                store.SQL_WORK_LIVE_IDS,
                 (workflow.CLOSED,)).fetchall():
             if self._role_of_work(row["state"]) != role:
                 continue
@@ -5669,13 +5556,13 @@ class Coordinator:
                 # 這張單等這個角色、而且還沒有人做 → 它等一下就有事做。
                 return False
         for row in self.conn.execute(
-                "SELECT id, state FROM issues WHERE state <> ? AND awaiting_human = 0",
+                store.SQL_ISSUE_LIVE_IDS,
                 (workflow.ISSUE_CLOSED,)).fetchall():
             issue_role = (workflow.ISSUE_STATES.get(row["state"]) or {}).get("role") or ""
             if issue_role != role:
                 continue
             taken = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM tasks WHERE issue_id = ? AND status = 'open'",
+                store.SQL_TASK_COUNT_OPEN_BY_ISSUE,
                 (row["id"],)).fetchone()["n"]
             if not taken:
                 return False
@@ -5698,7 +5585,7 @@ class Coordinator:
     def _session_last_activity(self, session_id: str) -> str:
         """這個 session 最近一次有動作的時間（journal／派工／任務）。"""
         row = self.conn.execute(
-            "SELECT MAX(ts) AS ts FROM journal WHERE session_id = ?",
+            store.SQL_JOURNAL_LAST_TS,
             (session_id,)).fetchone()
         stamps = [row["ts"] or ""]
         for sql, params in (
@@ -5836,7 +5723,7 @@ class Coordinator:
             # 只有人能動 → 喚醒只是燒 token（這是「等裁決」不是「停擺」）。
             return
         open_tasks = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").fetchone()["n"]
+            store.SQL_TASK_COUNT_OPEN).fetchone()["n"]
         if int(open_tasks or 0):
             # **有棒開著 → 單棒喚醒機制負責**，這裡不插嘴。
             return
@@ -6082,14 +5969,12 @@ class Coordinator:
                     continue
             # 這一棒自己已經有提交在途 → 它有回應，不算失聯。
             inflight = self.conn.execute(
-                "SELECT COUNT(*) AS n FROM submissions WHERE task_id = ?"
-                " AND status IN (?,?)", (task["id"], SUB_PENDING, SUB_UNVERIFIED)).fetchone()["n"]
+                store.SQL_SUBMISSION_COUNT_OPEN_BY_TASK, (task["id"], SUB_PENDING, SUB_UNVERIFIED)).fetchone()["n"]
             if inflight:
                 continue
             # 這個角色最近一次交件；從沒交過就用最早那一棒的建立時間當起點。
             last = self.conn.execute(
-                "SELECT MAX(s.created_at) AS t FROM submissions s"
-                " JOIN tasks t2 ON t2.id = s.task_id WHERE t2.assigned_role = ?",
+                store.SQL_SUBMISSION_LAST_BY_ROLE,
                 (role,)).fetchone()["t"]
             # **起點取「角色最後一次交件」與「這一棒建立時間」的較晚者。**
             # 只看角色最後一次交件會誤殺**剛派出來**的一棒：
@@ -6130,9 +6015,7 @@ class Coordinator:
             if kind in ("work", "issue"):
                 streak = self._bump_stall_streak(kind, target_id)
             with store.tx(self.conn):
-                self.conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                    (store.now(), task["id"]))
+                store.cancel_task(self.conn, task["id"])
                 store.journal(self.conn, "task.stalled", task["id"],
                               session_id=task["assigned_session"],
                               detail={"role": role, "idle_minutes": minutes,
@@ -6204,14 +6087,11 @@ class Coordinator:
                 continue
             target = workflow.DESIGN if not solutions else workflow.ACCEPTANCE_DESIGN
             with store.tx(self.conn):
-                cancelled = self.conn.execute(
-                    "UPDATE tasks SET status = 'cancelled', updated_at = ?"
-                    " WHERE work_id = ? AND status = 'open'",
-                    (store.now(), work_id)).rowcount
+                cancelled = store.cancel_tasks_of_work(self.conn, work_id)
                 if not solutions:
                     self.conn.execute(
-                        "DELETE FROM solutions WHERE work_id = ?", (work_id,))
-                self.conn.execute("DELETE FROM checks WHERE work_id = ?", (work_id,))
+                        store.SQL_DELETE_SOLUTIONS_BY_WORK, (work_id,))
+                self.conn.execute(store.SQL_DELETE_CHECKS_BY_WORK, (work_id,))
                 self.conn.execute(
                     "UPDATE works SET state = ?, version = version + 1, updated_at = ?"
                     " WHERE id = ?", (target, store.now(), work_id))
@@ -6249,7 +6129,7 @@ class Coordinator:
         **不重複派**：一輪檢視一個 task（`stage='project_review'`）。
         """
         row = self.conn.execute(
-            "SELECT * FROM project_reviews WHERE id = ?", (project.review_id(self.conn),)).fetchone()
+            store.SQL_PROJECT_REVIEW_BY_ID, (project.review_id(self.conn),)).fetchone()
         if row is not None and row["state"] == workflow.PR_AWAITING:
             # **停在「等人裁決」，但之後局面又變了 → 重開一輪**（2026-12-17 修 live 停擺）。
             #
@@ -6268,14 +6148,14 @@ class Coordinator:
                 return                  # 真的在等人裁決 → 不搶話
             with store.tx(self.conn):
                 self.conn.execute(
-                    "UPDATE project_reviews SET state = ?, updated_at = ? WHERE id = ?",
+                    store.SQL_PROJECT_REVIEW_SET_STATE,
                     (workflow.PR_REOPENED, store.now(), project.review_id(self.conn)))
                 store.journal(self.conn, "project_review.reopen", project.review_id(self.conn),
                               actor="engine",
                               detail={"reason": "停在等人裁決，但之後有 %d 張單往前推進"
                                              " → 原問題已被新局面取代，重開一輪" % moved})
                 row = self.conn.execute(
-                    "SELECT * FROM project_reviews WHERE id = ?",
+                    store.SQL_PROJECT_REVIEW_BY_ID,
                     (project.review_id(self.conn),)).fetchone()
         if row is not None and row["state"] in (workflow.PR_CLOSED, workflow.PR_AWAITING):
             return                      # 已結案／停等人 → 不再派
@@ -6291,26 +6171,25 @@ class Coordinator:
         # **已被取代的單不算未結案**（2026-12-17）：取代不改狀態 →
         # 一張被取代的單會永遠停在舊狀態 → 專案永遠結不了案。
         pending = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE state <> ?"
-            " AND COALESCE(superseded_by, '') = ''",
+            store.SQL_WORK_COUNT_LIVE,
             (workflow.CLOSED,)).fetchone()["n"]
         if pending:
             return
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM works WHERE awaiting_human = 1").fetchone()["n"]:
+                store.SQL_WORK_COUNT_AWAITING).fetchone()["n"]:
             return
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").fetchone()["n"]:
+                store.SQL_TASK_COUNT_OPEN).fetchone()["n"]:
             return
         # **段末對照還沒做完 → 不做專案層級判定**：
         # 里程碑是「防止長流程偏移方向」的分段機制，專案結案是「目標有沒有達成」。
         # 段都還沒對完就宣布專案達成，順序是反的。
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM milestones WHERE state = ?",
+                store.SQL_MILESTONE_COUNT_BY_STATE,
                 (workflow.MS_REVIEWING,)).fetchone()["n"]:
             return
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
                 (workflow.STAGE_PROJECT_REVIEW,)).fetchone()["n"]:
             return
         # **PLANNER 正在忙就不派**（2026-11-27 使用者裁決）：
@@ -6360,8 +6239,7 @@ class Coordinator:
         （實測 2026-11-27：它重提了 11-25 的三件事，本輪的 4 筆退件一筆沒提）。
         """
         requirements = self.conn.execute(
-            "SELECT id, text, success_criterion FROM requirements"
-            " WHERE confirmed_at IS NOT NULL AND confirmed_at <> '' ORDER BY id").fetchall()
+            store.SQL_REQUIREMENT_CONFIRMED).fetchall()
         works = self.conn.execute(
             "SELECT id, title, state, verdict, requirement_id, project_code FROM works"
             " ORDER BY id").fetchall()
@@ -6526,12 +6404,12 @@ class Coordinator:
                     "message": "專案結案動作只可選：%s" % ", ".join(workflow.PR_REVIEW_ACTIONS)}
         with store.tx(self.conn):
             row = self.conn.execute(
-                "SELECT * FROM project_reviews WHERE id = ?",
+                store.SQL_PROJECT_REVIEW_BY_ID,
                 (project.review_id(self.conn),)).fetchone()
             if row is None:
                 return {"ok": False, "code": "project_review.missing",
                         "message": "找不到專案結案檢視"}
-            task = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            task = store.fetch_task(self.conn, task_id)
             if task is None:
                 return {"ok": False, "code": "task.missing", "message": "找不到這張檢視單"}
             if task["stage"] != workflow.STAGE_PROJECT_REVIEW:
@@ -6637,8 +6515,7 @@ class Coordinator:
                 "UPDATE project_reviews SET state = ?,"
                 " reason = ?, updated_at = ? WHERE id = ? AND version = ?",
                 (new_state, reason, store.now(), project.review_id(self.conn), int(row["version"])))
-            self.conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
-                              (store.now(), task_id))
+            store.mark_task_done(self.conn, task_id)
             store.record_decision(self.conn, uuid.uuid4().hex[:12],
                                   "project_review.%s" % action,
                                   target_id=project.review_id(self.conn),
@@ -6672,12 +6549,12 @@ class Coordinator:
         不能直接對人說話。引擎只負責「發問」與「收答案」。
         """
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
                 (workflow.STAGE_POST_CLOSE,)).fetchone()["n"]:
             return None
         # **專案必須真的結案了**——還在審視或停等人裁決時不問。
         review = self.conn.execute(
-            "SELECT state FROM project_reviews WHERE id = ?",
+            store.SQL_PROJECT_REVIEW_STATE_BY_ID,
             (project.review_id(self.conn),)).fetchone()
         if review is None or review["state"] != workflow.PR_CLOSED:
             return None
@@ -6692,17 +6569,16 @@ class Coordinator:
         # **已被取代的單不算未結案**（2026-12-17）：取代不改狀態 →
         # 一張被取代的單會永遠停在舊狀態 → 結案後的改善詢問永遠不會出現。
         pending = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE state <> ?"
-            " AND COALESCE(superseded_by, '') = ''",
+            store.SQL_WORK_COUNT_LIVE,
             (workflow.CLOSED,)).fetchone()["n"]
         if pending:
             return None
         if self.conn.execute(
-                "SELECT COUNT(*) AS n FROM works WHERE awaiting_human = 1"
+                store.SQL_WORK_COUNT_AWAITING
         ).fetchone()["n"]:
             return None
         row = self.conn.execute(
-            "SELECT * FROM post_close_reviews WHERE id = ?",
+            store.SQL_POST_CLOSE_REVIEW_BY_ID,
             (project.post_close_id(self.conn),)).fetchone()
         if row is not None and row["state"] == workflow.PCR_ANSWERED:
             return None                      # 已經問過並回報過了
@@ -6806,12 +6682,12 @@ class Coordinator:
         - `new_skill` → `new_skill_requests` 表（新增；**只記需求**）
         """
         row = self.conn.execute(
-            "SELECT * FROM post_close_reviews WHERE id = ?",
+            store.SQL_POST_CLOSE_REVIEW_BY_ID,
             (project.post_close_id(self.conn),)).fetchone()
         if row is None:
             return {"ok": False, "code": "post_close.missing",
                     "message": "找不到結案後的詢問紀錄"}
-        task = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        task = store.fetch_task(self.conn, task_id)
         if task is None:
             return {"ok": False, "code": "task.missing", "message": "找不到這張詢問單"}
         if task["stage"] != workflow.STAGE_POST_CLOSE:
@@ -6874,8 +6750,7 @@ class Coordinator:
                 " updated_at = ? WHERE id = ?",
                 (workflow.PCR_ANSWERED, json.dumps(picked, ensure_ascii=False),
                  store.now(), project.post_close_id(self.conn)))
-            self.conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
-                              (store.now(), task_id))
+            store.mark_task_done(self.conn, task_id)
             store.record_decision(self.conn, uuid.uuid4().hex[:12], "post_close.answered",
                                   target_id=project.post_close_id(self.conn),
                                   detail={"answers": list(picked.keys())})
@@ -6895,7 +6770,7 @@ class Coordinator:
     def _maybe_review_milestone(self, milestone_id: Optional[str]) -> None:
         if not milestone_id:
             return
-        row = self.conn.execute("SELECT * FROM milestones WHERE id = ?",
+        row = self.conn.execute(store.SQL_MILESTONE_BY_ID,
                                 (milestone_id,)).fetchone()
         if row is None or row["state"] != workflow.MS_OPEN:
             return
@@ -6904,7 +6779,7 @@ class Coordinator:
         # → 立刻進 reviewing → 派出段末對照棒 → 佔住 PLANNER 的席位
         # → 真正該做的棒派不出去（live 實測 2026-12-17 的測試回歸）。
         has_work = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?",
+            store.SQL_WORK_COUNT_BY_MILESTONE,
             (milestone_id,)).fetchone()["n"]
         if not has_work:
             return
@@ -6915,14 +6790,13 @@ class Coordinator:
         # 若這裡不排除它 → 里程碑永遠等不到「這段都做完了」
         # → 段末檢視棒永遠不派 → 整條工作流靜靜停住（live 實測 2026-12-17）。
         pending = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ? AND state <> ?"
-            " AND COALESCE(superseded_by, '') = ''",
+            store.SQL_WORK_COUNT_LIVE_BY_MILESTONE,
             (milestone_id, workflow.CLOSED)).fetchone()["n"]
         if pending:
             return
         with store.tx(self.conn):
             self.conn.execute(
-                "UPDATE milestones SET state = ?, updated_at = ? WHERE id = ?",
+                store.SQL_MILESTONE_SET_STATE,
                 (workflow.MS_REVIEWING, store.now(), milestone_id))
             store.journal(self.conn, "milestone.review", milestone_id)
 
@@ -6945,9 +6819,7 @@ class Coordinator:
             with store.tx(self.conn):
                 task_id = store.next_id(self.conn, "tasks", "T", 6)
                 self.conn.execute(
-                    "INSERT INTO tasks(id, work_id, issue_id, milestone_id, stage,"
-                    " assigned_session, assigned_role, status, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?,?, 'open', ?, ?)",
+                    store.SQL_TASK_INSERT,
                     (task_id, None, None, milestone["id"], "milestone_review",
                      assigned["session_id"], "PLANNER", store.now(), store.now()))
                 text = self._milestone_prompt(milestone, summary, task_id)
@@ -7025,11 +6897,11 @@ class Coordinator:
             return {"ok": False, "code": "action.invalid",
                     "message": "里程碑動作只可選：%s" % ", ".join(workflow.MS_REVIEW_ACTIONS)}
         with store.tx(self.conn):
-            row = self.conn.execute("SELECT * FROM milestones WHERE id = ?",
+            row = self.conn.execute(store.SQL_MILESTONE_BY_ID,
                                     (milestone_id,)).fetchone()
             if row is None:
                 return {"ok": False, "code": "milestone.missing", "message": "找不到里程碑"}
-            task = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            task = store.fetch_task(self.conn, task_id)
             if task is None:
                 return {"ok": False, "code": "task.missing", "message": "找不到這張檢視單"}
             if task["stage"] != "milestone_review":
@@ -7096,8 +6968,7 @@ class Coordinator:
                     self.create_work(item.get("title", ""), item.get("requirement_id", ""),
                                      item.get("content", ""), item.get("expected_outputs") or [],
                                      milestone_id, depends_on=item.get("depends_on"))
-            self.conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
-                              (store.now(), task_id))
+            store.mark_task_done(self.conn, task_id)
             store.record_decision(self.conn, uuid.uuid4().hex[:12], "milestone.%s" % action,
                                   target_id=milestone_id, detail={"reason": reason})
             return {"ok": True, "data": {"milestone_id": milestone_id,
@@ -7275,8 +7146,7 @@ class Coordinator:
                 if holder is None:
                     with store.tx(self.conn):
                         self.conn.execute(
-                            "UPDATE outbox SET status = ?, last_error = ?,"
-                            " next_attempt_at = NULL, updated_at = ? WHERE id = ?",
+                            store.SQL_OUTBOX_SET_FAILED,
                             (OUT_FAILED, "收件人已不是任何席位的 session，遺留喚醒",
                              store.now(), item["id"]))
                     continue
@@ -7290,8 +7160,7 @@ class Coordinator:
                 if task_row is not None and task_row["status"] != "open":
                     with store.tx(self.conn):
                         self.conn.execute(
-                            "UPDATE outbox SET status = ?, last_error = ?,"
-                            " next_attempt_at = NULL, updated_at = ? WHERE id = ?",
+                            store.SQL_OUTBOX_SET_FAILED,
                             (OUT_FAILED, "task 已關閉，遺留派工",
                              store.now(), item["id"]))
                     continue
@@ -7340,8 +7209,7 @@ class Coordinator:
                     if state == receipts.DELIVERED:
                         with store.tx(self.conn):
                             self.conn.execute(
-                                "UPDATE outbox SET status = ?, last_error = ?,"
-                                " next_attempt_at = NULL, updated_at = ? WHERE id = ?",
+                                store.SQL_OUTBOX_SET_FAILED,
                                 (OUT_DELIVERED, "先前已送達，不重送",
                                  store.now(), item["id"]))
                         report["dispatched"].append({"outbox": item["id"],
@@ -7364,27 +7232,19 @@ class Coordinator:
                         if deferrals > max_deferrals:
                             with store.tx(self.conn):
                                 self.conn.execute(
-                                    "UPDATE outbox SET status = ?, deferrals = ?,"
-                                    " last_error = ?, next_attempt_at = NULL,"
-                                    " updated_at = ? WHERE id = ?",
+                                    store.SQL_OUTBOX_SET_DEFERRED,
                                     (OUT_FAILED, deferrals,
                                      "delivery:unknown 查詢超過上限，已標待人處理",
                                      store.now(), item["id"]))
                                 if item["kind"] == "dispatch" and item.get("target_id"):
-                                    self.conn.execute(
-                                        "UPDATE works SET awaiting_human = 1,"
-                                        " awaiting_reason = ?, updated_at = ? WHERE id = ?",
-                                        ("dispatch_unverified", store.now(),
-                                         item["target_id"]))
+                                    store.mark_work_awaiting(self.conn, item["target_id"], "dispatch_unverified")
                             report["errors"].append(
                                 "outbox %s: 送達狀態不明查詢超過上限，已標待人處理"
                                 % item["id"])
                             continue
                         with store.tx(self.conn):
                             self.conn.execute(
-                                "UPDATE outbox SET status = ?, deferrals = ?,"
-                                " next_attempt_at = ?, last_error = ?, updated_at = ?"
-                                " WHERE id = ?",
+                                store.SQL_OUTBOX_SET_DEFERRED_WITH_NEXT,
                                 (OUT_UNKNOWN, deferrals,
                                  store.now(time.time() + 30),
                                  "delivery:unknown", store.now(), item["id"]))
@@ -7403,24 +7263,18 @@ class Coordinator:
                         # 暫緩太久 → 不再等，標待人處理（**不允許無限等待**）
                         with store.tx(self.conn):
                             self.conn.execute(
-                                "UPDATE outbox SET status = ?, deferrals = ?,"
-                                " last_error = ?, next_attempt_at = NULL, updated_at = ?"
-                                " WHERE id = ?",
+                                store.SQL_OUTBOX_SET_DEFERRED,
                                 (OUT_FAILED, deferrals,
                                  "presence:%s 暫緩超過上限" % presence, store.now(), item["id"]))
                             if item["kind"] == "dispatch" and item.get("target_id"):
-                                self.conn.execute(
-                                    "UPDATE works SET awaiting_human = 1,"
-                                    " awaiting_reason = ?, updated_at = ? WHERE id = ?",
-                                    ("dispatch_deferred", store.now(), item["target_id"]))
+                                store.mark_work_awaiting(self.conn, item["target_id"], "dispatch_deferred")
                         report["errors"].append(
                             "outbox %s: presence 暫緩超過上限，已標待人處理" % item["id"])
                         continue
                     # busy → 暫緩，不算失敗、不重複喚醒
                     with store.tx(self.conn):
                         self.conn.execute(
-                            "UPDATE outbox SET status = ?, deferrals = ?,"
-                            " next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                            store.SQL_OUTBOX_SET_DEFERRED_WITH_NEXT,
                             (OUT_QUEUED, deferrals,
                              store.now(time.time() + 30),
                              self._dispatch_deferral_reason(presence),
@@ -7450,10 +7304,7 @@ class Coordinator:
                                 (OUT_FAILED, "重試已達上限，不再重送",
                                  store.now(), item["id"]))
                             if item["kind"] == "dispatch" and item.get("target_id"):
-                                self.conn.execute(
-                                    "UPDATE works SET awaiting_human = 1,"
-                                    " awaiting_reason = ?, updated_at = ? WHERE id = ?",
-                                    ("dispatch_failed", store.now(), item["target_id"]))
+                                store.mark_work_awaiting(self.conn, item["target_id"], "dispatch_failed")
                         report["errors"].append(
                             "outbox %s: 派送重試已達上限，已標待人處理" % item["id"])
                         continue
@@ -7565,7 +7416,7 @@ class Coordinator:
             except Exception as exc:
                 with store.tx(self.conn):
                     self.conn.execute(
-                        "UPDATE outbox SET status = ?, updated_at = ? WHERE id = ?",
+                        store.SQL_OUTBOX_SET_STATUS,
                         (OUT_FAILED, store.now(), item["id"]))
                 report["errors"].append("outbox %s: %s" % (item["id"], exc))
 
@@ -7606,7 +7457,7 @@ class Coordinator:
         if not work_id:
             return
         with store.tx(self.conn):
-            row = self.conn.execute("SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
+            row = store.fetch_work(self.conn, work_id)
             if row is None:
                 return
             latest = self.conn.execute(
@@ -7616,9 +7467,7 @@ class Coordinator:
                 return
             attempts = int(latest["attempts"] or 0)
             if attempts >= store.limit_of(self.conn, "max_dispatch", 5):
-                self.conn.execute(
-                    "UPDATE works SET awaiting_human = 1, awaiting_reason = ?, updated_at = ?"
-                    " WHERE id = ?", ("dispatch_failed", store.now(), work_id))
+                store.mark_work_awaiting(self.conn, work_id, "dispatch_failed")
 
     # ------------------------------------------------------------ 結案
 
@@ -7756,9 +7605,7 @@ class Coordinator:
                             "UPDATE works SET awaiting_human = 0, awaiting_reason = NULL,"
                             " version = version + 1, updated_at = ? WHERE id = ?",
                             (store.now(), target_id))
-                    self.conn.execute(
-                        "UPDATE counters SET value = 0 WHERE name = ?",
-                        ("receipt_expires:%s" % target_id,))
+                    store.counter_reset(self.conn, "receipt_expires:%s" % target_id)
                 else:
                     self.conn.execute(
                         "UPDATE works SET awaiting_human = 0, awaiting_reason = NULL,"
@@ -7795,9 +7642,7 @@ class Coordinator:
                 if issue_reason == "receipt_timeout":
                     # 同上：回執超時不是「退回達上限」，重置到期計數即可
                     # （ISSUE 狀態已回 handling；下一趟 `_dispatch_issues` 重派）。
-                    self.conn.execute(
-                        "UPDATE counters SET value = 0 WHERE name = ?",
-                        ("receipt_expires:%s" % target_id,))
+                    store.counter_reset(self.conn, "receipt_expires:%s" % target_id)
                 # 同上：人工放行 → 逾時連續計數歸零。
                 self._reset_stall_streak("issue", target_id)
                 store.record_decision(self.conn, uuid.uuid4().hex[:12],

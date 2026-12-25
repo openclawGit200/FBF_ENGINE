@@ -179,7 +179,7 @@ def ensure_rows(conn: sqlite3.Connection, code: str) -> None:
     if code_row(conn, code) is None:
         closed = bool(store.get_setting(conn, "closed_at", ""))
         seq = int(conn.execute(
-            "SELECT MAX(seq) AS s FROM project_codes").fetchone()["s"] or 0) + 1
+            store.SQL_PROJECT_CODE_MAX_SEQ).fetchone()["s"] or 0) + 1
         with store.tx(conn):
             conn.execute(
                 "INSERT OR IGNORE INTO project_codes(code, seq, state, reason, created_at,"
@@ -232,7 +232,7 @@ def issue_code(conn: sqlite3.Connection, reason: str = "") -> str:
     old = current_code(conn)
     code = generate_code(conn)
     seq = int(conn.execute(
-        "SELECT MAX(seq) AS s FROM project_codes").fetchone()["s"] or 0) + 1
+        store.SQL_PROJECT_CODE_MAX_SEQ).fetchone()["s"] or 0) + 1
     now = store.now()
     with store.tx(conn):
         conn.execute("UPDATE project_codes SET state = ?, closed_at = ?"
@@ -318,7 +318,7 @@ def join_project(root: str, name: str = "", endpoint: str = "",
         for role, short in (seats or list(DEFAULT_SEATS)):
             with store.tx(conn):
                 row = conn.execute(
-                    "SELECT session_id FROM roles WHERE role = ? AND short_name = ?",
+                    store.SQL_ROLE_SESSION_BY_ROLE_AND_NAME,
                     (role, short)).fetchone()
                 if row is None:
                     conn.execute(

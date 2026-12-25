@@ -520,8 +520,7 @@ def _stall_chain(conn: sqlite3.Connection, kind: str, target_id: str,
     threshold_diff: List[Dict[str, str]] = []
     if kind == "work":
         rows = conn.execute(
-            "SELECT id, stage, reason, gaps, details, created_at FROM rejection_log"
-            " WHERE target_id = ? ORDER BY id DESC LIMIT 4", (target_id,)).fetchall()
+            store.SQL_REJECTION_LOG, (target_id,)).fetchall()
         for row in rows:
             gaps = json.loads(row["gaps"] or "[]")
             rejections.append({
@@ -559,8 +558,7 @@ def _stall_chain(conn: sqlite3.Connection, kind: str, target_id: str,
                 plan = str(plan_row["rework_plan"])
     else:
         rows = conn.execute(
-            "SELECT id, stage, reason, gaps, details, created_at FROM rejection_log"
-            " WHERE target_id = ? ORDER BY id DESC LIMIT 4", (target_id,)).fetchall()
+            store.SQL_REJECTION_LOG, (target_id,)).fetchall()
         for row in rows:
             gaps = json.loads(row["gaps"] or "[]")
             rejections.append({
@@ -663,11 +661,10 @@ def collect_office_state(conn: sqlite3.Connection) -> Dict[str, Any]:
     # 3. 沒有待人裁決的項目（那種情況是「等人」，不是停擺，兩者要分開講）。
     stalled: List[Dict[str, Any]] = []
     open_work = conn.execute(
-        "SELECT COUNT(*) AS n FROM works WHERE state <> ?"
-        " AND COALESCE(superseded_by, '') = ''",
+        store.SQL_WORK_COUNT_LIVE,
         (workflow.CLOSED,)).fetchone()["n"]
     open_tasks = conn.execute(
-        "SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").fetchone()["n"]
+        store.SQL_TASK_COUNT_OPEN).fetchone()["n"]
     awaiting_human = conn.execute(
         "SELECT (SELECT COUNT(*) FROM works WHERE awaiting_human = 1)"
         " + (SELECT COUNT(*) FROM issues WHERE awaiting_human = 1) AS n").fetchone()["n"]
