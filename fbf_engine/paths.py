@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 #: MCP 伺服器的名稱（OpenCode 設定裡的 key）
 SERVER_NAME = "fbf-engine"
@@ -176,6 +176,56 @@ def merge_claude(config_file: str, project_root: str = "",
     parent = os.path.dirname(config_file)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    with open(config_file, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    return config_file
+
+
+def unbind_server(config_file: str) -> str:
+    """解除 OpenCode 設定裡的**專案綁定**（保留 MCP 註冊本身）。
+
+    專案結案 → 這個 MCP 不該再被指向那個專案（2026-12-25 規則：
+    「專案狀態結案了，就不該再去找那個專案」）。回傳實際處理的設定檔路徑。
+    """
+    return _unbind(config_file, ("mcp", "servers"))
+
+
+def unbind_claude(config_file: str) -> str:
+    """解除 Claude Code `.mcp.json` 裡的**專案綁定**（保留註冊本身）。"""
+    return _unbind(config_file, ("mcpServers",))
+
+
+def _unbind(config_file: str, path: Tuple[str, ...]) -> str:
+    """把設定檔裡這個 MCP 的 `FBF_PROJECT_ROOT` 拿掉。
+
+    **只動綁定，不動註冊**：註冊留著（引擎還是可以被叫起來），
+    但它不再被指向那個已結案的專案——它會改由 cwd 判斷要服務哪個專案。
+    設定檔不存在或格式不對 → 什麼都不做（不猜、不重寫別人的設定）。
+    """
+    if not os.path.isfile(config_file):
+        return config_file
+    try:
+        with open(config_file, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return config_file
+    if not isinstance(data, dict):
+        return config_file
+    node: Any = data
+    for key in path:
+        node = node.get(key) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            return config_file
+    entry = node.get(SERVER_NAME)
+    if not isinstance(entry, dict):
+        return config_file
+    env = entry.get("environment")
+    if not isinstance(env, dict):
+        env = entry.get("env")
+    if not isinstance(env, dict) or ENV_PROJECT_ROOT not in env:
+        return config_file
+    env.pop(ENV_PROJECT_ROOT, None)
     with open(config_file, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
         fh.write("\n")

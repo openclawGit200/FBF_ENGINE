@@ -35,7 +35,8 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import (claude_command, compact, hostact, hostterm, opencode_command,  # noqa: E501
-               paths, platform, project, prompts, receipts, store, workflow)
+               paths, platform, project, project_state, prompts, receipts,
+               store, workflow)
 
 #: outbox 狀態。詞彙沿用既有 INFORM 通道（v1 專案的 `workflow_outbox` 表），
 #: 讓兩套系統對同一件事的描述一致：
@@ -228,8 +229,22 @@ def start_new_project(conn: sqlite3.Connection, actor: str = "human",
                               "previous_code": old_code,
                               "previous_reason": previous_reason,
                               "cancelled_tasks": stale})
+    # **專案又被工作 → 又可以被指向**（與結案時的解除綁定相反）：
+    # 清掉結案標記，並把這個專案的綁定寫回來。
+    root = store.project_root_of(conn)
+    rebound = []
+    if root:
+        project_state.clear_marker(root)
+        command = paths.resolve_python_command()
+        for name, merge in (("opencode.json", paths.merge_server),
+                            (".mcp.json", paths.merge_claude)):
+            config = os.path.join(root, name)
+            if os.path.isfile(config):
+                merge(config, project_root=root, python_command=command)
+                rebound.append(config)
     return {"ok": True, "reopened": True, "project_code": new_code,
             "previous_code": old_code,
+            "rebound_configs": rebound,
             "message": "已開新專案（代碼 %s）——下一輪 tick 會派結案檢視" % new_code}
 
 
@@ -653,6 +668,12 @@ class Coordinator:
                         store.renew_lease(self.conn, self.owner, self.generation)
             except sqlite3.Error:
                 pass
+            except store.StoreUnavailable:
+                # **正本讀不到**（磁碟未掛載／被移除）→ 沒有租約可續。
+                # 續約續不了就等於放掉（TTL 到期自然過期，別人接手）→ 停止續約，
+                # 不要讓這個背景執行緒帶著例外死掉（那會在測試裡變成警告雜訊）。
+                self._renew_stop.set()
+                self.generation = 0
             self._renew_stop.wait(self.lease_renew_interval)
 
     def _stop_lease_renewer(self) -> None:
@@ -704,6 +725,10 @@ class Coordinator:
                     with store.tx(conn):
                         store.release_lease(conn, self.owner, self.generation)
                 except sqlite3.Error:
+                    pass
+                except store.StoreUnavailable:
+                    # **正本讀不到**（磁碟未掛載）→ 放掉租約做不到。
+                    # 不用怕：租約有 TTL（30 秒），時間到自然過期，別人接手。
                     pass
             try:
                 conn.close()
@@ -6528,10 +6553,45 @@ class Coordinator:
                           session_id=session_id,
                           detail={"task_id": task_id, "new_works": created_works,
                                   "improvements": saved_improvements})
-            return {"ok": True, "data": {"review_id": project.review_id(self.conn),
-                                         "state": new_state,
-                                         "new_works": created_works,
-                                         "improvements": saved_improvements}}
+            result = {"ok": True, "data": {"review_id": project.review_id(self.conn),
+                                           "state": new_state,
+                                           "new_works": created_works,
+                                           "improvements": saved_improvements}}
+        # **交易提交之後**才做結案後置動作（寫標記、解除綁定）——
+        # 交易回滾了就不該留下「已結案」的痕跡。
+        if action == workflow.PR_COMPLETE and new_state == workflow.PR_CLOSED:
+            closed = self._after_project_closed("PLANNER:%s" % session_id)
+            result["data"]["closed_marker"] = closed["marker"]
+            result["data"]["unbound_configs"] = closed["unbound"]
+        return result
+
+    def _after_project_closed(self, closed_by: str) -> Dict[str, Any]:
+        """**結案後置動作**：寫結案標記 ＋ 解除這個專案的綁定。
+
+        規則（2026-12-25 使用者裁決）：**「專案狀態結案了，就不該再去找那個專案」**。
+
+        - **標記**（`fbf_engine.closed.json`）：讓「已結案」在**不碰 DB** 的情況下
+          也知道——磁碟被強制卸載時開 DB 會把行程送進 SIGBUS（實測 5 次，
+          見 research/2026-12-25-disk-unmount-sigbus.md）。
+        - **解除綁定**：這個專案的 `opencode.json`／`.mcp.json` 不再帶
+          `FBF_PROJECT_ROOT` → 沒有 harness 再被指向它（註冊本身留著）。
+        """
+        closed_at = store.now()
+        code = project.current_code(self.conn)
+        marker = project_state.write_marker(self.root, {
+            "closed_at": closed_at,
+            "closed_by": closed_by,
+            "project_code": code,
+            "project_root": self.root,
+        })
+        unbound = []
+        for name, unbind in (("opencode.json", paths.unbind_server),
+                             (".mcp.json", paths.unbind_claude)):
+            config = os.path.join(self.root, name)
+            if os.path.isfile(config):
+                unbind(config)
+                unbound.append(config)
+        return {"marker": marker, "unbound": unbound, "closed_at": closed_at}
 
     # ------------------------------------------------- 結案後的改善詢問
 
@@ -7554,7 +7614,24 @@ class Coordinator:
             self._save_closure_stats(review_id)
             store.set_setting(self.conn, "closed_at", store.now())
             store.set_setting(self.conn, "closed_by", confirmed_by)
-        return {"ok": True, "data": {"closed_at": store.now(), "closed_by": confirmed_by}}
+            # **把這個專案代碼封存**（與 MCP 那條結案路徑一致，2026-12-25 修）。
+            #
+            # 少了這行會怎樣：`project.is_closed` 的判準是**專案代碼有沒有封存**
+            # （不是 `closed_at`——那個會被清掉，判準必須耐得住）。
+            # 不封存 → `is_closed` 說「還沒結案」→ 開新工單不會發新代碼、
+            # `project reopen` 會說「這個專案還沒結案，不用開新的」→
+            # **CLI 結的案永遠開不了新**（MCP 結的案卻可以，因為那條路有封存）。
+            project.close_code(self.conn, review_id)
+        closed_at = store.now()
+        code = project.current_code(self.conn)
+        # **結案 → 引擎不該再去找那個專案**（2026-12-25 使用者規則）：
+        # 寫下結案標記（不碰 DB 就能知道已結案）＋ 解除這個專案的綁定
+        # （沒有 harness 再被指向它）。細節見 `_after_project_closed`。
+        closed = self._after_project_closed(confirmed_by)
+        return {"ok": True, "data": {"closed_at": closed["closed_at"],
+                                     "closed_by": confirmed_by,
+                                     "closed_marker": closed["marker"],
+                                     "unbound_configs": closed["unbound"]}}
 
     # ------------------------------------------------------------ 待人處理
 

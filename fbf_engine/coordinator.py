@@ -107,6 +107,12 @@ class Resident:
                 # 損毀才停，暫時性錯誤要繼續）。
                 self.last_report = {"ok": False,
                                     "error": "暫時性資料庫錯誤（下一輪重試）：%s" % exc}
+            except store.StoreUnavailable as exc:
+                # **磁碟失聯**（2026-12-25）：正本現在讀不到——磁碟未掛載或被移除。
+                # **不熄火**：磁碟回來就能自己接上（這就是自我修復）。
+                # 熄火反而要人重來一次。
+                self.last_report = {"ok": False,
+                                    "error": "專案正本讀不到（磁碟可能未掛載，下一輪再試）：%s" % exc}
             except Exception as exc:
                 self.last_report = {"ok": False, "error": str(exc)}
             self._stop.wait(self.interval)

@@ -53,7 +53,8 @@ import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import compact, engine, office, paths, project, prompts, store, workflow
+from . import (compact, engine, office, paths, project, project_state, prompts,
+               store, workflow)
 
 #: MCP 協定版本
 PROTOCOL_VERSION = "2024-11-05"
@@ -546,6 +547,9 @@ class MCPServer:
         self.resident_enabled = resident
         self._coordinators: Dict[str, Any] = {}
         self._residents: Dict[str, Any] = {}
+        #: 某個專案現在**開不了**的原因（已結案／磁碟不在／讀不到）。
+        #: 呼叫端拿它回一句人話，而不是回「這個目錄還不是 FBF 專案」。
+        self._unavailable: Dict[str, str] = {}
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------ 專案
@@ -555,15 +559,49 @@ class MCPServer:
 
         **沒有初始化過的目錄不是專案**——不會自動建立資料庫。
         安裝 MCP 不應該在某個目錄留下正本。
+
+        **已結案的專案不服務**（2026-12-25 使用者規則：「專案狀態結案了，
+        就不該再去找那個專案」）。判斷看結案標記（不碰 DB）——
+        連「磁碟現在不在」也擋（否則會走進失效的 vnode → SIGBUS，
+        實測 5 次，見 research/2026-12-25-disk-unmount-sigbus.md）。
         """
         root = os.path.abspath(os.path.expanduser(root))
         with self._lock:
             if root in self._coordinators:
+                # **已經在服務的連線**：先確認正本還讀得到。讀不到就收掉它——
+                # 磁碟走了之後留著這條連線，只會在下次寫入時整個爆掉。
+                reachable, reason = store.db_reachable(root)
+                if not reachable:
+                    self._coordinators.pop(root, None)
+                    resident = self._residents.pop(root, None)
+                    if resident is not None:
+                        try:
+                            resident.stop()
+                        except Exception:
+                            pass
+                    self._unavailable[root] = reason
+                    return None
                 return self._coordinators[root]
             if paths.is_under_mcp_root(root):
                 # **安裝目錄不存放專案資料**——不拿它當專案根。
                 return None
+            if not os.path.isdir(root):
+                # **不是「不是專案」，是「那個磁碟現在不在」**——要講清楚，
+                # 否則人會以為這個資料夾從來沒有專案。
+                self._unavailable[root] = (
+                    "專案目錄不見了——磁碟可能未掛載或已被移除：%s" % root)
+                return None
+            closed = project_state.closed_info(root)
+            if closed:
+                self._unavailable[root] = (
+                    "%s——引擎不再服務已結案的專案（要繼續請 `fbf.py project reopen`）"
+                    % project_state.describe(root))
+                return None
             if not os.path.isfile(store.db_path(root)):
+                return None
+            reachable, reason = store.db_reachable(root)
+            if not reachable:
+                self._unavailable[root] = reason
                 return None
             coordinator = engine.Coordinator(root, endpoint=self.endpoint, binary=self.binary)
             self._coordinators[root] = coordinator
@@ -595,6 +633,14 @@ class MCPServer:
                     CODE_PROJECT_UNRESOLVED,
                     "FBF_PROJECT_ROOT 指向引擎的安裝目錄（%s），"
                     "那裡不存放專案資料。請改成真正那個專案的目錄。" % root)
+            closed = project_state.closed_info(root)
+            if closed:
+                # **已結案的專案：引擎不該再去找它**（2026-12-25 使用者規則）。
+                return None, fail(
+                    CODE_PROJECT_UNRESOLVED,
+                    "%s——引擎不再服務已結案的專案"
+                    "（要繼續請 `fbf.py project reopen`）"
+                    % project_state.describe(root))
             return root, None
 
         if session_id:
@@ -610,6 +656,13 @@ class MCPServer:
                         CODE_PROJECT_UNRESOLVED,
                         "這個 session 綁的專案目錄不見了：%s"
                         "（請重新呼叫 fbflow_project_join 綁到現存的專案）" % bound)
+                closed = project_state.closed_info(bound)
+                if closed:
+                    return None, fail(
+                        CODE_PROJECT_UNRESOLVED,
+                        "這個 session 綁的專案已結案（%s）——引擎不再服務它"
+                        "（要繼續請 `fbf.py project reopen`）"
+                        % project_state.describe(bound))
                 return bound, None
 
         cwd = os.path.abspath(os.getcwd())
@@ -922,6 +975,9 @@ class MCPServer:
         try:
             coordinator = self.coordinator_for(root)
             if coordinator is None:
+                reason = self._unavailable.get(root)
+                if reason:
+                    return fail(CODE_PROJECT_UNRESOLVED, reason)
                 return fail(CODE_PROJECT_NOT_INITIALIZED,
                             "這個目錄還不是 FBF 專案（沒有 %s）：%s"
                             % (store.DB_FILENAME, root))

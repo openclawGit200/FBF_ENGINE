@@ -4247,6 +4247,59 @@ live 正本（2026-12-17 07:3x）：
 
 ---
 
+## DEC-057 — 專案結案後，引擎不再去找那個專案（2026-12-25）
+
+**狀態**　ACTIVE（實作於 `main`）
+**來源**　使用者指示（2026-12-25）：「要修改 FBF ENGINE——專案狀態結案了，
+就不該再去找那個專案」；以及 5 次 SIGBUS 崩潰的實測
+（`research/2026-12-25-disk-unmount-sigbus.md`）。
+
+### 一、裁決
+
+專案一旦結案，引擎與 harness **都不該再指向它**；而且這件事必須在
+**不碰 DB** 的情況下也知道——磁碟被強制卸載時開 DB 會把行程送進 SIGBUS。
+
+三道閘：
+
+| 閘 | 位置 | 做什麼 |
+|---|---|---|
+| **標記** | `fbf_engine/project_state.py` | 結案時在專案根寫 `fbf_engine.closed.json`（結案時間、結案者、專案代碼）。**不碰 DB 就能知道已結案** |
+| **不服務** | `mcp_server.MCPServer.coordinator_for` / `resolve_project` | 已結案的專案 → 不開協調器，回一句人話（「已於 X 結案……要繼續請 `fbf.py project reopen`」），**不是**回「這不是專案」 |
+| **解除綁定** | `engine._after_project_closed` → `paths.unbind_server/unbind_claude` | 結案時把該專案 `opencode.json`／`.mcp.json` 的 `FBF_PROJECT_ROOT` 拿掉。**註冊本身留著**（引擎還能被叫起來，只是不再被指向那個專案） |
+
+`reopen`／`join` → 標記清掉、綁定寫回（專案重新被工作，就重新被指向）。
+
+### 二、順手補的兩個洞
+
+1. **磁碟失聯 → 明確報錯，不爆掉**（`store.tx` 的守門）：
+   交易開始前先問一次「正本路徑還讀得到嗎」，讀不到就拋 `StoreUnavailable`
+   → CLI 回「磁碟可能沒掛載，掛回去再跑一次」，MCP 回同樣意思的錯。
+   已在服務的連線遇到磁碟掉落 → 收掉它（留著只會在下次寫入時 SIGBUS）。
+   resident 遇到這種情況**不熄火**（磁碟回來就能自己接上）。
+2. **CLI 結的案以前開不了新**：`fbf.py project close` 只標了
+   `project_reviews.state`，**沒有封存專案代碼** → `project.is_closed` 說
+   「還沒結案」→ `project reopen` 回「不用開新的」→ CLI 結的案永遠開不了新
+   （MCP 結的案卻可以）。現在兩條路都會封存代碼。
+
+### 三、驗證
+
+- 新增 `tests/test_project_closed.py`（21 項）：標記往返、解除綁定（不動別人的
+  MCP）、已結案不服務、磁碟失聯回人話、reopen 清標記、CLI 結案→reopen 循環。
+- 全套測試 **990 passed ＋ 16 subtests**（原 969）。
+- 實機驗證：`join` → `project close` → 標記寫下、兩個設定檔的
+  `FBF_PROJECT_ROOT` 拿掉、`resolve_project` 回「已結案」→
+  `project reopen` → 新代碼、標記清掉、綁定寫回。
+
+### 四、還沒做的
+
+- **封存專案的正本仍留在外接磁碟上**（5 個專案）。它們的 DB 只存在於磁碟上，
+  沒有本機副本可改指。沒有 harness 再指向它們（標記＋解除綁定只對**新結案**
+  生效，舊的封存專案沒有標記）→ 風險是「有人在舊封存專案的資料夾開 session」。
+- **磁碟中途掉落的完整自我修復**（磁碟回來後自動接上並繼續推進）尚未做；
+  目前做到的是「不爆掉 + 講清楚原因」。
+
+---
+
 ## DEC-056 — nanolize 精簡：只收斂重複 SQL，不為了湊體積目標刪註解或改結構（2026-12-25）
 
 **狀態**　ACTIVE（**已合併進 `main`**，merge commit `0b58e57`；分支 `nano/slim-baseline` 已合併後刪除）

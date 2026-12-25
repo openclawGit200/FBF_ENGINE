@@ -194,6 +194,40 @@ def db_path(project_root: str) -> str:
     return os.path.join(os.path.abspath(os.path.expanduser(project_root)), DB_FILENAME)
 
 
+def project_root_of(conn: sqlite3.Connection) -> str:
+    """這條連線的專案根（由 `connect()` 記上去）。記憶體資料庫 → 空字串。"""
+    return getattr(conn, "_fbf_root", "") or ""
+
+
+def db_reachable(project_root: str) -> Tuple[bool, str]:
+    """這個專案的**正本現在還讀得到嗎**？→ (讀得到, 讀不到的原因)。
+
+    為什麼要這樣問（2026-12-25 實測）：外接磁碟被系統強制卸載時，
+    已經握著 fd 的行程會走進失效的 vnode → SIGBUS（實測 5 次崩潰，
+    見 `research/2026-12-25-disk-unmount-sigbus.md`）。**先問一次路徑還在不在**，
+    就能把「爆掉」換成「一句人話」。
+
+    這裡問的是**路徑**，不是 fd：路徑不見了 = 磁碟走了，fd 一定也失效了。
+    """
+    root = os.path.abspath(os.path.expanduser(project_root))
+    path = db_path(root)
+    if not os.path.isdir(root):
+        return False, ("專案目錄不見了——磁碟可能未掛載或已被移除：%s" % root)
+    if not os.path.isfile(path):
+        return False, ("專案正本不見了——磁碟可能未掛載或已被移除：%s" % path)
+    if not os.access(path, os.R_OK):
+        return False, ("專案正本讀不到（權限或磁碟問題）：%s" % path)
+    return True, ""
+
+
+class StoreUnavailable(Exception):
+    """**專案正本現在讀不到**（磁碟未掛載／被移除／權限問題）。
+
+    這不是資料損毀，是**環境不在**：正本還好好的，只是現在碰不到它。
+    處置是「等磁碟回來」，不是「從備份還原」。
+    """
+
+
 #: SQLite 報「正本壞了」時的錯誤訊息特徵。
 #:
 #: 這些不是暫時性錯誤（不像 `database is locked`），**要人從備份還原**。
@@ -301,6 +335,8 @@ def connect(project_root: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=30.0, isolation_level=None,
                            check_same_thread=False, factory=_Connection)
     conn.row_factory = sqlite3.Row
+    # **記住這條連線屬於哪個專案**（交易守門要用：磁碟失聯時要知道正本路徑）。
+    conn._fbf_root = root
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -1071,6 +1107,16 @@ def tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
                 raise
             conn.execute("RELEASE %s" % name)
             return
+
+        # **磁碟失聯的守門**（2026-12-25）：磁碟被強制卸載後，這條連線握著的
+        # fd 指向失效的 vnode → 寫入／讀取直接 SIGBUS，行程整個爆掉（實測 5 次）。
+        # 交易開始前先問一次「正本路徑還讀得到嗎」，讀不到就**明確報錯**，
+        # 讓呼叫端回一句人話，而不是讓行程死在無效映射上。
+        root = project_root_of(conn)
+        if root:
+            reachable, reason = db_reachable(root)
+            if not reachable:
+                raise StoreUnavailable(reason)
 
         conn.execute("BEGIN IMMEDIATE")
         try:

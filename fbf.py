@@ -1674,6 +1674,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             % (store.DB_FILENAME, exc.root))
     except ProjectRootError as exc:
         return _err(exc.code, exc.message)
+    except store.StoreUnavailable as exc:
+        # **正本現在讀不到**（磁碟未掛載／被移除／權限問題）。
+        # 這不是資料損毀——正本好好的，只是現在碰不到它。
+        return _err(
+            "store.unavailable",
+            "專案正本現在讀不到：%s\n"
+            "**磁碟可能沒掛載**。掛回去（或插回外接磁碟）再跑一次就好；"
+            "這不是資料損毀，不要從備份還原。" % exc)
     except Exception as exc:
         return _err("INTERNAL", str(exc))
 
