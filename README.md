@@ -485,6 +485,30 @@ OpenCode 的 skill 掃描位置（[官方文件](https://opencode.ai/docs/skills
 **不動的部分**：MiniMax Code 與 Claude Code 各自帶的 `caveman`、`ponytail`
 （內容與技能商店版本不同，是 harness 自己那份）維持原樣。
 
+### 3.3c 位置規則：正本在本機，外接磁碟只放停止開發的專案
+
+| 東西 | 正本放哪 |
+|---|---|
+| 引擎（MCP 伺服器） | `~/Documents/預設專案/MCP/FBF_ENGINE` |
+| 共用 skill 庫 | `~/Documents/預設專案/SKILL` |
+| 正在開發的專案（含 `fbf_engine.db`） | `~/Documents/預設專案/<專案>` |
+| 已經停止開發的專案 | 外接磁碟（只存放，不在那裡開工） |
+
+**為什麼正在開發的東西不能只放外接磁碟**：它會被系統自動卸載並 fsck 修復
+（實測一天內兩次）→ 放在上面的東西會中斷（行程的工作目錄失效、資料庫連線斷掉），
+而且它是 exFAT，會不斷產生 AppleDouble 副作用檔（`._*`）。
+
+**不要用捷徑鏡射專案**：舊路徑如果還要留，請留一份**說明檔**指明新位置，
+不要留符號連結——連結會讓人（與設定檔）誤以為那裡還有正本。
+
+搬移後必查清單（本機正本 + 全部設定檔都指向本機）：
+
+```bash
+grep -r '/Volumes/workplace' ~/.minimax/mcp.json ~/.claude.json \
+     ~/.config/opencode/opencode.json <專案>/opencode.json <專案>/.mcp.json
+python <引擎>/fbf.py engine tick --once --project ~/Documents/預設專案/<專案>
+```
+
 ### 3.4 斜線指令 `/FBF_ENGINE_MCP`（OpenCode 與 Claude Code）
 
 **skill 是模型自己決定要不要載入；斜線指令是人打字才會出現。** 兩者不同，
@@ -1395,6 +1419,7 @@ python -m unittest tests.test_package_hygiene -v
 | 日期 | 新增／修改 | 詳見 |
 |---|---|---|
 | 12-25 | **共用 skill 庫**：實體只放一份，各 harness（Claude Code／OpenCode／MiniMax Code）的 skill 目錄全部指向它——規則改一次，全部同步生效。`fbf.py skill-library --path <庫>`（`--clear` 拿掉設定）＋ `install`／`install-claude-command` 的 `--skill-library` | §3.3b |
+| 12-25 | **位置規則**：引擎、共用 skill 庫、正在開發的專案一律放本機；外接磁碟只放停止開發的專案（它會被系統自動卸載並 fsck，放著會中斷）。不留捷徑鏡射專案，舊路徑留說明檔 | §3.3c |
 | 12-24 | **待人測（`execution_kind=manual`）**：需要真實資源的驗收不進開發流程——不要求交結果、不計入總判、agent 交的 PASS 會被忽略；人測清單＋`fbf.py manual list/resolve` | §4.14b |
 | 11-26 | **工作指示（WI）**：跨工單累積的經驗，派工時帶進提示詞（最多 3 條；THINKER 設計棒不帶，避免污染思路） | §4.7 |
 | 11-26 | **工單大小看失敗成本**：單張施工時間原則 30 分鐘（988 頁型錄實測：81.9% token／182 分鐘） | §4.7 |

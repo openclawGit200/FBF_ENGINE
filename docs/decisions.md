@@ -4244,3 +4244,59 @@ live 正本（2026-12-17 07:3x）：
 
 **不動的**：`caveman`、`ponytail` 在 MiniMax Code／Claude Code 裡是 harness 自己那份
 （內容與技能商店版本不同），維持原樣、沒有覆蓋。
+
+---
+
+## DEC-055 — 位置規則：正本在本機，外接磁碟只放停止開發的專案（2026-12-25）
+
+**狀態**　ACTIVE（已實作於本機環境 `20261225a`）
+**來源**　使用者指示（2026-12-25）：「以後 SKILL、MCP、正在開發的專案都在本機」；
+外接磁碟的角色是「存放已經停止開發的專案」；且「不要用捷徑鏡射專案」。
+
+### 一、裁決
+
+| 東西 | 正本放哪 | 說明 |
+|---|---|---|
+| 引擎（MCP 伺服器） | `~/Documents/預設專案/MCP/FBF_ENGINE` | 程式碼正本 |
+| 共用 skill 庫 | `~/Documents/預設專案/SKILL` | 所有 harness 指向這一份（DEC-054） |
+| 正在開發的專案 | `~/Documents/預設專案/<專案>` | 含 `fbf_engine.db`（專案正本） |
+| 已經停止開發的專案 | 外接磁碟 `/Volumes/workplace/project/預設專案/<專案>` | 只存放，不在那裡開工 |
+
+**外接磁碟的兩個性質**：
+
+1. 它**會被系統自動卸載並 fsck 修復**（實測 2026-12-24 18:41、2026-12-25 07:33 各一次）
+   → 放在上面的東西會**中斷**（行程的 cwd 失效、資料庫連線斷掉）。
+2. 它是 exFAT → 會不斷產生 AppleDouble 副作用檔（`._*`）。
+
+所以：**正在開發的東西不能只存在那裡**，正本一律本機；外接磁碟那份降級成存檔副本。
+
+### 二、不留捷徑
+
+外接磁碟上的 `MCP/FBF_ENGINE` 原本是指向本機的**符號連結**（避免舊設定失效）。
+依「不要用捷徑鏡射專案」的原則，連結已移除，改留一份**說明檔**
+（`MCP/FBF_ENGINE/引擎已搬到本機.txt`）指明新位置——**說明檔不會讓人誤以為那裡還有引擎**，
+但也不會讓設定檔「看起來還能用」。
+
+### 三、搬移清單（2026-12-25 實作）
+
+| 項目 | 從 | 到 |
+|---|---|---|
+| 引擎程式碼 | 外接磁碟 `MCP/FBF_ENGINE`（整棵 119MB） | `~/Documents/預設專案/MCP/FBF_ENGINE`（2026-12-25 早上） |
+| 第三方 skill 池（128 個實體） | `~/.agents/skills` | `~/Documents/預設專案/SKILL`（DEC-054） |
+| 專案層 skill（`pdf-product-crops`、`website-data-collection`） | 外接磁碟 `SKILL/` | `~/Documents/預設專案/SKILL` |
+| NEXTFLOW-MVP 的 `fbf_engine.db` | 外接磁碟專案（journal 620 筆，比本機副本多 4 筆） | 本機專案（sqlite 一致性備份，journal 620 筆） |
+| 專案層 MCP 設定（`opencode.json`、`.mcp.json`、`~/.claude.json`） | 指向外接磁碟 | 全部改指本機 |
+
+**搬移後的驗證**：
+
+- 本機專案 `fbf.py engine tick --once` → `ok: true`、`errors: []`。
+- 本機 DB 與原本的外接磁碟 DB 內容一致（journal 620／works 13／outbox 123）。
+- 兩份專案檔案（W1／W2／規格／AGENTS.md）`diff -rq` → 只差那兩個 MCP 設定檔（已改本機）。
+- 所有已知設定檔（`~/.minimax/mcp.json`、`~/.claude.json`、`~/.config/opencode/opencode.json`、
+  專案層 `opencode.json`／`.mcp.json`）→ **不再有指向外接磁碟的引擎或專案路徑**。
+
+### 四、留下的殘留（無害，已確認）
+
+- `~/.claude.json` 裡有 1 處指向外接磁碟的舊字串，屬於**已封存專案**
+  （`產品各市場快速研究3`）的歷史紀錄欄位，不是設定值。
+- 兩個封存專案的目錄留在外接磁碟（`Text2SQL`、`中國法律智能知識庫` 等）——那正是它們該待的地方。
