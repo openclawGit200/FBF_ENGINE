@@ -4249,7 +4249,7 @@ live 正本（2026-12-17 07:3x）：
 
 ## DEC-056 — nanolize 精簡：只收斂重複 SQL，不為了湊體積目標刪註解或改結構（2026-12-25）
 
-**狀態**　ACTIVE（實作於分支 `nano/slim-baseline`，commit `ce2b6ec`）
+**狀態**　ACTIVE（**已合併進 `main`**，merge commit `0b58e57`；分支 `nano/slim-baseline` 已合併後刪除）
 **來源**　使用者指示（2026-12-25）：依 NVIDIA NVlabs/nanolize 官方文件建立基線、
 在獨立分支精簡、用自動化測試驗證、輸出前後對比報告，且「禁止虛構數據」。
 
