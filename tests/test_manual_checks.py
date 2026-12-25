@@ -40,6 +40,9 @@ def manual_check(check_id="AC-02", **over):
         "execution_kind": "manual",
         "manual_needs": "一個可收信的信箱（密碼走環境變數，不寫進正本）",
         "manual_how": "在後台按「寄測試信」，確認收件匣收到",
+        # **要不要人給關鍵資料**（2026-12-25 DEC-058）：待人測條款本來就
+        # 寫明了要人給什麼 → 這裡填空字串（＝已宣告過）。
+        "needs_user": "",
     }
     item.update(over)
     return item

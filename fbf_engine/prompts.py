@@ -94,6 +94,13 @@ ROLE_RULES: Dict[str, List[str]] = {
         "→ 改宣告成 `execution_kind=manual` ＋ `manual_needs`（需要什麼真實資源）"
         "＋ `manual_how`（人怎麼測）：引擎把它列進**待人測清單**，開發流程不判定，"
         "功能完成後由人測（人測結果用 `fbflow manual resolve` 記）。",
+        "**每條 check 都要宣告 `needs_user`**（2026-12-25 DEC-058，**必答**）："
+        "這條需不需要「人給的關鍵資料」才能測？不需要就填空字串"
+        "（本地 mock／本機暫存 DB／不可連的本地端口都算不需要——"
+        "**引擎自己造得出測試資料**）；需要就寫清楚要什麼，"
+        "而且 `execution_kind` 必須是 `manual`。"
+        "**宣告成 test 卻填了需要人給的資源 → 引擎擋**："
+        "那種條款會讓工作流在沒有任何錯誤的情況下停下來等人。",
         "**估時要按「大檔加權」**（2026-12-02 live 實測回饋）："
         "在**大檔（數 MB 級、內容內聯）**裡加一小段程式，"
         "實際耗時會遠超「加幾行」的直覺——"
@@ -238,6 +245,9 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "那類驗收在開發過程中跑不成，寫進去只會讓流程卡在 verify。"
         "→ 宣告成 `execution_kind=manual`，寫明 `manual_needs`（要備什麼真實資源）"
         "與 `manual_how`（人怎麼測）→ 引擎列進待人測清單，功能完成後由人測。",
+        "**每條 check 都要填 `needs_user`**（2026-12-25 DEC-058，**必答**）："
+        "需不需要「人給的關鍵資料」才能跑？不需要填空字串（並在 method 說明資料從哪來）；"
+        "需要就寫清楚要什麼——而且那一條的 `execution_kind` 必須是 `manual`。",
     ],
     workflow.BUILD: [
         "交出來之前先自檢：把壞的行為變成可執行的檢查，"
@@ -279,6 +289,10 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "**上一輪為什麼跑不成的原因如果是「需要真實資源」，"
         "這輪就把那條改宣告成 `execution_kind=manual` ＋ `manual_needs` ＋ `manual_how`**"
         "（2026-12-24 DEC-053）——不要再寫成一條跑不成的必驗 check。",
+        "**2026-12-25 DEC-058：每條都要填 `needs_user`**（必答）。"
+        "上一輪那條要人給端點／資料的 → `needs_user` 寫清楚要什麼、"
+        "`execution_kind` 改 `manual` → 它進待人測清單，**開發流程不再卡住**。"
+        "自己造得出資料的（本地 mock／暫存 DB／不可連的本地端口）→ 填空字串。",
     ],
     workflow.REWORK_BUILD: [
         "同施工：依對策與這一輪的驗收方式做，先自檢再交。",

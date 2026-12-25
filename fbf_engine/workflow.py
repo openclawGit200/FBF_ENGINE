@@ -126,6 +126,23 @@ MOCK_MARKERS: Tuple[str, ...] = (
     "mock", "monkeypatch", "fake", "stub", "假資料", "模擬", "改寫回傳",
 )
 
+#: **「要人給的關鍵資料」的措辭特徵**（2026-12-25 DEC-058）。
+#:
+#: 命中不代表「這條一定要人測」——它只代表**引擎要問一句**：
+#: 這條是不是要人給真實資源（信箱／SMTP 帳號／API 金鑰／使用者的端點…）？
+#: 命中卻沒在 `needs_user` 明說 → 擋下來要它講清楚。
+#:
+#: **措辭要精準**：像「使用者不會誤以為系統故障」這種句子不該命中
+#: （裡面有「使用者」但沒有「使用者提供」）。所以不比對單字，比對**片語**。
+REAL_RESOURCE_MARKERS: Tuple[str, ...] = (
+    "使用者提供", "由使用者提供", "使用者已提供", "使用者給", "待使用者",
+    "需使用者", "要使用者", "使用者端點", "用戶端點", "使用者測試資料",
+    "真人提供", "人工提供",
+    "真實信箱", "真實收件", "真實帳號", "真實密碼", "真實金鑰", "真實 token",
+    "api 金鑰", "金鑰", "smtp 帳號", "smtp 密碼", "smtp 帳密",
+    "需要填寫資料", "要填資料才能測", "需要提供資料",
+)
+
 #: 層級欄位的缺口代碼（新增於 DEC-022）。
 GAP_LAYER_MISSING = "layer.missing"
 GAP_LAYER_INVALID = "layer.invalid"
@@ -136,6 +153,11 @@ GAP_LAYER_OWNERSHIP_MISSING = "layer.ownership_missing"
 GAP_CHECK_LAYER_MISSING = "check.layer_missing"
 GAP_CHECK_LAYER_NOT_IN_WORK = "check.layer_not_in_work"
 GAP_CHECK_CHAIN_MOCKED = "check.chain_mocked"
+
+#: **宣告要人給的關鍵資料，卻宣告成引擎在開發流程要跑的條款**（DEC-058）。
+GAP_CHECK_NEEDS_USER_WITH_TEST = "check.needs_user_with_test"
+#: **看起來要人給的真實資源，卻沒明說要不要**（DEC-058）。
+GAP_CHECK_NEEDS_USER_UNDECLARED = "check.needs_user_undeclared"
 
 
 def normalize_layers(value: Any) -> List[str]:
@@ -614,6 +636,23 @@ GAP_HINTS: Dict[str, str] = {
         "（需要什麼真實資源：一個可收信的信箱／SMTP 帳號密碼／API 金鑰…）"
         "與 **manual_how**（人怎麼測：功能完成後做哪幾步）。"
         "沒有這兩句，人拿到待人測清單也不知道要備什麼、要怎麼測。"),
+    GAP_CHECK_NEEDS_USER_WITH_TEST: (
+        "這條 check 宣告成 **execution_kind=test**（引擎在開發流程要真的跑），"
+        "但 **needs_user** 寫了它需要人給的關鍵資料——**這兩件事互相矛盾**。\n"
+        "需要人給資料的條款（真實信箱／SMTP 帳號／API 金鑰／使用者的端點…）"
+        "**不能排在開發階段**：它會讓工作流在**沒有任何錯誤**的情況下停下來等人。\n"
+        "請改成 **`execution_kind=manual` ＋ `manual_needs` ＋ `manual_how`**——"
+        "引擎把它列進待人測清單，開發流程不判定，功能全部完成後由人測。\n"
+        "（若你其實造得出測試資料——本地 mock／本機暫存 DB／不可連的本地端口——"
+        "就把 `needs_user` 留空，並在 method 寫清楚資料從哪來。）"),
+    GAP_CHECK_NEEDS_USER_UNDECLARED: (
+        "這條 check 的 method／scope 提到**要人給的真實資源**"
+        "（信箱／SMTP 帳號／API 金鑰／使用者的端點…）。\n"
+        "請明確宣告 **`needs_user`**：不需要就填空字串（並說明資料從哪來："
+        "本地 mock／暫存 DB／不可連的本地端口…）；"
+        "需要就寫清楚要什麼，並把 `execution_kind` 改成 **manual**"
+        "（＋ `manual_needs`／`manual_how`）。\n"
+        "**引擎不猜**——這種條款放進開發流程就會在沒有錯誤的情況下把流程卡住。"),
     GAP_EVIDENCE_MISSING: (
         "某一筆 outputs 的證據核不到。最常見：path 寫成**逃出專案根的絕對路徑**，"
         "或檔案在盤上確實不存在。path 請填**相對專案根**的路徑（例：fbf-e2e-checklist.md）；"
@@ -973,7 +1012,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
             "note": "每條 check 必須指向一條已確認需求",
             "item_fields": ["id", "requirement_id", "method", "scope", "threshold",
                             "evidence", "required", "execution_kind", "layer",
-                            "manual_needs", "manual_how"],
+                            "manual_needs", "manual_how", "needs_user"],
         },
     },
     BUILD: {
@@ -1038,7 +1077,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
             "note": "每條 check 必須指向一條已確認需求",
             "item_fields": ["id", "requirement_id", "method", "scope", "threshold",
                             "evidence", "required", "execution_kind", "layer",
-                            "manual_needs", "manual_how"],
+                            "manual_needs", "manual_how", "needs_user"],
         },
     },
     REWORK_BUILD: {
@@ -1743,6 +1782,30 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
             # **待人測條款一定要說明需要什麼真實資源**——
             # 否則待人測清單只是「有一條沒測」，人拿到也不知道要備什麼。
             gaps.append(GAP_CHECK_MANUAL_NEEDS_MISSING)
+        if kind == EXEC_MANUAL and not manual_how:
+            # **人怎麼測**也要寫（DEC-053 原本只擋 needs）：
+            # 人拿到清單要知道「備好什麼之後，做哪幾步算過」。
+            gaps.append(GAP_CHECK_MANUAL_NEEDS_MISSING)
+
+        # **要不要人給關鍵資料**（2026-12-25 DEC-058）——
+        # 「這條能不能自己設計測試資料」是**必答題**，不是可選項。
+        #
+        # 兩道閘：
+        # 1. 說了要人給資源，卻宣告成 test（引擎在開發流程要真的跑）→ **擋**。
+        #    這種條款會讓工作流在**沒有任何錯誤**的情況下停下來等人。
+        # 2. method／scope 看起來要人給資源，卻**沒明說** → **擋**，
+        #    要它講清楚（不需要就填空字串）。
+        needs_user_raw = data.get("needs_user")
+        needs_user = _text(needs_user_raw)
+        declared_needs_user = needs_user_raw is not None
+        scope_text = _text(data.get("scope"))
+        probe = ("%s %s" % (method, scope_text)).lower()
+        resource_hits = [m for m in REAL_RESOURCE_MARKERS if m.lower() in probe]
+        if needs_user and kind != EXEC_MANUAL:
+            gaps.append(GAP_CHECK_NEEDS_USER_WITH_TEST)
+        if resource_hits and not declared_needs_user and kind != EXEC_MANUAL:
+            # 待人測條款本來就寫明了要人給什麼（`manual_needs`）→ 不用再問一次。
+            gaps.append(GAP_CHECK_NEEDS_USER_UNDECLARED)
         requirement = requirements.get(requirement_id)
         if requirement is None:
             gaps.append(GAP_CHECK_REQUIREMENT_UNKNOWN)
@@ -1795,6 +1858,9 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
             "layer": check_layer,
             "manual_needs": manual_needs,
             "manual_how": manual_how,
+            # **要不要人給關鍵資料**（2026-12-25 DEC-058）：
+            # 空字串＝不需要（引擎自己造得出資料）；非空＝要什麼。
+            "needs_user": needs_user,
         })
 
     # 已有驗收結果的 check 不可刪
@@ -2286,6 +2352,15 @@ FIELD_STANDARDS: Dict[str, Dict[str, str]] = {
     "manual_how": {"type": "字串",
                    "rule": "manual 條款建議填：人怎麼測（功能完成後做哪幾步、看到什麼算過）",
                    "example": "在後台按「寄測試信」，確認收件匣收到那封信"},
+    "needs_user": {"type": "字串（**必答**）",
+                   "rule": "**這條需不需要「人給的關鍵資料」才能測？**\n"
+                           "- 不需要 → 填空字串（本地 mock／本機暫存 DB／"
+                           "不可連的本地端口都算「不需要」，因為引擎自己造得出）。\n"
+                           "- 需要（真實信箱／SMTP 帳號／API 金鑰／使用者的端點…）"
+                           "→ 寫清楚要什麼，**而且 `execution_kind` 必須是 `manual`**："
+                           "這種條款排進開發流程，會讓工作流在**沒有任何錯誤**的情況下"
+                           "停下來等人給資料。",
+                   "example": ""},
     "layer": {"type": "logic／chain／output",
               "rule": "這條 check 驗的是哪一層：logic（邏輯，mock 可驗）／"
                       "chain（鏈路，上下游真的動，**必須真打**）／"
@@ -2753,13 +2828,13 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
             conn.execute(
                 "INSERT INTO checks(work_id, id, requirement_id, method, scope, threshold,"
                 " evidence, required, execution_kind, layer, manual_needs, manual_how,"
-                " created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " needs_user, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (work_id, check["id"], check["requirement_id"], check["method"],
                  check["scope"], check["threshold"], check["evidence"], check["required"],
                  check["execution_kind"], check.get("layer") or None,
                  check.get("manual_needs") or None, check.get("manual_how") or None,
-                 store.now()))
+                 check.get("needs_user"), store.now()))
         # **改成待人測要留痕跡**（2026-12-24 DEC-053）：
         # 從必驗改成 manual＝這條從「開發流程要擋」變成「等人測」→
         # 人必須看得見是誰改的、要備什麼真實資源。

@@ -667,6 +667,11 @@ CREATE TABLE IF NOT EXISTS checks (
     -- 必驗集合，改列待人測清單，由功能完成後的人來測。
     manual_needs   TEXT,                     -- 需要什麼真實資源（人測前要備好什麼）
     manual_how     TEXT,                     -- 人怎麼測（功能完成後的步驟）
+    -- **這條要不要「人給的關鍵資料」**（2026-12-25 DEC-058）。
+    -- 空＝不需要（引擎自己造得出測試資料）；非空＝要什麼（真實信箱／SMTP 帳號／
+    -- 使用者的端點…）。**宣告成 test 卻填了非空 → 擋**：
+    -- 那種條款會讓工作流在沒有錯誤的情況下停下來等人給資料。
+    needs_user     TEXT,
     created_at     TEXT NOT NULL,
     PRIMARY KEY (work_id, id)
 );
@@ -950,6 +955,9 @@ MIGRATIONS = [
     # 既有專案的資料庫是舊 schema 建的 → 第一次用到就會炸 → 必須有遷移。
     ("checks", "manual_needs", "TEXT"),
     ("checks", "manual_how", "TEXT"),
+    # **要不要人給關鍵資料**（2026-12-25 DEC-058）：既有 check 一律 NULL
+    #（＝還沒宣告過）→ **不追溯擋既有資料**，gate 只作用在新交件。
+    ("checks", "needs_user", "TEXT"),
     ("solutions", "priority", "TEXT"),
     ("project_reviews", "closure_stats", "TEXT"),
     ("project_reviews", "human_feedback", "TEXT"),
