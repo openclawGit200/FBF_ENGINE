@@ -2702,7 +2702,8 @@ class Coordinator:
             # **門檻／required 被放寬**另外逐條附上「人要走的下一步」
             # （2026-11-30，補引擎缺口②：不可達的門檻要有出路）。
             details = (workflow.explain_form(work["state"], payload)
-                       + workflow.explain_threshold_revision(self.conn, work, payload))
+                       + workflow.explain_threshold_revision(self.conn, work, payload)
+                       + workflow.explain_check_fields(work, payload))
             self._mark_submission(submission["id"], SUB_REJECTED, gaps, details)
             store.record_decision(self.conn, scan_id, "rejected", target_id=work["id"],
                                   from_state=work["state"], submission_id=submission["id"],

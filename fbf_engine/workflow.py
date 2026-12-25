@@ -612,7 +612,10 @@ GAP_HINTS: Dict[str, str] = {
         "/evidence/required/execution_kind。補完才進 verify；verify 不收自由格式的結果，"
         "結果的 id 必須就是 checks 表的題號（整張單不該有空白欄位）。"
     ),
-    GAP_CHECK_FIELD_MISSING: "有 check 缺欄位；每條要有 id、requirement_id、method、scope、threshold、evidence、required、execution_kind。",
+    GAP_CHECK_FIELD_MISSING: (
+        "有 check 缺欄位或形狀不對；每條要有 id、requirement_id、method、scope、threshold、"
+        "evidence、required、execution_kind。"
+        "`evidence` 填字串或指紋物件 {path, size, sha256}（物件要有 path）。"),
     GAP_CHECK_LAYER_MISSING: (
         "有 check 沒標驗證層級——每條要標 logic（邏輯）／chain（鏈路）／output（產出）"
         "哪一層，以及用什麼方式取證（mock／真打／人工看）。"),
@@ -1138,6 +1141,43 @@ def _normalize_rework_type(value: Any) -> str:
 
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+#: check 的 `evidence` 欄位**接受兩種形狀**（2026-12-25 DEC-059）。
+#:
+#: 1. **字串**：說明「要附什麼證據」（例："research/待確認清單.md 的 DEP-04 狀態行"）。
+#: 2. **指紋物件** `{path, size, sha256}`：引擎其他地方的檔案指紋都是這個形狀
+#:    （build 的 outputs、verify 的 `results[].evidence`）。
+#:
+#: **為什麼兩種都收**（live 實測 2026-12-25）：
+#: 守衛本來只認字串，而角色照引擎的指紋慣例交 `{path,size,sha256}` →
+#: 被判 `check.field_missing` → **連退 4 次、觸發退件上限、工作流停在待人裁決**。
+#: 角色每一格都填滿了，卻被告知「缺欄位」——那是**契約的形狀沒講清楚**，不是它做錯。
+#: 更關鍵的是：通用表單檢查（`_is_empty`）對同一個物件是放行的，
+#: **兩個守衛對同一份契約講法不一致** → 角色無論怎麼改都過不了。
+EVIDENCE_STANDARD = ("字串（要附什麼證據）或指紋物件 {path, size, sha256}"
+                     "（物件必須有 path）")
+EVIDENCE_EXAMPLE = ('"research/待確認清單.md" 或 '
+                    '{"path": "research/待確認清單.md", "size": 13907, '
+                    '"sha256": "6bcfbbdb510877405bf8e4aa93b4bf216941e0de31de9a4"}')
+
+
+def _evidence_present(value: Any) -> bool:
+    """`evidence` 這一格算不算有填（字串或指紋物件都算）。"""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, dict):
+        return bool(_text(value.get("path")).strip())
+    return False
+
+
+def _evidence_text(value: Any) -> str:
+    """把 `evidence` 正規化成要存進 TEXT 欄的字串（物件存成 JSON，不丟資訊）。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return ""
 
 
 def _num(value: Any) -> Optional[float]:
@@ -1772,10 +1812,19 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
         kind = _text(data.get("execution_kind")) or EXEC_TEST
         if kind not in EXEC_KINDS:
             kind = EXEC_TEST
-        missing = [f for f in ("id", "requirement_id", "method", "scope", "threshold",
-                               "evidence") if not _text(data.get(f))]
+        missing = [f for f in ("id", "requirement_id", "method", "scope", "threshold")
+                   if not _text(data.get(f))]
+        if not _evidence_present(data.get("evidence")):
+            # **`evidence` 兩種形狀都收**（2026-12-25 DEC-059）：
+            # 字串或指紋物件 `{path,size,sha256}`。
+            # 舊寫法用 `_text()` → 物件被當成「沒填」→ 明明填滿了卻被退件。
+            missing.append("evidence")
         if missing:
-            gaps.append(GAP_CHECK_FIELD_MISSING)
+            # **同一個缺口代碼只報一次**（2026-12-25 DEC-059）：
+            # 三條 check 各缺一格 → 三個一樣的代碼 → 退件理由讀起來像「壞掉三次」。
+            # 哪一格壞由 `explain_check_fields` 逐條說清楚。
+            if GAP_CHECK_FIELD_MISSING not in gaps:
+                gaps.append(GAP_CHECK_FIELD_MISSING)
         manual_needs = _text(data.get("manual_needs"))
         manual_how = _text(data.get("manual_how"))
         if kind == EXEC_MANUAL and not manual_needs:
@@ -1852,7 +1901,7 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
             "method": method,
             "scope": _text(data.get("scope")),
             "threshold": threshold,
-            "evidence": _text(data.get("evidence")),
+            "evidence": _evidence_text(data.get("evidence")),
             "required": required,
             "execution_kind": kind,
             "layer": check_layer,
@@ -2610,6 +2659,46 @@ def explain_threshold_revision(conn: sqlite3.Connection, work: Dict[str, Any],
             "那要由**人**核准一次修訂。",
             "請人執行：%s（核准一次只對一次修訂有效；只影響這一張單的這一條 check）"
             % command))
+    return details
+
+
+def explain_check_fields(work: Dict[str, Any],
+                         payload: Dict[str, Any]) -> List[Dict[str, str]]:
+    """**逐條 check 說明「哪一格形狀不對」**（2026-12-25 DEC-059）。
+
+    **為什麼要這一段**：守衛判「缺欄位」時只給一個缺口代碼，
+    角色收到的是「有 check 缺欄位」——**它每一格都填滿了**，
+    卻被告知缺欄位 → 只能瞎猜（live 實測：連改 4 次，最後把 layer 改掉了）。
+
+    這裡把守衛真正擋下的那一格講清楚：**哪一條 check 的哪一欄**、
+    標準是什麼、範例長什麼樣。
+
+    **只講「有值但守衛不認」的格子**——
+    真的沒填（缺欄位／空字串）由 `explain_form` 講，避免同一件事講兩遍。
+    """
+    details: List[Dict[str, str]] = []
+    for index, item in enumerate(_as_list(payload.get("checks"))):
+        data = _as_dict(item)
+        check_id = _text(data.get("id")) or ("checks[%d]" % index)
+        for field in ("id", "requirement_id", "method", "scope", "threshold", "evidence"):
+            value = data.get(field)
+            if _is_empty(value):
+                continue          # 沒填 → `explain_form` 已經講過
+            if field == "evidence":
+                acceptable = _evidence_present(value)
+                standard = EVIDENCE_STANDARD
+                example = EVIDENCE_EXAMPLE
+            else:
+                acceptable = bool(_text(value))
+                standard = "字串"
+                example = ""
+            if acceptable:
+                continue
+            details.append(_explain_detail(
+                GAP_CHECK_FIELD_MISSING, "%s.%s" % (check_id, field),
+                "形狀不對：這一格要「%s」，你給的是%s。"
+                % (standard, _typename(value)),
+                standard, example))
     return details
 
 

@@ -236,6 +236,9 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "**每條 check 要標 layer**（logic／chain／output）——"
         "標了 chain 就**必須真打**，用 mock 驗鏈路層會被引擎擋下"
         "（這就是 W-010 栽的坑：鏈路層沒人負責、驗收 PASS 但上線即壞）。",
+        "**每條 check 的 `evidence` 兩種填法都收**（2026-12-25 DEC-059）："
+        "字串（要附什麼證據）或指紋物件 `{path, size, sha256}`——"
+        "物件必須有 `path`；其他欄位（method／scope／threshold）都是字串。",
         "**判準要指向具體東西**（2026-12-15 DEC-041）："
         "哪個檔案、哪個端點、哪個欄位、跑哪條指令。",
         "「畫面合理」「UX 順」「大致可用」這種判不出結果的描述＝空泛驗收，"

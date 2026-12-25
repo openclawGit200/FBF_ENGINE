@@ -4456,3 +4456,72 @@ method 寫「執行前提：後端已實作完成且**使用者已提供**測試
 - `~/.claude.json` 裡有 1 處指向外接磁碟的舊字串，屬於**已封存專案**
   （`產品各市場快速研究3`）的歷史紀錄欄位，不是設定值。
 - 兩個封存專案的目錄留在外接磁碟（`Text2SQL`、`中國法律智能知識庫` 等）——那正是它們該待的地方。
+
+---
+
+## DEC-059 — check 的 `evidence`：形狀契約要跟引擎自己的指紋慣例一致（2026-12-25）
+
+**狀態**　ACTIVE（已實作於 `main`，尚未推送）
+**來源**　live 實例（NEXTFLOW-MVP **W-013**，2026-12-25 14:57 停擺）＋程式碼比對。
+
+### 一、病根：不是 agent 做錯，是守衛的形狀契約錯了
+
+live 實測（2026-12-25 15:01 查正本）：
+
+| 事實 | 證據 |
+|---|---|
+| W-013 在 `acceptance_design` 棒被退 **4 次** | `decisions` 93～96（14:47／14:50／14:52／14:57） |
+| 每次退的理由都是 `check.field_missing` | 同上 `gaps` 欄 |
+| 引擎上限是 **3 次** → 超過就標待人處理 | `engine.py` `MAX_STAGE_REJECTIONS = 3` |
+| 那時起工單 `awaiting_human=1`、`awaiting_reason=submit_rejected` | `works` W-013 |
+| **沒有任何開著的 task**（不是「跑不動」，是沒東西可跑） | `tasks` 查 `status='open'` 為空 |
+
+**PLANNER 交的三條 check 每一格都填滿了**（id／requirement_id／method／scope／threshold／
+required／execution_kind／layer 全部有值），唯一被挑出來的是 `evidence`——
+它交的是指紋物件 `{path, size, sha256}`，**那正是引擎其他地方的標準形**
+（build 的 `outputs`、verify 的 `results[].evidence`）。
+
+而守衛用 `_text()` 判「有沒有填」→ 物件不是字串 → 回空字串 → **被當成沒填**。
+
+**更關鍵的是兩個守衛講法不一致**：通用表單檢查（`_is_empty`）對非空物件是**放行**的，
+專屬守衛卻說缺欄位 → 角色無論怎麼改都過不了。
+
+### 二、第二個病根：退件理由沒指出是哪一格
+
+PLANNER 收到的退件理由只有「有 check 缺欄位；每條要有 id、requirement_id、method、
+scope、threshold、evidence、required、execution_kind。」——**它每一格都填滿了**。
+
+→ 只能瞎猜：live 上連改 4 次，最後一次（14:57）連 `layer` 都改掉了，
+反而多了一個 `check.layer_missing`。三次機會就這樣燒在猜謎上。
+
+### 三、裁決
+
+1. **`evidence` 兩種形狀都收**：字串（要附什麼證據）或指紋物件 `{path, size, sha256}`。
+   物件**必須有 `path`**（沒有指紋錨點 ＝ 等於沒填 → 擋）。
+2. **退件理由要指名**：新增 `workflow.explain_check_fields()`——
+   講清楚「**哪一條 check 的哪一欄**、標準是什麼、範例長什麼樣」；
+   引擎把它併進退件說明（`_rejection_note`）。
+3. **提示詞講清楚**：acceptance_design 的派工提示詞多一句
+   「`evidence` 填字串或 `{path, size, sha256}`，物件必須有 `path`」。
+4. **存得起來**：物件形狀存成 JSON 進 `checks.evidence`（TEXT 欄），不丟 path 與雜湊。
+
+### 四、為什麼不動其他東西
+
+- **不改退件上限**（3 次）：那條規則本身是對的（防無限繞圈），
+  壞掉的是「被退的理由不具體」，不是「上限太緊」。
+- **不自動把失敗的 check 轉成待人測**：那會變成繞過途徑（DEC-058 同一條原則）。
+- **不代角色交件**：修的是引擎，不是替 PLANNER 做完它那一棒。
+
+### 五、驗證
+
+- 重現（修之前）：用 live 的 `S-000088` payload 餵守衛 → `['check.field_missing','check.field_missing','check.field_missing']`；
+  同一份 payload 把 `evidence` 改成字串 → **gaps 空**。
+- 修之後：live 的 `S-000088`／`S-000089`／`S-000090` 三份 payload → **全部通過**。
+- 新增 `tests/test_check_evidence_shape.py`（8 項）；**舊碼跑同一支測試 → 5 項失敗**（真的回歸測試）。
+- 全套 **1007 passed ＋ 16 subtests**（原 999）。
+
+### 六、生效條件（跟 DEC-058 同一個限制）
+
+**已在跑的 MCP server 是舊碼** → 要重啟 session（或 `/mcp reconnect`）才會套用新守衛。
+NEXTFLOW-MVP 的四個 MCP server 行程（PID 48860／49144／49242／49350）啟動於 14:31，
+載的是 11:36 的碼 → **必須重載**，否則 PLANNER 會再用舊守衛被退。
