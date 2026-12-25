@@ -24,8 +24,10 @@ from tests import is_sidecar
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 #: 掃描時跳過的目錄。
+#: `.codegraph`、`.nanolize` 是**工具的執行期狀態**（索引、凍結基線），
+#: 不是套件內容，而且裡面本來就會記住本機路徑——跟 `.git`、`__pycache__` 同類。
 SKIP_DIRS = {"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-             ".codegraph"}
+             ".codegraph", ".nanolize"}
 SKIP_FILES = {os.path.basename(__file__), "HANDOFF.md", "README.original.local.md"}
 
 #: 不得出現的字樣。**大小寫不敏感**，且同時擋 `/` 與 `\` 兩種分隔符——
