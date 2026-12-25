@@ -1115,7 +1115,7 @@ def _num(value: Any) -> Optional[float]:
 
 
 def load_work(conn: sqlite3.Connection, work_id: str) -> Optional[Dict[str, Any]]:
-    row = conn.execute("SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
+    row = store.fetch_work(conn, work_id)
     return dict(row) if row else None
 
 
@@ -1388,14 +1388,13 @@ def resolve_manual_check(conn: sqlite3.Connection, work_id: str, check_id: str,
         return {"ok": False, "error": "工單 %s 不存在" % work_id}
     round_no = current_round(work)
     conn.execute(
-        "INSERT OR REPLACE INTO results(work_id, check_id, round, status, reason,"
-        " evidence_id, created_at) VALUES (?,?,?,?,?,?,?)",
+        store.SQL_RESULT_UPSERT,
         (work_id, check_id, round_no, MANUAL_RESOLVE_STATUSES[key],
          _text(note) or "人測結果：%s" % key, None, store.now()))
     store.journal(conn, "manual.resolved", work_id, actor=actor,
                   detail={"check_id": check_id, "status": key, "note": _text(note)})
     verdict = compute_verdict(conn, work_id)
-    conn.execute("UPDATE works SET verdict = ?, updated_at = ? WHERE id = ?",
+    conn.execute(store.SQL_WORK_SET_VERDICT,
                  (verdict, store.now(), work_id))
     return {"ok": True, "work_id": work_id, "check_id": check_id,
             "status": key, "verdict": verdict}
@@ -2113,8 +2112,7 @@ def instructions_for(conn: sqlite3.Connection, work: Dict[str, Any],
     wanted = {t for t in (skill, requirement_id) if t}
 
     rows = conn.execute(
-        "SELECT id, work_id, tags, problem, solution, created_at"
-        " FROM work_instructions ORDER BY id DESC").fetchall()
+        store.SQL_WORK_INSTRUCTIONS).fetchall()
     matched: List[Dict[str, Any]] = []
     for row in rows:
         if row["work_id"] == work["id"]:
@@ -2709,7 +2707,7 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
     work_id = work["id"]
     round_no = current_round(work)
     if stage == DESIGN:
-        conn.execute("DELETE FROM solutions WHERE work_id = ?", (work_id,))
+        conn.execute(store.SQL_DELETE_SOLUTIONS_BY_WORK, (work_id,))
         _store_solutions(conn, work_id, data.get("solutions", []),
                          data.get("design_note"), round_no)
 
@@ -2750,7 +2748,7 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
                     raise ValueError("check %s 的門檻不可放寬" % check["id"])
                 if check["id"] not in revised:
                     revised.append(check["id"])
-        conn.execute("DELETE FROM checks WHERE work_id = ?", (work_id,))
+        conn.execute(store.SQL_DELETE_CHECKS_BY_WORK, (work_id,))
         for check in new_checks:
             conn.execute(
                 "INSERT INTO checks(work_id, id, requirement_id, method, scope, threshold,"
@@ -2818,14 +2816,13 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
             ev = item.get("evidence") or {}
             evidence_id = ev.get("id") or None
             conn.execute(
-                "INSERT OR REPLACE INTO results(work_id, check_id, round, status, reason,"
-                " evidence_id, created_at) VALUES (?,?,?,?,?,?,?)",
+                store.SQL_RESULT_UPSERT,
                 (work_id, item["id"], round_no, item["status"], item["reason"],
                  evidence_id, store.now()))
 
     elif stage == ADJUDICATE:
         if data.get("action") == "close":
-            conn.execute("UPDATE works SET verdict = ?, updated_at = ? WHERE id = ?",
+            conn.execute(store.SQL_WORK_SET_VERDICT,
                          (compute_verdict(conn, work_id), store.now(), work_id))
             # **結案時把可重用的經驗寫進 WI 表**（2026-11-26 使用者裁決）。
             # 沒有就完全不寫——不製造噪音是這張表能被信任的前提。

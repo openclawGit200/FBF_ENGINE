@@ -17,7 +17,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import paths, workflow
+from . import paths, store, workflow
 
 
 def rule_sources() -> List[str]:
@@ -62,9 +62,7 @@ def _confirmed_requirements(project_root: str) -> List[Dict[str, Any]]:
         conn = sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True)
         try:
             rows = conn.execute(
-                "SELECT id, text, success_criterion FROM requirements"
-                " WHERE confirmed_at IS NOT NULL AND confirmed_at <> ''"
-                " ORDER BY id").fetchall()
+                store.SQL_REQUIREMENT_CONFIRMED).fetchall()
         finally:
             conn.close()
     except sqlite3.Error:
@@ -458,7 +456,7 @@ def render_session_prompt(conn: sqlite3.Connection, session_id: str,
                           project_code: str = "") -> str:
     """渲染**這個 session** 的私有提示詞。"""
     row = conn.execute(
-        "SELECT * FROM roles WHERE session_id = ?", (session_id,)).fetchone()
+        store.SQL_ROLE_BY_SESSION, (session_id,)).fetchone()
     if row is None:
         row = conn.execute(
             "SELECT * FROM roles WHERE role = ? ORDER BY created_at LIMIT 1",
@@ -495,8 +493,7 @@ def render_session_prompt(conn: sqlite3.Connection, session_id: str,
     lines.append("")
 
     if task is not None:
-        work = conn.execute("SELECT * FROM works WHERE id = ?",
-                            (task["work_id"],)).fetchone() if task["work_id"] else None
+        work = store.fetch_work(conn, task["work_id"]) if task["work_id"] else None
         lines.append("## 你現在這一棒")
         lines.append("- task_id: %s" % task["id"])
         if work is not None:

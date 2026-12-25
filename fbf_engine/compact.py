@@ -24,7 +24,7 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import hostact, receipts
+from . import hostact, receipts, store
 
 #: 多久算「離上一次 compact 超過半小時」（秒）。
 COMPACT_REPEAT_SECONDS = 30 * 60
@@ -291,7 +291,7 @@ def inspect_session(session_id: str, agent: str = "",
 def mode_of(conn: sqlite3.Connection) -> str:
     """這個專案現在用哪一種收合方式。"""
     row = conn.execute(
-        "SELECT value FROM settings WHERE key = ?", (MODE_SETTING,)).fetchone()
+        store.SQL_SETTING_VALUE, (MODE_SETTING,)).fetchone()
     value = (row["value"] if row else "") or ""
     return value if value in MODES else DEFAULT_MODE
 

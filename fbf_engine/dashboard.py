@@ -351,7 +351,7 @@ def collect_state(conn: sqlite3.Connection) -> Dict[str, Any]:
         # **當前專案代碼那一輪的結案審**（2026-11-28：專案代碼是生命週期的錨點）。
         code = store.get_setting(conn, "project_code", "")
         review_row = conn.execute(
-            "SELECT * FROM project_reviews WHERE id = ?",
+            store.SQL_PROJECT_REVIEW_BY_ID,
             (code,)).fetchone()
         project_review = dict(review_row) if review_row else None
     except sqlite3.DatabaseError:

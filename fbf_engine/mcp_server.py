@@ -1092,7 +1092,7 @@ class MCPServer:
                        "contract": workflow.issue_stage_contract(issue["state"]),
                        "last_rejection": workflow.last_rejection(conn, "issue", target_id)})
         if kind == "requirement":
-            requirement = conn.execute("SELECT * FROM requirements WHERE id = ?",
+            requirement = conn.execute(store.SQL_REQUIREMENT_BY_ID,
                                        (target_id,)).fetchone()
             if requirement is None:
                 return fail(CODE_NOT_FOUND, "找不到需求 %s" % target_id)
@@ -1114,8 +1114,7 @@ class MCPServer:
             # 也可以是 `all`（看全部）。
             if target_id == "all":
                 rows = conn.execute(
-                    "SELECT id, work_id, tags, problem, solution, created_at"
-                    " FROM work_instructions ORDER BY id DESC").fetchall()
+                    store.SQL_WORK_INSTRUCTIONS).fetchall()
                 return ok({"kind": "instruction", "instructions": [
                     {"id": r["id"], "work_id": r["work_id"],
                      "tags": json.loads(r["tags"] or "[]"),
@@ -1127,7 +1126,7 @@ class MCPServer:
             return ok({"kind": "instruction", "work_id": target_id,
                        "instructions": workflow.instructions_for(
                            conn, work, limit=workflow.WI_MAX_IN_PROMPT)})
-        milestone = conn.execute("SELECT * FROM milestones WHERE id = ?",
+        milestone = conn.execute(store.SQL_MILESTONE_BY_ID,
                                  (target_id,)).fetchone()
         if milestone is None:
             return fail(CODE_NOT_FOUND, "找不到里程碑 %s" % target_id)
@@ -1140,8 +1139,7 @@ class MCPServer:
         conn = coordinator.conn
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
             return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
-        task = conn.execute("SELECT * FROM tasks WHERE id = ?",
-                            (str(args["task_id"]),)).fetchone()
+        task = store.fetch_task(conn, str(args["task_id"]))
         if task is None:
             return fail(CODE_TASK_STALE, "找不到這個 task")
         if task["assigned_session"] != session_id:
@@ -1189,8 +1187,7 @@ class MCPServer:
         conn = coordinator.conn
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
             return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
-        task = conn.execute("SELECT * FROM tasks WHERE id = ?",
-                            (str(args["task_id"]),)).fetchone()
+        task = store.fetch_task(conn, str(args["task_id"]))
         if task is None:
             return fail(CODE_TASK_STALE, "找不到這個 task")
         if task["assigned_session"] != session_id:
@@ -1399,14 +1396,12 @@ class MCPServer:
             "SELECT * FROM tasks WHERE assigned_session = ? AND status = 'open'"
             " ORDER BY created_at", (session_id,)).fetchall()
         current = conn.execute(
-            "SELECT * FROM milestones WHERE state <> 'done' ORDER BY seq LIMIT 1").fetchone()
+            store.SQL_MILESTONE_NEXT).fetchone()
         awaiting = coordinator.awaiting_list()
         # 已確認需求清單：PLANNER 的 decompose 需要它取得 requirement_id。
         # 沒有這個就得到「我無法確定哪些需求被確認」然後回頭問人（實測踩過）。
         requirements = conn.execute(
-            "SELECT id, text, success_criterion FROM requirements"
-            " WHERE confirmed_at IS NOT NULL AND confirmed_at <> ''"
-            " ORDER BY id").fetchall()
+            store.SQL_REQUIREMENT_CONFIRMED).fetchall()
         works = conn.execute(
             "SELECT id, title, state, version FROM works WHERE state <> 'closed'"
             " AND COALESCE(superseded_by, '') = '' ORDER BY id").fetchall()

@@ -38,6 +38,140 @@ LEASE_COORDINATOR = "coordinator"
 LEASE_TTL_SECONDS = 30
 
 
+# ---------------------------------------------------------------- 共用 SQL 樣板
+#
+# 同一條 SQL 散落在多處 → 收斂成這裡的模組層常數，呼叫端寫 `store.SQL_XXX`。
+# SQL 字串本身只留一份：改欄位只改這裡，不會漏改某一處。
+# 命名：`SQL_<表>_<用途>`。**這裡只放 SQL，不放流程判斷。**
+
+# --- counters
+SQL_COUNTER_COUNT_BY_NAME = "SELECT COUNT(*) AS n FROM counters WHERE name = ?"
+SQL_COUNTER_INSERT_ONE = ("INSERT INTO counters(name, value) VALUES (?, 1)"
+                           " ON CONFLICT(name) DO NOTHING")
+SQL_COUNTER_INSERT_ZERO = ("INSERT INTO counters(name, value) VALUES (?, 0)"
+                            " ON CONFLICT(name) DO NOTHING")
+SQL_COUNTER_INCREMENT = "UPDATE counters SET value = value + 1 WHERE name = ?"
+SQL_COUNTER_RESET = "UPDATE counters SET value = 0 WHERE name = ?"
+SQL_COUNTER_VALUE = "SELECT value FROM counters WHERE name = ?"
+
+# --- tasks
+SQL_TASK_BY_ID = "SELECT * FROM tasks WHERE id = ?"
+SQL_TASK_IDS_OPEN_BY_STAGE = "SELECT id FROM tasks WHERE stage = ? AND status = 'open'"
+SQL_TASK_COUNT_OPEN_BY_STAGE = ("SELECT COUNT(*) AS n FROM tasks"
+                                 " WHERE stage = ? AND status = 'open'")
+SQL_TASK_COUNT_OPEN = "SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'"
+SQL_TASK_COUNT_OPEN_BY_ASSIGNEE = ("SELECT COUNT(*) AS n FROM tasks"
+                                   " WHERE assigned_session = ? AND status = 'open'"
+                                   " AND stage <> ?")
+SQL_TASK_COUNT_OPEN_BY_ISSUE = "SELECT COUNT(*) AS n FROM tasks WHERE issue_id = ? AND status = 'open'"
+SQL_TASK_SET_DONE = "UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?"
+SQL_TASK_SET_CANCELLED = "UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?"
+SQL_TASK_CANCEL_BY_SESSION = ("UPDATE tasks SET status = 'cancelled', updated_at = ?"
+                               " WHERE assigned_session = ? AND status = 'open'")
+SQL_TASK_CANCEL_BY_WORK = ("UPDATE tasks SET status = 'cancelled', updated_at = ?"
+                            " WHERE work_id = ? AND status = 'open'")
+#: 新開一棒（issue_id／milestone_id 留空）。
+SQL_TASK_INSERT_WORK_ONLY = ("INSERT INTO tasks(id, work_id, issue_id, milestone_id, stage,"
+                              " assigned_session, assigned_role, status, created_at, updated_at)"
+                              " VALUES (?,?,NULL,NULL,?,?,?, 'open', ?, ?)")
+#: 新開一棒（issue_id／milestone_id 由呼叫端給）。
+SQL_TASK_INSERT = ("INSERT INTO tasks(id, work_id, issue_id, milestone_id, stage,"
+                   " assigned_session, assigned_role, status, created_at, updated_at)"
+                   " VALUES (?,?,?,?,?,?,?, 'open', ?, ?)")
+SQL_TASK_OPEN_ROWS = ("SELECT t.id AS task_id, t.work_id, t.issue_id, t.stage,"
+                      " t.assigned_session,       t.assigned_role, t.created_at"
+                      " FROM tasks t WHERE t.status = 'open'")
+#: 同階段的上一棒（`%s` 換 work_id／issue_id 欄位）。
+SQL_TASK_LAST_ASSIGNED_BY_COLUMN = ("SELECT assigned_session FROM tasks WHERE %s = ?"
+                                     " AND stage = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+
+# --- works
+SQL_WORK_BY_ID = "SELECT * FROM works WHERE id = ?"
+SQL_WORK_VERSION_BY_ID = "SELECT version FROM works WHERE id = ?"
+SQL_WORK_COUNT_LIVE = ("SELECT COUNT(*) AS n FROM works WHERE state <> ?"
+                        " AND COALESCE(superseded_by, '') = ''")
+SQL_WORK_COUNT_LIVE_BY_MILESTONE = ("SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?"
+                                     " AND state <> ? AND COALESCE(superseded_by, '') = ''")
+SQL_WORK_COUNT_BY_MILESTONE = "SELECT COUNT(*) AS n FROM works WHERE milestone_id = ?"
+SQL_WORK_COUNT_AWAITING = "SELECT COUNT(*) AS n FROM works WHERE awaiting_human = 1"
+SQL_WORK_LIVE_IDS = ("SELECT id, state, depends_on FROM works WHERE state <> ?"
+                     " AND COALESCE(superseded_by, '') = '' AND awaiting_human = 0")
+SQL_WORK_SET_AWAITING = ("UPDATE works SET awaiting_human = 1, awaiting_reason = ?,"
+                          " updated_at = ? WHERE id = ?")
+SQL_WORK_SET_VERDICT = "UPDATE works SET verdict = ?, updated_at = ? WHERE id = ?"
+#: 標待人處理（`%s` 換 works／issues 表名）。
+SQL_WORK_SET_TABLE_AWAITING = ("UPDATE %s SET awaiting_human = 1, awaiting_reason = ?,"
+                                " updated_at = ? WHERE id = ?")
+
+# --- roles
+SQL_ROLE_BY_ROLE_AND_NAME = "SELECT * FROM roles WHERE role = ? AND short_name = ?"
+SQL_ROLE_SESSION_BY_ROLE_AND_NAME = "SELECT session_id FROM roles WHERE role = ? AND short_name = ?"
+SQL_ROLE_BY_SESSION = "SELECT * FROM roles WHERE session_id = ?"
+SQL_ROLE_AGENT_BY_SESSION = "SELECT agent FROM roles WHERE session_id = ?"
+SQL_ROLE_ENGINE_VERSION_BY_SESSION = "SELECT engine_version FROM roles WHERE session_id = ?"
+SQL_ROLES_WITH_SESSION = ("SELECT role, short_name, session_id FROM roles"
+                           " WHERE session_id IS NOT NULL AND session_id <> ''")
+SQL_ROLES_ACTIVE = ("SELECT role, session_id FROM roles WHERE status = 'active'"
+                    " AND session_id IS NOT NULL AND session_id <> ''")
+SQL_ROLES_ROLE_AND_NAME = "SELECT role, short_name FROM roles"
+
+# --- milestones
+SQL_MILESTONE_BY_ID = "SELECT * FROM milestones WHERE id = ?"
+SQL_MILESTONE_NEXT = "SELECT * FROM milestones WHERE state <> 'done' ORDER BY seq LIMIT 1"
+SQL_MILESTONE_COUNT_BY_STATE = "SELECT COUNT(*) AS n FROM milestones WHERE state = ?"
+SQL_MILESTONE_SET_STATE = "UPDATE milestones SET state = ?, updated_at = ? WHERE id = ?"
+
+# --- issues
+SQL_ISSUE_SET_AWAITING = ("UPDATE issues SET awaiting_human = 1, awaiting_reason = ?,"
+                           " updated_at = ? WHERE id = ?")
+SQL_ISSUE_LIVE_IDS = "SELECT id, state FROM issues WHERE state <> ? AND awaiting_human = 0"
+
+# --- submissions
+SQL_SUBMISSION_BY_ID = "SELECT * FROM submissions WHERE id = ?"
+SQL_SUBMISSION_SET_STATUS = "UPDATE submissions SET status = ?, gaps = ?, updated_at = ? WHERE id = ?"
+SQL_SUBMISSION_COUNT_OPEN_BY_TASK = "SELECT COUNT(*) AS n FROM submissions WHERE task_id = ? AND status IN (?,?)"
+SQL_SUBMISSION_LAST_BY_ROLE = ("SELECT MAX(s.created_at) AS t FROM submissions s"
+                                " JOIN tasks t2 ON t2.id = s.task_id WHERE t2.assigned_role = ?")
+
+# --- project_reviews / post_close_reviews
+SQL_PROJECT_REVIEW_BY_ID = "SELECT * FROM project_reviews WHERE id = ?"
+SQL_PROJECT_REVIEW_STATE_BY_ID = "SELECT state FROM project_reviews WHERE id = ?"
+SQL_PROJECT_REVIEW_SET_STATE = "UPDATE project_reviews SET state = ?, updated_at = ? WHERE id = ?"
+SQL_POST_CLOSE_REVIEW_BY_ID = "SELECT * FROM post_close_reviews WHERE id = ?"
+
+# --- requirements
+SQL_REQUIREMENT_BY_ID = "SELECT * FROM requirements WHERE id = ?"
+SQL_REQUIREMENT_CONFIRMED = ("SELECT id, text, success_criterion FROM requirements"
+                             " WHERE confirmed_at IS NOT NULL AND confirmed_at <> ''"
+                             " ORDER BY id")
+SQL_REQUIREMENT_COUNT_CONFIRMED = "SELECT COUNT(*) AS n FROM requirements WHERE confirmed_at IS NOT NULL"
+
+# --- outbox
+SQL_OUTBOX_SET_FAILED = ("UPDATE outbox SET status = ?, last_error = ?, next_attempt_at = NULL,"
+                          " updated_at = ? WHERE id = ?")
+SQL_OUTBOX_SET_DEFERRED = ("UPDATE outbox SET status = ?, deferrals = ?, last_error = ?,"
+                            " next_attempt_at = NULL, updated_at = ? WHERE id = ?")
+SQL_OUTBOX_SET_DEFERRED_WITH_NEXT = ("UPDATE outbox SET status = ?, deferrals = ?, next_attempt_at = ?,"
+                                      " last_error = ?, updated_at = ? WHERE id = ?")
+SQL_OUTBOX_FAIL_BY_SESSION = ("UPDATE outbox SET status = ?, last_error = ?, updated_at = ?"
+                               " WHERE recipient_session = ? AND status IN (?,?,?)")
+SQL_OUTBOX_SET_STATUS = "UPDATE outbox SET status = ?, updated_at = ? WHERE id = ?"
+
+# --- 其他表
+SQL_SETTING_VALUE = "SELECT value FROM settings WHERE key = ?"
+SQL_LEASE_SET_EXPIRES = "UPDATE leases SET expires_at = ? WHERE name = ?"
+SQL_JOURNAL_LAST_TS = "SELECT MAX(ts) AS ts FROM journal WHERE session_id = ?"
+SQL_PROJECT_CODE_MAX_SEQ = "SELECT MAX(seq) AS s FROM project_codes"
+SQL_WORK_INSTRUCTIONS = ("SELECT id, work_id, tags, problem, solution, created_at"
+                          " FROM work_instructions ORDER BY id DESC")
+SQL_REJECTION_LOG = ("SELECT id, stage, reason, gaps, details, created_at FROM rejection_log"
+                      " WHERE target_id = ? ORDER BY id DESC LIMIT 4")
+SQL_RESULT_UPSERT = ("INSERT OR REPLACE INTO results(work_id, check_id, round, status, reason,"
+                      " evidence_id, created_at) VALUES (?,?,?,?,?,?,?)")
+SQL_DELETE_SOLUTIONS_BY_WORK = "DELETE FROM solutions WHERE work_id = ?"
+SQL_DELETE_CHECKS_BY_WORK = "DELETE FROM checks WHERE work_id = ?"
+
+
 # ---------------------------------------------------------------- 時間
 
 def now(epoch: Optional[float] = None) -> str:
@@ -829,7 +963,7 @@ def migrate_settings(conn: sqlite3.Connection) -> List[str]:
     """把還是舊預設值的設定換成新的（人調過的不動）。"""
     changed: List[str] = []
     for name, old, new in SETTING_DEFAULTS_CHANGED:
-        row = conn.execute("SELECT value FROM settings WHERE key = ?",
+        row = conn.execute(SQL_SETTING_VALUE,
                            (name,)).fetchone()
         if row is None or row[0] != old:
             continue
@@ -957,7 +1091,7 @@ def ensure_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
-    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    row = conn.execute(SQL_SETTING_VALUE, (key,)).fetchone()
     if row is None:
         return default
     return row["value"]
@@ -978,14 +1112,75 @@ def limit_of(conn: sqlite3.Connection, key: str, default: int) -> int:
     return value if value >= 0 else default
 
 
+# ---------------------------------------------------------------- 共用存取小工具
+#
+# 同一個概念（讀一張單、標待人、計數器歸零）在多處重複時，
+# 呼叫端只寫一次意圖，SQL 與參數留在此處。
+
+def counter_mark_once(conn: sqlite3.Connection, name: str) -> bool:
+    """**一次性標記**：還沒標過就插旗並回 True；已標過就什麼都不做、回 False。"""
+    row = conn.execute(SQL_COUNTER_COUNT_BY_NAME, (name,)).fetchone()
+    if row is not None and int(row["n"]):
+        return False
+    conn.execute(SQL_COUNTER_INSERT_ONE, (name,))
+    return True
+
+
+def counter_value(conn: sqlite3.Connection, name: str) -> int:
+    """讀計數器目前的值；沒有這個計數器就當 0。"""
+    row = conn.execute(SQL_COUNTER_VALUE, (name,)).fetchone()
+    return int(row["value"]) if row else 0
+
+
+def counter_reset(conn: sqlite3.Connection, name: str) -> None:
+    """計數器歸零（配額用完後重發、清停等人時重置）。"""
+    conn.execute(SQL_COUNTER_RESET, (name,))
+
+
+def fetch_task(conn: sqlite3.Connection, task_id: str) -> Optional[sqlite3.Row]:
+    """讀一張棒；不存在回 None。"""
+    return conn.execute(SQL_TASK_BY_ID, (task_id,)).fetchone()
+
+
+def fetch_work(conn: sqlite3.Connection, work_id: str) -> Optional[sqlite3.Row]:
+    """讀一張工單；不存在回 None。"""
+    return conn.execute(SQL_WORK_BY_ID, (work_id,)).fetchone()
+
+
+def mark_task_done(conn: sqlite3.Connection, task_id: str) -> None:
+    """收掉一棒（做完了）。"""
+    conn.execute(SQL_TASK_SET_DONE, (now(), task_id))
+
+
+def cancel_task(conn: sqlite3.Connection, task_id: str) -> None:
+    """作廢一棒（不等它做完）。"""
+    conn.execute(SQL_TASK_SET_CANCELLED, (now(), task_id))
+
+
+def cancel_tasks_of_session(conn: sqlite3.Connection, session_id: str) -> int:
+    """作廢這個 session 名下**還開著**的棒；回傳作廢了幾張。"""
+    cur = conn.execute(SQL_TASK_CANCEL_BY_SESSION, (now(), session_id))
+    return int(cur.rowcount)
+
+
+def cancel_tasks_of_work(conn: sqlite3.Connection, work_id: str) -> int:
+    """作廢這張工單底下**還開著**的棒；回傳作廢了幾張。"""
+    cur = conn.execute(SQL_TASK_CANCEL_BY_WORK, (now(), work_id))
+    return int(cur.rowcount)
+
+
+def mark_work_awaiting(conn: sqlite3.Connection, work_id: str, reason: str) -> None:
+    """把工單標成**待人處理**，並記下為什麼。"""
+    conn.execute(SQL_WORK_SET_AWAITING, (reason, now(), work_id))
+
+
 # ---------------------------------------------------------------- ID
 
 def next_id(conn: sqlite3.Connection, counter: str, prefix: str, width: int = 3) -> str:
     """產生流水號（R-001 / W-001 / MS-001 / IS-001 / S-000001）。"""
-    conn.execute("INSERT INTO counters(name, value) VALUES (?, 0) "
-                 "ON CONFLICT(name) DO NOTHING", (counter,))
-    conn.execute("UPDATE counters SET value = value + 1 WHERE name = ?", (counter,))
-    row = conn.execute("SELECT value FROM counters WHERE name = ?", (counter,)).fetchone()
+    conn.execute(SQL_COUNTER_INSERT_ZERO, (counter,))
+    conn.execute(SQL_COUNTER_INCREMENT, (counter,))
+    row = conn.execute(SQL_COUNTER_VALUE, (counter,)).fetchone()
     return "%s-%0*d" % (prefix, width, int(row["value"]))
 
 
@@ -1023,7 +1218,7 @@ def acquire_lease(conn: sqlite3.Connection, owner: str,
                      (name, owner, stamp + ttl))
         return 1
     if current["owner"] == owner:
-        conn.execute("UPDATE leases SET expires_at = ? WHERE name = ?", (stamp + ttl, name))
+        conn.execute(SQL_LEASE_SET_EXPIRES, (stamp + ttl, name))
         return current["generation"]
     if current["expires_at"] > stamp and not force:
         return None
@@ -1042,7 +1237,7 @@ def renew_lease(conn: sqlite3.Connection, owner: str, generation: int,
         return False
     if current["owner"] != owner or current["generation"] != generation:
         return False
-    conn.execute("UPDATE leases SET expires_at = ? WHERE name = ?", (now_epoch() + ttl, name))
+    conn.execute(SQL_LEASE_SET_EXPIRES, (now_epoch() + ttl, name))
     return True
 
 
