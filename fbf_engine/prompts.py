@@ -269,6 +269,9 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "不可驗自己在本工單的施工——自驗不算數。",
         "**待人測條款（`execution_kind=manual`）不用交結果**——引擎會忽略 agent 交的結果"
         "（那等於假綠燈：人根本還沒測）。它會留在待人測清單裡等人測。",
+        "**每條 result 的 `evidence` 是單一物件** `{path, size, sha256}`"
+        "（path 要是專案根內的相對路徑；引擎也收清單，取第一個有 path 的）"
+        "——寫成別的形狀會被判 `result.evidence_missing`（2026-12-26 DEC-060）。",
     ],
     workflow.ADJUDICATE: [
         "把驗收條件翻成**最小足夠的證明集合**：重用仍然有效的結果，"

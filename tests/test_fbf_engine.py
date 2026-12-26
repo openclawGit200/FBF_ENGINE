@@ -926,9 +926,16 @@ class TestSubmissionSemantics(Harness):
         self.assertIn("handoff", sent)          # 交接檔也要
 
     def test_too_many_rejections_stop_and_wait_for_a_human(self):
-        """退件太多次 → 標待人處理（不允許無限繞圈）。"""
+        """退件太多次 → 標待人處理（不允許無限繞圈）。
+
+        **2026-12-26 DEC-060**：這裡缺的是 `design_note` → **格式類**退件
+        （表格沒填對），**不再**燒掉「停等人」的預算 → 走自己的上限
+        `MAX_STAGE_FORMAT_ROUNDS`，停下來的理由碼是 `format_loop`。
+        **內容類**退件照舊 3 次上限、理由碼 `submit_rejected`
+        （見 `tests/test_format_rejections.py`）。
+        """
         self.make_work()
-        for _ in range(engine.MAX_STAGE_REJECTIONS + 1):
+        for _ in range(engine.MAX_STAGE_FORMAT_ROUNDS + 1):
             self.coordinator.tick()
             payload = self.design_payload()
             del payload["design_note"]
@@ -936,7 +943,7 @@ class TestSubmissionSemantics(Harness):
         row = self.conn.execute(
             "SELECT awaiting_human, awaiting_reason FROM works WHERE id = 'W-001'").fetchone()
         self.assertEqual(row["awaiting_human"], 1)
-        self.assertEqual(row["awaiting_reason"], "submit_rejected")
+        self.assertEqual(row["awaiting_reason"], "format_loop")
 
     def test_dispatch_resumes_when_next_role_claims_seat(self):
         self.make_work()

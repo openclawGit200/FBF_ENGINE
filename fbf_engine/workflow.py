@@ -552,6 +552,55 @@ GAP_REVIEW_REQUIRED = "review.required"
 GAP_REVIEW_DIAGNOSIS_INVALID = "review.diagnosis_invalid"
 GAP_REVIEW_REMEDY_INVALID = "review.remedy_invalid"
 GAP_REVIEW_REVISE_NOT_ALLOWED = "review.revise_not_allowed"
+#: **格式類退件**：表格／欄位／形狀沒填對——照契約改一次就能過。
+#:
+#: 為什麼要分（2026-12-26 使用者裁示，DEC-060）：
+#: 「**MCP 退的件不計入退件計數**」——引擎守衛退的**格式**問題不該燒掉
+#: 「停等人」的預算。否則**一次表格填錯**就讓工作流停在等人裁決，
+#: 而那個裁決要人跑一條 CLI 指令。
+#:
+#: live 實例（W-014，2026-12-25 19:43 → 2026-12-26 07:48）：
+#: THINKER 交 verify 結果，每條 result 的 `evidence` 交成**物件清單**
+#: → 守衛只認單一物件 → `result.evidence_missing` → 連退 4 次 →
+#: 退件上限（3 次）→ 標待人裁決 → **卡了 12 小時**才有人發現。
+#:
+#: 同一件事的兩面：**內容類**退件（門檻被放寬、層級不歸屬、鏈路層用 mock…）
+#: 照舊計入預算——那些是工作本身有問題，不該靠重交解決。
+FORMAT_GAPS = frozenset({
+    # 驗收方式設計：欄位、選案、層級標註
+    "checks.missing", "check.field_missing", "check.duplicate_id",
+    "check.layer_missing", "check.manual_needs_missing",
+    "selection.missing", "selection.unknown_solution",
+    "solution.field_missing", "solutions.count", "solution.priority_invalid",
+    # **注意**：`solution.too_similar`（兩案一模一樣）與
+    # `solution.not_concrete`（解法不夠具體）**不在這裡**——
+    # 那兩個判的是**工作本身好不好**，不是表格有沒有填對 →
+    # 算**內容類**（重交解決不了，要人介入）。
+    "design_note.missing", "rework_plan.missing",
+    # 施工／驗收交件：表格沒填對
+    "outputs.missing", "done.missing", "unfinished.invalid",
+    "selfcheck.missing", "handoff.missing", "action.missing",
+    "result.missing", "result.status_invalid", "result.evidence_missing",
+    "evidence.missing", "evidence.hash_mismatch", "cases_ran.zero",
+    "acceptance.not_designed",
+    # 層級宣告本身（不是「層級不歸屬」）
+    "layer.missing", "layer.invalid",
+})
+
+#: **傳輸層退件**：重放防護、角色不符——不是內容不合格，兩個預算都不算。
+TRANSPORT_GAPS = frozenset({"receipt.message_reused", "role.denied"})
+
+
+def gap_class(gap: str) -> str:
+    """這個缺口算哪一類：`format`（格式）／`content`（內容）／`transport`（傳輸）。"""
+    if gap in TRANSPORT_GAPS:
+        return "transport"
+    if gap in FORMAT_GAPS:
+        return "format"
+    # **預設算內容類**：沒分類過的新缺口，先當「工作有問題」處理（保守）。
+    return "content"
+
+
 GAP_ACTION_MISSING = "action.missing"
 #: `rework_plan` 缺（**重工解法設計中**那一棒）。
 #:
@@ -1031,7 +1080,10 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
     },
     VERIFY: {
         "results": {"kind": "list", "min_items": 1,
-                    "item_fields": ["id", "status", "reason", "evidence"]},
+                    "item_fields": ["id", "status", "reason", "evidence"],
+                    "note": "每條 check 都要有結果；`evidence` 是**單一物件** "
+                            "{path, size, sha256}（path 要是專案根內的相對路徑；"
+                            "引擎也收清單，取第一個有 path 的）"},
         "cases_ran": {"kind": "number"},
     },
     ADJUDICATE: {
@@ -1178,6 +1230,33 @@ def _evidence_text(value: Any) -> str:
     if isinstance(value, dict):
         return json.dumps(value, ensure_ascii=False, sort_keys=True)
     return ""
+
+
+#: 驗收結果（`results[i].evidence`）的標準形狀。
+RESULT_EVIDENCE_STANDARD = ("單一物件 {path, size, sha256}（path 要是專案根內的相對路徑；"
+                             "引擎也收清單，取第一個有 path 的）")
+RESULT_EVIDENCE_EXAMPLE = ('{"path": "W2/evidence/manifest.json", "size": 1024, '
+                           '"sha256": "3b1f…"}')
+
+
+def _as_evidence_dict(value: Any) -> Dict[str, Any]:
+    """把證據欄位正規化成**一個**指紋物件 `{path, size, sha256}`。
+
+    **為什麼清單也收**（2026-12-26 DEC-060，live 實例 W-014）：
+    THINKER 交的是「物件清單」（兩份證據檔），守衛只認單一物件 →
+    被判 `result.evidence_missing` → 連退 4 次 → **卡了 12 小時**等人裁決。
+    明明有證據、只是形狀不同 → **引擎不該因此判它沒交證據**。
+    清單取**第一個有 path 的**。
+
+    **不猜**：清單裡一個都沒有 path → 照樣算缺（→ 退件理由會指名）。
+    """
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict) and _text(item.get("path")).strip():
+                return item
+    return {}
 
 
 def _num(value: Any) -> Optional[float]:
@@ -1990,7 +2069,8 @@ def _guard_verify(conn: sqlite3.Connection, work: Dict[str, Any],
                           detail={"check_id": check_id, "status": status})
             continue
         reason = _text(data.get("reason"))
-        evidence = _as_dict(data.get("evidence"))
+        # **證據形狀寬容**（2026-12-26 DEC-060）：單一物件或清單都收。
+        evidence = _as_evidence_dict(data.get("evidence"))
         if not reason:
             gaps.append(GAP_RESULT_MISSING)
         if not _text(evidence.get("path")):
@@ -2308,7 +2388,7 @@ def check_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
     if stage == VERIFY and project_root:
         for item in data.get("results", []):
             registered, evidence_gaps = register_evidence(
-                conn, project_root, [item.get("evidence") or {}])
+                conn, project_root, [_as_evidence_dict(item.get("evidence"))])
             gaps.extend(GAP_RESULT_EVIDENCE_MISSING if gap == GAP_EVIDENCE_MISSING else gap
                         for gap in evidence_gaps)
             item["evidence"] = registered[0] if registered else {}
@@ -2699,6 +2779,32 @@ def explain_check_fields(work: Dict[str, Any],
                 "形狀不對：這一格要「%s」，你給的是%s。"
                 % (standard, _typename(value)),
                 standard, example))
+    return details
+
+
+def explain_result_fields(payload: Dict[str, Any]) -> List[Dict[str, str]]:
+    """**逐條 result 說明「證據欄位形狀不對」**（2026-12-26 DEC-060）。
+
+    **為什麼要這一段**：守衛只給一個缺口代碼 `result.evidence_missing`，
+    角色收到的是「結果沒有附證據」——**它明明附了**（交的是清單）→
+    只能瞎猜（live 實例 W-014：連猜 4 次，最後卡了 12 小時）。
+
+    這裡講清楚：**哪一條 check 的哪一欄**、標準是什麼、範例長什麼樣。
+    """
+    details: List[Dict[str, str]] = []
+    for index, item in enumerate(_as_list(payload.get("results"))):
+        data = _as_dict(item)
+        check_id = _text(data.get("id")) or ("results[%d]" % index)
+        value = data.get("evidence")
+        if _is_empty(value):
+            continue          # 沒填 → `explain_form` 已經講過
+        if _as_evidence_dict(value):
+            continue          # 引擎收得下（單一物件或清單）→ 不是這裡的問題
+        details.append(_explain_detail(
+            GAP_RESULT_EVIDENCE_MISSING, "%s.evidence" % check_id,
+            "形狀不對：這一格要「%s」，你給的是%s。"
+            % (RESULT_EVIDENCE_STANDARD, _typename(value)),
+            RESULT_EVIDENCE_STANDARD, RESULT_EVIDENCE_EXAMPLE))
     return details
 
 

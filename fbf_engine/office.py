@@ -177,6 +177,7 @@ ROLE_ORDER = {"PLANNER": 0, "THINKER": 1, "WORKER": 2}
 #: `submit_rejected` 這種代碼對人沒有意義；人要知道自己該做什麼。
 REASON_LABELS: Dict[str, str] = {
     "submit_rejected": "同一棒退件次數已達上限（引擎不再自動重派），要你裁決要不要再給一次機會。",
+    "format_loop": "這一棒連續被退都是表格形狀問題（引擎附了該怎麼改），要你裁決。",
     "stalled_limit": "這一棒連續逾時收掉達上限，引擎不再自動重派，要你裁決。",
     "receipt_timeout": "交件回執一直核不過（多半是證據視窗截斷，不是角色沒做），要你裁決要不要繼續等。",
     "rework_limit": "重工次數已達上限，剩下做不完的部分要你裁決能不能繞過。",

@@ -602,7 +602,7 @@ backlog → design → acceptance_design → build → verify → adjudicate
 | 關卡 | 做什麼 | 交什麼 | 會被什麼擋 |
 |---|---|---|---|
 | **design** | **一棒產出至少兩案解法**（不分派 SUBAGENT）：`approach`／`cost`／`change_scope`／`effort`／`risk`／`verifiable_by`（選填 `reuses`）；兩案要**實質不同**；**各標一個優先序**：`fastest`（最快達到驗收）與 `best`（限制內整體最佳）；寫 `design_note`（三句話，並**估施工時間**——超過 30 分鐘要說明拆不動的原因） | `solutions`, `design_note` | 少於兩案 → `solutions.count`；兩案實質相同 → `solution.too_similar`；欄位缺 → `solution.field_missing`；**沒分 fastest／best → `solution.priority_invalid`**；缺設計說明 → `design_note.missing` |
-| **verify** | **按 `checks` 逐條執行驗收**，每條給結果與理由；證據要能重跑 | `results`（每條 check 一筆結果）, `cases_ran` | 沒結果 → `result.missing`；狀態不合法 → `result.status_invalid`；結果沒附證據 → `result.evidence_missing`；`cases_ran=0` 卻宣稱已驗 → `cases_ran.zero`；**驗自己在本工單的施工** → `verify.self_conflict`；缺交接檔 → `handoff.missing` |
+| **verify** | **按 `checks` 逐條執行驗收**，每條給結果與理由；證據要能重跑；**每條 result 的 `evidence` 是單一物件** `{path, size, sha256}`（引擎也收清單，取第一個有 `path` 的） | `results`（每條 check 一筆結果）, `cases_ran` | 沒結果 → `result.missing`；狀態不合法 → `result.status_invalid`；結果沒附證據 → `result.evidence_missing`；`cases_ran=0` 卻宣稱已驗 → `cases_ran.zero`；**驗自己在本工單的施工** → `verify.self_conflict`；缺交接檔 → `handoff.missing` |
 | **rework_design** | 針對退回原因重新設計解法，並**引用那個原因** | `solutions`, `rework_plan` | 同 design |
 | **ISSUE 發起** | 同一個問題撞三次就停下來發 ISSUE，不要硬撞第四次 | ISSUE 單 | 欄位缺 → `issue.field_missing`；連續未結案 → `issue.return_limit` |
 
@@ -1120,6 +1120,19 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 | **結案與重工** | `action.invalid`、`action.missing`、`rework_type.invalid`、`rework_plan.missing`、`rework.limit_reached`、`revision.limit_reached`、`review.diagnosis_invalid`、`review.remedy_invalid`、`review.required`、`review.revise_not_allowed` | 動作不合法；**無限重工**；用無限修訂拖時間；診斷與處置不匹配 |
 | **回執** | `receipt.unverified`、`receipt.message_reused`、`receipt.message_id_missing`、`receipt.query_failed`、`receipt.message_fallback`、`context.query_failed` | 回執查不到；**同一個回執被兩次提交共用**；沒帶 message id；平台暫時查不到（**不用改交件，等下一輪**）；context 查不到 |
 | **流程一致性與上限** | `work.superseded`、`apply.rejected`、`issue.field_missing`、`issue.return_limit` | 已被取代的工單還在交件；套用被拒；ISSUE 連續未結案 |
+
+**退件分三類（2026-12-26 DEC-060）**——因為「表格填錯」不該讓整條工作流停下來等人：
+
+| 類別 | 什麼算在內 | 怎麼處理 |
+|---|---|---|
+| **格式類** | 表格／欄位／形狀沒填對（`check.field_missing`、`result.evidence_missing`、`handoff.missing`、`cases_ran.zero`…） | **不計入**「停等人」的預算 → 照樣重派；另有 `MAX_STAGE_FORMAT_ROUNDS = 6` 的防呆上限，到上限才停，且**附上「錯在哪一欄、照什麼改」** |
+| **內容類** | 工作本身有問題（門檻被放寬、`required` 被降級、鏈路層用 mock、層級不歸屬…） | 照舊計入 `MAX_STAGE_REJECTIONS = 3` → 超過就標待人裁決 |
+| **傳輸層** | 重放防護、角色不符（`receipt.message_reused`、`role.denied`） | 兩個預算都不算 |
+
+live 實例：NEXTFLOW-MVP 的 **W-014**（2026-12-25 19:43 → 2026-12-26 07:48）——
+verify 交件的 `evidence` 交成**物件清單** → 被判 `result.evidence_missing` → 連退 4 次 →
+退件上限 → 標待人裁決 → **卡了 12 小時**才有人發現。
+
 ### 5.3 第三層：證據鏈
 
 - **產物指紋**：引擎**自己重算**大小與 SHA-256，不採信模型填的數字。

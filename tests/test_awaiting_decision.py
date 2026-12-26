@@ -56,7 +56,10 @@ class TestRejectionBudget(Harness):
     def test_replay_rejection_does_not_consume_the_budget(self):
         """**`receipt.message_reused` 是重放防護，不是內容不合格** → 不計。"""
         work_id = self.make_work()
-        self._reject(work_id, ["outputs.missing"])
+        # **內容類**缺口（門檻被放寬＝工作本身有問題）才會計進預算。
+        # 2026-12-26 DEC-060：格式類缺口（表格沒填對）**不再**計進這個預算，
+        # 它走自己的 `MAX_STAGE_FORMAT_ROUNDS`（見 tests/test_format_rejections.py）。
+        self._reject(work_id, ["check.threshold_lowered"])
         self._reject(work_id, ["receipt.message_reused"],
                      reason="message msg-x 已被提交 S-000001 用過")
         self._reject(work_id, ["receipt.message_reused"],
@@ -68,7 +71,7 @@ class TestRejectionBudget(Harness):
         """**人裁決「再給一次機會」→ 計數真的歸零**（否則等於給 0 次）。"""
         work_id = self.make_work()
         for _ in range(3):
-            self._reject(work_id, ["outputs.missing"])
+            self._reject(work_id, ["check.threshold_lowered"])
         self.assertEqual(self.coordinator._rejection_count("work", work_id,
                                                            "rework_build"), 3)
         with store.tx(self.conn):
@@ -108,11 +111,11 @@ class TestAskingTheHuman(Harness):
             for _ in range(engine.MAX_STAGE_REJECTIONS + 1):
                 store.record_decision(self.conn, "scan-test", "rejected",
                                       target_id=work_id, from_state="rework_build",
-                                      gaps=["outputs.missing"],
+                                      gaps=["check.threshold_lowered"],
                                       detail={"gap_details": []})
         report = {"dispatched": [], "errors": [], "deferred": []}
         self.coordinator._redispatch_after_rejection(
-            {"id": work_id, "state": "rework_build"}, None, ["outputs.missing"],
+            {"id": work_id, "state": "rework_build"}, None, ["check.threshold_lowered"],
             "scan-test", report)
         row = self.conn.execute(
             "SELECT * FROM works WHERE id = ?", (work_id,)).fetchone()
@@ -151,18 +154,22 @@ class TestAwaitingDecisionReleasesTheSeat(Harness):
         return "T-900001"
 
     def _reject_until_limit(self, work_id, task_id):
-        """退件到上限，並走那條「標待人處理」的路徑。"""
+        """退件到上限，並走那條「標待人處理」的路徑。
+
+        **內容類**退件（2026-12-26 DEC-060：格式類退件不計進這個預算，
+        它走自己的 `MAX_STAGE_FORMAT_ROUNDS`）。
+        """
         for _ in range(engine.MAX_STAGE_REJECTIONS + 1):
             with store.tx(self.conn):
                 store.record_decision(self.conn, "scan-test", "rejected",
                                       target_id=work_id, from_state="build",
-                                      gaps=["outputs.missing"],
+                                      gaps=["check.threshold_lowered"],
                                       detail={"gap_details": []})
         task = self.conn.execute(
             "SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         report = {"dispatched": [], "errors": [], "deferred": []}
         self.coordinator._redispatch_after_rejection(
-            {"id": work_id, "state": "build"}, task, ["outputs.missing"],
+            {"id": work_id, "state": "build"}, task, ["check.threshold_lowered"],
             "scan-test", report)
         return report
 

@@ -4525,3 +4525,89 @@ scope、threshold、evidence、required、execution_kind。」——**它每一�
 **已在跑的 MCP server 是舊碼** → 要重啟 session（或 `/mcp reconnect`）才會套用新守衛。
 NEXTFLOW-MVP 的四個 MCP server 行程（PID 48860／49144／49242／49350）啟動於 14:31，
 載的是 11:36 的碼 → **必須重載**，否則 PLANNER 會再用舊守衛被退。
+
+---
+
+## DEC-060 — 格式類退件不計入「停等人」預算：表格填錯不該卡住整條工作流（2026-12-26）
+
+**狀態**　ACTIVE（已實作、已測試、已提交 `c280f57`；live 已載入新碼）
+**來源**　live 實例（NEXTFLOW-MVP **W-014**，2026-12-25 19:43 → 2026-12-26 07:48）
+＋使用者裁示（2026-12-26）：「**MCP 退的件不計入退件計數**」。
+
+### 一、病根：一次表格填錯 → 卡了 12 小時等人
+
+live 正本實測：
+
+| 事實 | 證據 |
+|---|---|
+| W-014 的 verify 棒被退 **4 次**（18:25／18:40／19:41／19:43） | `decisions` 124～127 |
+| 每次退的理由都是 `result.evidence_missing` | 同上 `gaps` 欄 |
+| 引擎上限 3 次 → 超過就標待人裁決 | `engine.py` `MAX_STAGE_REJECTIONS = 3` |
+| 從 19:43 到隔天 07:48 **沒有任何開著的 task**，等人跑一條 CLI | `works` W-014 `awaiting_human=1 / submit_rejected` |
+
+**THINKER 交的是「物件清單」**（`results[i].evidence` = 兩份證據檔的指紋清單），
+守衛只認**單一物件** → 判它「沒附證據」。
+
+**更早就有前科**：W-011 的交接檔裡已經寫著
+「verify 的 evidence 欄要單一物件，物件清單會被判 result.evidence_missing」——
+而且那條已經寫成**跨單教訓（WI #14，標籤 R-003）**。
+但 W-014 的 THINKER **拿不到跨單教訓**：
+`mcp_server.py` 只把 WI 給 PLANNER／WORKER（`instructions` 對 THINKER 是空的），
+而 **verify 棒正是 THINKER 交的**。→ **同一個坑踩第二次。**
+
+### 二、裁決（使用者裁示 + 程式設計）
+
+1. **格式類退件不計入「停等人」的預算**。
+   - 缺口代碼分三類：**格式類**（表格／欄位／形狀沒填對）、**內容類**（工作本身有問題）、
+     **傳輸層**（重放防護、角色不符）。
+   - `MAX_STAGE_REJECTIONS = 3` **只算內容類**；格式類不再燒那個預算。
+2. **格式類另設上限** `MAX_STAGE_FORMAT_ROUNDS = 6`：到上限才停下來，
+   而且停下來時**附上「錯在哪一欄、標準、範例」**（`reason_code=format_loop`），
+   不是一句「請裁決」。
+3. **守衛寬容**：`results[i].evidence` 收**單一物件或清單**（清單取第一個有 `path` 的）——
+   **明明有證據、只是形狀不同，引擎不該判人沒交**。
+4. **契約寫清楚**：verify 的 `results` 契約註明 evidence 的形狀；派工提示詞同步寫明
+   （提示詞與守衛同源）。
+5. **退件指名**：新增 `workflow.explain_result_fields()`——退件理由會講
+   「**哪一條 check 的哪一欄**、標準、範例」。
+
+### 三、為什麼不改「內容類」那一條
+
+內容類退件（門檻被放寬、required 被降級、鏈路層用 mock、層級不歸屬…）
+**照舊計入預算、照舊停下來**——那些是工作本身有問題，
+靠重交解決不了，必須人介入（W-010 的教訓）。
+
+### 四、驗證（2026-12-26 補完）
+
+- 新增 `tests/test_format_rejections.py`（6 項）。
+  **舊碼跑同一支 → 5 項失敗**（唯一通過的是「內容退件仍然計入」——
+  舊碼本來就全部計數，符合預期）→ 回歸確認成立。
+- 全套 **1013 passed ＋ 16 subtests**（原 1007 ＋ 6）。
+- 既有退件預算測試（`test_awaiting_decision.py`、`test_dedup_cleanup.py`、
+  `test_fbf_engine.py`）改用**內容類**缺口 `check.threshold_lowered` 當載具：
+  它們守的是「**內容類**退件才燒預算、人裁決後歸零、停等人要留 journal」——
+  語意在新規則下不變；格式類路徑由新測試檔守。
+  （`test_fbf_engine.py` 那一項本來用真守衛的 `design_note.missing`，
+  屬格式類 → 改依新規則斷言 `format_loop` 與 `MAX_STAGE_FORMAT_ROUNDS`。）
+
+### 五、已知沒解決的（誠實記錄）
+
+- **停等人時人不一定馬上知道**：引擎會寫 journal ＋ 辦公室看板，
+  但**沒有主動推播**（本專案沒有「人」的席位可推）。
+  → 「卡 12 小時沒人知道」這一段只解掉一半。
+- **跨單教訓（WI）仍不給 THINKER**：本次靠契約把形狀講清楚（不靠教訓），
+  但 WI 的角色範圍沒有改。
+- **live 的 MCP 進程要人重載才換新碼**：已在跑的 MCP server 載的是舊模組，
+  守衛要重啟進程才生效（2026-12-26 實測：席位側的 MCP 進程被 `TERM` 後
+  **不會自動重生**，要人重連；已改以新碼常駐協調器接回）。
+
+### 六、環境問題（已解）
+
+**這個 chat 的工作資料夾仍是外接磁碟的舊路徑**
+（`/Volumes/workplace/project/預設專案/MCP/FBF_ENGINE`）——DEC-055 已把正本搬到本機，
+但 chat 的資料夾沒跟著搬 → **磁碟一被自動卸載，這個 session 就完全沒有 bash**
+（子行程也一樣，因為工作目錄同樣不存在）。
+
+→ **正本在本機，開發環境也該在本機**：這個 chat 的資料夾要改成
+`<家目錄>/Documents/預設專案/MCP/FBF_ENGINE`。
+

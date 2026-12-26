@@ -507,11 +507,13 @@ class TestRedispatchAfterRejection(Harness):
                 "UPDATE works SET state = 'rework_build', awaiting_human = 0,"
                 " awaiting_reason = NULL, updated_at = ? WHERE id = ?",
                 (store.now(), work_id))
-        self._fabricate_rejections(work_id, "rework_build", "outputs.missing")
+        # **內容類**退件才會燒掉「停等人」的預算（2026-12-26 DEC-060：
+        # 格式類退件——表格沒填對——不再計進這個預算）。
+        self._fabricate_rejections(work_id, "rework_build", "check.threshold_lowered")
         report = self._report()
 
         self.coordinator._redispatch_after_rejection(
-            {"id": work_id, "state": "rework_build"}, None, ["outputs.missing"],
+            {"id": work_id, "state": "rework_build"}, None, ["check.threshold_lowered"],
             "scan-test", report)
 
         row = self.conn.execute("SELECT * FROM works WHERE id = ?",

@@ -261,6 +261,17 @@ class _StaleSubmission(Exception):
 #: 三次還改不過來，通常是契約理解錯了，要人介入。
 MAX_STAGE_REJECTIONS = 3
 
+#: 同一階段**格式類退件**（表格／欄位／形狀沒填對）最多幾次才升級成人看得見的議題。
+#:
+#: 為什麼要有這個上限（2026-12-26 DEC-060）：
+#: 使用者裁示「MCP 退的件不計入退件計數」——格式類退件**不再燒掉**
+#: `MAX_STAGE_REJECTIONS` 那个「停等人」的預算。但**不能完全沒有上限**：
+#: 角色一直填錯就會無限繞圈、一直重派、一直燒 token。
+#:
+#: 所以格式類退件走**另一個預算**：到這個數才停下來，
+#: 而且停下來時**附上「錯在哪一欄、照什麼改」**（不是一句「請裁決」）。
+MAX_STAGE_FORMAT_ROUNDS = 6
+
 #: 同一張單、同一棒，被「逾時收掉」幾次就**停止自動重派**（改標待人裁決）。
 #:
 #: 為什麼要有這個上限（2026-12-14 DEC-032）：歸屬鎖會把重派**送回原席位**，
@@ -2703,7 +2714,8 @@ class Coordinator:
             # （2026-11-30，補引擎缺口②：不可達的門檻要有出路）。
             details = (workflow.explain_form(work["state"], payload)
                        + workflow.explain_threshold_revision(self.conn, work, payload)
-                       + workflow.explain_check_fields(work, payload))
+                       + workflow.explain_check_fields(work, payload)
+                       + workflow.explain_result_fields(payload))
             self._mark_submission(submission["id"], SUB_REJECTED, gaps, details)
             store.record_decision(self.conn, scan_id, "rejected", target_id=work["id"],
                                   from_state=work["state"], submission_id=submission["id"],
@@ -3531,21 +3543,76 @@ class Coordinator:
         （實測：W-010 在 rework_build 被退 4 次，其中 2 次是重放防護，
         上限 3 → 直接標待人處理、停派）。
 
+        **2026-12-26 使用者裁示（DEC-060）：格式類退件也不計。**
+        引擎守衛退的**表格／欄位／形狀**問題不該燒掉「停等人」的預算——
+        否則**一次表格填錯**就讓工作流停下來等人裁決，而那個裁決要人跑一條
+        CLI 指令（live 實例 W-014：verify 的 evidence 形狀不符 → 連退 4 次 →
+        標待人裁決 → **卡了 12 小時**才有人發現）。
+
         也只算**人類裁決之後**的退件（見 `_human_decision_base`）。
         """
         base = self._human_decision_base(kind, target_id)
-        row = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM decisions WHERE action = 'rejected'"
-            " AND target_id = ? AND from_state = ? AND id > ?"
-            " AND gaps NOT LIKE ?",
-            (target_id, state, base, "%" + REASON_RECEIPT_MESSAGE_REUSED + "%")
-        ).fetchone()
-        return int(row["n"] or 0)
+        rows = self.conn.execute(
+            "SELECT gaps FROM decisions WHERE action = 'rejected'"
+            " AND target_id = ? AND from_state = ? AND id > ?",
+            (target_id, state, base)).fetchall()
+        count = 0
+        for row in rows:
+            gaps = json.loads(row["gaps"] or "[]")
+            if any(workflow.gap_class(gap) == "content" for gap in gaps):
+                count += 1
+        return count
+
+    def _format_rejection_count(self, kind: str, target_id: str, state: str) -> int:
+        """**這一階段被「格式類」退件幾次**（表格沒填對那一類）。
+
+        **為什麼要有這個數**（2026-12-26 DEC-060）：
+        格式類退件不計入「停等人」預算——但**不能完全沒有上限**，
+        否則角色一直填錯就會無限繞圈。這個數是**防呆**用的，
+        超過它才升級成人看得見的議題（見 `_redispatch_stage_rejection`）。
+        """
+        base = self._human_decision_base(kind, target_id)
+        rows = self.conn.execute(
+            "SELECT gaps FROM decisions WHERE action = 'rejected'"
+            " AND target_id = ? AND from_state = ? AND id > ?",
+            (target_id, state, base)).fetchall()
+        count = 0
+        for row in rows:
+            gaps = json.loads(row["gaps"] or "[]")
+            classes = set(workflow.gap_class(gap) for gap in gaps)
+            if "content" not in classes and "format" in classes:
+                count += 1
+        return count
+
+    @staticmethod
+    def _field_hint(details: Optional[List[Dict[str, str]]]) -> str:
+        """把逐欄位解說壓成一段「照這樣改」的提示（2026-12-26 DEC-060）。
+
+        **為什麼要這段**：格式類退件停下來時，若只丟一句「請裁決」，
+        人得自己回去猜哪一欄、什麼形狀才算對——那正是這次卡 12 小時的原因。
+        停下來時**直接附上標準與範例**。
+        """
+        lines: List[str] = []
+        for item in (details or [])[:3]:
+            field = item.get("field") or "?"
+            problem = item.get("problem") or "不標準"
+            lines.append("  - 欄位 `%s`：%s" % (field, problem))
+            standard = item.get("standard") or ""
+            if standard:
+                lines.append("      標準：%s" % standard)
+            example = item.get("example") or ""
+            if example:
+                lines.append("      範例：%s" % example)
+        if not lines:
+            return ""
+        return ("這是**表格形狀**問題（不是工作本身有問題）——照下面改就好：\n"
+                + "\n".join(lines))
 
     def _notify_awaiting_human(self, kind: str, target_id: str, state: str,
                                 reason_code: str, count: int,
                                 report: Dict[str, Any],
-                                what: str = "被退件") -> None:
+                                what: str = "被退件",
+                                hint: str = "") -> None:
         """**引擎自己把單子停等人裁決 → 要問人，不是靜靜停住**（2026-12-01）。
 
         live 實測 17:04：W-010 因退件上限被標 `submit_rejected`，
@@ -3554,12 +3621,18 @@ class Coordinator:
 
         現在：寫 journal（每個 (單, 狀態) 只記一次）＋ 把**可執行的下一步**
         寫進訊息裡（跟 DEC-014 決策 6 同一個原則：訊息必須說清楚下一步）。
+
+        `hint`（2026-12-26 DEC-060）：**格式類**退件停下來時，
+        要附上「錯在哪一欄、照什麼改」——那是**契約形狀**問題，
+        不是工作有問題；只丟一句「請裁決」會讓人無從下手。
         """
         label = "工單" if kind != "issue" else "ISSUE"
         message = ("%s %s 在 %s %s %d 次，引擎已停止派工等人裁決。"
                    "放行指令：`python3 fbf.py --project <專案路徑> awaiting resolve"
                    " --id %s --action revise --reason \"<理由>\"`"
                    % (label, target_id, state, what, count, target_id))
+        if hint:
+            message = "%s\n%s" % (message, hint)
         flag = "awaiting_notified:%s:%s:%s" % (kind, target_id, state)
         with store.tx(self.conn):
             if store.counter_mark_once(self.conn, flag):
@@ -3606,12 +3679,21 @@ class Coordinator:
         target_id = target["id"]
         state = target["state"]
         count = self._rejection_count(kind, target_id, state)
-        if count > MAX_STAGE_REJECTIONS:
+        format_count = self._format_rejection_count(kind, target_id, state)
+        # **兩種預算**（2026-12-26 DEC-060）：
+        # - 內容類退件（門檻被放寬、層級不歸屬…）→ 照舊 3 次上限 → 停等人。
+        # - 格式類退件（表格沒填對）→ **不計入上面那個預算**；
+        #   走自己的預算（MAX_STAGE_FORMAT_ROUNDS），到上限才升級，
+        #   而且升級時**附上「錯在哪一欄、照什麼改」**。
+        content_over = count > MAX_STAGE_REJECTIONS
+        format_over = (not content_over) and format_count > MAX_STAGE_FORMAT_ROUNDS
+        if content_over or format_over:
+            reason_code = "submit_rejected" if content_over else "format_loop"
             with store.tx(self.conn):
                 self.conn.execute(
                     store.SQL_WORK_SET_TABLE_AWAITING
                     % ("works" if is_work else "issues"),
-                    ("submit_rejected", store.now(), target_id))
+                    (reason_code, store.now(), target_id))
                 # **收掉那一棒 → 釋放席位**（2026-12-14 DEC-033）。
                 #
                 # **為什麼要收**：這張單現在**等人裁決**，不是「還在等角色交件」。
@@ -3630,19 +3712,26 @@ class Coordinator:
                                   session_id=task["assigned_session"],
                                   detail={"kind": kind, "target_id": target_id,
                                           "state": state, "rejections": count,
-                                          "reason": "submit_rejected"})
+                                          "format_rejections": format_count,
+                                          "reason": reason_code})
             if is_work:
                 report["errors"].append(
-                    "工單 %s 在 %s 階段退件 %d 次，標待人處理"
+                    "工單 %s 在 %s 階段%s，標待人處理"
                     "（那一棒已收掉、席位已釋放；裁決後會重派同一棒）"
-                    % (target_id, state, count))
+                    % (target_id, state,
+                       ("退件 %d 次" % count) if content_over
+                       else ("格式退件 %d 次" % format_count)))
             else:
                 report["errors"].append(
-                    "ISSUE %s 退件 %d 次，標待人處理"
+                    "ISSUE %s %s，標待人處理"
                     "（那一棒已收掉、席位已釋放；裁決後會重派同一棒）"
-                    % (target_id, count))
-            self._notify_awaiting_human(kind, target_id, state,
-                                        "submit_rejected", count, report)
+                    % (target_id, ("退件 %d 次" % count) if content_over
+                       else ("格式退件 %d 次" % format_count)))
+            self._notify_awaiting_human(
+                kind, target_id, state, reason_code,
+                count if content_over else format_count, report,
+                what=("被退件" if content_over else "被退件（都是表格形狀問題）"),
+                hint=("" if content_over else self._field_hint(details)))
             return
 
         # 舊的那一棒收掉（角色改交新的 task）
