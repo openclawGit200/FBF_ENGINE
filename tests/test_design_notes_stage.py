@@ -15,7 +15,8 @@
 2. 需求確認後 → **先派這一關**，**不派拆單**。
 3. 這一關完成 → 才派拆單（順序是規則的一部分）。
 4. 清單要**留在正本**（journal）——對話會被壓縮、會被關掉。
-5. **已經在跑的專案不受影響**（有工單 → 不派這一關）。
+5. **已經在跑的專案不受影響**，**而且不會卡死**：
+   「回報過沒有」的判斷綁在**當前這批未拆單的需求**上，不是整個專案一次。
 """
 from __future__ import annotations
 
@@ -113,7 +114,7 @@ class TestDesignNotesOrder(DesignNotesHarness):
         self.assertEqual(status, "done")
 
     def test_不會重複派(self):
-        """完成之後不再派（每個專案一次）。"""
+        """完成之後不再派（**這批需求**只做一次）。"""
         self.coordinator.tick()
         task = self.notes_task()
         self.coordinator.complete_design_notes(task["id"], task["assigned_session"], "清單")
@@ -122,18 +123,18 @@ class TestDesignNotesOrder(DesignNotesHarness):
         n = self.conn.execute(
             "SELECT COUNT(*) AS n FROM tasks WHERE stage = ?",
             (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]
-        self.assertEqual(n, 1, "這一關每個專案只做一次")
+        self.assertEqual(n, 1, "這批需求 → 這一關只做一次")
 
 
 class TestDesignNotesDoesNotDisturbExistingProjects(DesignNotesHarness):
     """第 5 件事：**已經在跑的專案不受影響**。"""
 
-    def test_已經有工單就不派這一關(self):
-        """拆單已經開始（有工單）→ 不要在進行中的流程中間插一關。"""
+    def test_沒有待拆單的需求就不派這一關(self):
+        """需求都已經有工單了 → 沒有東西要回報 → 不插這一關。"""
         self.make_work()
         self.coordinator.tick()
         self.assertIsNone(self.notes_task(),
-                          "已經有工單 → 不派「設計決策回報」")
+                          "沒有待拆單的需求 → 不派「設計決策回報」")
 
     def test_拆單已經在進行中就不派這一關(self):
         """已經有 open 的 decompose task → 同樣不插一關。"""
@@ -145,6 +146,75 @@ class TestDesignNotesDoesNotDisturbExistingProjects(DesignNotesHarness):
             "SELECT COUNT(*) AS n FROM tasks WHERE stage = ?",
             (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]
         self.assertEqual(n, 1, "已經派過一次 → 不再派")
+
+
+class TestExistingProjectsAreNotDeadlocked(DesignNotesHarness):
+    """**既有專案之後新增需求，不會卡死**（2026-12-29 修正）。
+
+    初版用「整個專案做過一次」的計數器判斷 → 兩道閘各看起來合理，合起來讓
+    **改版前就存在的專案**（有工單、counter 從沒設過）之後新增需求時：
+    這一關因為「已經有工單」永遠不會被派、拆單又被 counter 閘住
+    → 需求永遠拆不了單，而且沒有任何解鎖路徑。
+    """
+
+    def setUp(self):
+        super().setUp()
+        # 既有專案的樣子：R-001 已經有工單（改版前就拆完了）
+        self.make_work()
+
+    def test_新增需求後這一關會被派(self):
+        """新增一條已確認需求 → 這一關要能再被派出來。"""
+        self._seed_requirement("R-002", confirmed=True)
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.assertIsNotNone(task,
+                             "既有專案新增需求 → 這一關必須能被派（否則拆單卡死）")
+
+    def test_新增需求後流程走得完(self):
+        """完整走一遍：新增需求 → 這一關 → 完成 → 拆單被派。"""
+        self._seed_requirement("R-002", confirmed=True)
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.assertIsNotNone(task)
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"],
+                                               "針對 R-002 的設計決策清單")
+        self.coordinator.tick()
+        self.assertIsNotNone(self.decompose_task(),
+                             "這一關完成 → 拆單才會被派（既有專案也一樣）")
+
+    def test_沒有解鎖路徑的卡死不存在(self):
+        """**回歸**：初版會卡成「design_notes 沒派、decompose 也沒派」。"""
+        self._seed_requirement("R-002", confirmed=True)
+        self.coordinator.tick()
+        self.assertIsNotNone(self.notes_task(), "不該卡在兩道閘中間")
+        self.assertIsNone(self.decompose_task(),
+                          "這一關沒完成前本來就不該派拆單（但不能是『永遠不派』）")
+
+
+class TestDesignNotesRunsAgainForNewBatches(DesignNotesHarness):
+    """新的一批需求 → 這一關要**再跑一次**（不是整個專案只做一次）。
+
+    「回報過沒有」的判斷綁在**當前這批未拆單的需求**上：
+    上一批的需求已經拆成工單、流程歸零 → 新增需求 → 值得再回報一次。
+    """
+
+    def test_第二批需求會再跑一次這一關(self):
+        """前提：上一批已拆成工單（流程歸零，沒有待拆的需求了）。"""
+        # 第一批：R-001 走完這一關
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"], "清單")
+        # R-001 拆成工單 → 沒有待拆的需求 → 流程歸零
+        self.make_work()
+        self.coordinator.tick()
+        self.assertIsNone(self.decompose_task(), "沒有待拆的需求 → 不派拆單")
+        # 第二批：新增一條需求 → 這一關要再跑一次
+        self._seed_requirement("R-002", confirmed=True)
+        self.coordinator.tick()
+        n = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE stage = ?",
+            (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]
+        self.assertEqual(n, 2, "新的一批需求 → 這一關要再跑一次")
 
 
 if __name__ == "__main__":

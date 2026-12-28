@@ -272,11 +272,12 @@ MAX_STAGE_REJECTIONS = 3
 #: 而且停下來時**附上「錯在哪一欄、照什麼改」**（不是一句「請裁決」）。
 MAX_STAGE_FORMAT_ROUNDS = 6
 
-#: 「設計決策回報」關卡**完成**的標記（2026-12-29 使用者指示）。
-#:
-#: 這一關在 GRILL ME 之後、拆單之前；**完成才派拆單**——
+#: 「設計決策回報」關卡在 GRILL ME 之後、拆單之前；**完成才派拆單**——
 #: 順序是使用者指定的規則，不是順便。
-DESIGN_NOTES_DONE_COUNTER = "design_notes_done"
+#:
+#: **「完成」的判斷綁在「當前這批未拆單的需求」上**，不是整個專案一次
+#: （見 `_design_notes_covered`）。用整個專案一次的計數器會讓**既有專案**
+#: 之後新增需求時卡死：這一關永遠不會再被派、拆單又被閘住。
 
 #: 同一張單、同一棒，被「逾時收掉」幾次就**停止自動重派**（改標待人裁決）。
 #:
@@ -4012,25 +4013,21 @@ class Coordinator:
         附上考慮過的其他選項——那是訪談過程裡才看得到、需求草稿不會記的東西。
 
         **守衛（全部機器可查，不靠提示詞自覺）**：
-        - 沒有已確認需求 → 不派（GRILL 還沒完成，這一關在它後面）。
-        - 已經有工單 → 不派（拆單已經開始，這一關只管第一次拆單之前）。
+        - **沒有待拆單的需求 → 不派**（GRILL 還沒完成，或需求都已經有工單了）。
         - 還有 open 的 decompose task → 不派（**別在進行中的流程中間插一關**）。
-        - 已經回報過 → 不再派（每個專案一次）。
+        - **這批需求已經回報過 → 不再派**（見 `_design_notes_covered`：
+          判斷綁在需求集合上，不是整個專案一次）。
         - 還有 open 的 design_notes task → 不重派。
         - PLANNER 席位沒空閒 → 等下一輪。
         """
-        confirmed = self.conn.execute(
-            store.SQL_REQUIREMENT_COUNT_CONFIRMED
-        ).fetchone()["n"]
-        if not confirmed:
-            return
-        if self.conn.execute("SELECT COUNT(*) AS n FROM works").fetchone()["n"]:
+        pending = self._undecomposed_requirements()
+        if not pending:
             return
         if self.conn.execute(
                 store.SQL_TASK_COUNT_OPEN_BY_STAGE,
                 (workflow.STAGE_DECOMPOSE,)).fetchone()["n"]:
             return
-        if store.counter_value(self.conn, DESIGN_NOTES_DONE_COUNTER):
+        if self._design_notes_covered(pending):
             return
         if self.conn.execute(
                 store.SQL_TASK_COUNT_OPEN_BY_STAGE,
@@ -4049,7 +4046,8 @@ class Coordinator:
             self._enqueue_outbox(self.conn, task_id, "dispatch",
                                  assigned["session_id"], "PLANNER", task_id, text)
             store.journal(self.conn, "design_notes.dispatch", task_id,
-                          session_id=assigned["session_id"])
+                          session_id=assigned["session_id"],
+                          detail={"requirements": pending})
         report["dispatched"].append({"design_notes": task_id, "task": task_id})
 
     def _dispatch_decompose(self, report: Dict[str, Any]) -> None:
@@ -4066,11 +4064,15 @@ class Coordinator:
         ).fetchone()["n"]
         if not confirmed:
             return
+        pending = self._undecomposed_requirements()
+        if not pending:
+            return
         # **設計決策回報還沒完成 → 不派拆單**（2026-12-29 使用者指示的關卡順序）。
         # 那一關是「GRILL 之後、下一階段之前」——順序是規則的一部分。
-        if not store.counter_value(self.conn, DESIGN_NOTES_DONE_COUNTER):
-            return
-        if not self._undecomposed_requirements():
+        #
+        # 判斷綁在**這批需求**上（`_design_notes_covered`）→ 既有專案之後
+        # 新增需求時，這一關會被派；完成才放行拆單（不會卡死在閘裡）。
+        if not self._design_notes_covered(pending):
             return
         if self.conn.execute(
                 store.SQL_TASK_COUNT_OPEN_BY_STAGE,
@@ -4098,6 +4100,48 @@ class Coordinator:
             " AND COALESCE(r.superseded_by,'')='' AND NOT EXISTS"
             " (SELECT 1 FROM works w WHERE w.requirement_id=r.id"
             " AND COALESCE(w.superseded_by,'')='') ORDER BY r.id")]
+
+    def _design_notes_covered(self, pending: List[str]) -> bool:
+        """**這批需求**是不是已經回報過設計決策。
+
+        判斷綁在**當前這批未拆單的需求**上，不是「整個專案做過一次」——
+        那樣會讓**既有專案**之後新增需求時卡死：這一關因為「已經有工單」
+        而永遠不會再被派，拆單又被閘住 → 需求永遠拆不了單。
+
+        完成的紀錄放在 journal（`design_notes.close` 的 `requirements` 清單）。
+        """
+        if not pending:
+            return False
+        want = set(pending)
+        rows = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'design_notes.close'"
+            " ORDER BY seq DESC").fetchall()
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            covered = set(detail.get("requirements") or [])
+            if want.issubset(covered):
+                return True
+        return False
+
+    def _design_notes_requirements_of(self, task_id: str) -> List[str]:
+        """這一棒處理的是哪幾條需求（派工時記在 journal 的 `requirements`）。
+
+        沒有這筆記錄（例如舊版派的）→ 退回「當下未拆單的需求」。
+        """
+        row = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'design_notes.dispatch'"
+            " AND target_id = ? ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
+        if row is not None:
+            try:
+                requirements = json.loads(row["detail"] or "{}").get("requirements") or []
+            except (TypeError, ValueError):
+                requirements = []
+            if requirements:
+                return list(requirements)
+        return self._undecomposed_requirements()
 
     # ----------------------------------------- 產能諮詢（DEC-025）
 
@@ -4376,6 +4420,9 @@ class Coordinator:
         `notes` ＝ 給使用者看的那份清單原文。**引擎把它存進 journal**——
         對話會被壓縮、會被關掉，正本得留下痕跡（這是引擎一貫的做法：
         重要的事不只存在對話裡）。
+
+        journal 裡同時記下**這一棒處理的是哪幾條需求**（`requirements`）——
+        「回報過沒有」的判斷就靠它（見 `_design_notes_covered`）。
         """
         if not (notes or "").strip():
             raise ValueError("要交出清單（真的沒有，也要明講「沒有」）")
@@ -4387,10 +4434,11 @@ class Coordinator:
                 raise ValueError("找不到此 session 的設計決策回報任務")
             if task["status"] == "done":
                 return
+            requirements = self._design_notes_requirements_of(task_id)
             store.mark_task_done(self.conn, task_id)
             store.journal(self.conn, "design_notes.close", task_id,
-                          session_id=session_id, detail={"notes": notes})
-            store.counter_mark_once(self.conn, DESIGN_NOTES_DONE_COUNTER)
+                          session_id=session_id,
+                          detail={"notes": notes, "requirements": requirements})
 
     def complete_decompose(self, task_id: str, session_id: str) -> None:
         with store.tx(self.conn):
