@@ -33,6 +33,9 @@ class TestWorkLifecycleRunsToClosed(Harness):
 
     def test_decompose_requires_explicit_completion_and_coverage(self):
         self._seed_requirement("R-002")
+        # **先過「設計決策回報」關卡**（2026-12-29 使用者指示新增）
+        # → 那一關完成，引擎才派拆單。
+        self.complete_design_notes()
         self.coordinator.tick()
         task = self.conn.execute("SELECT id FROM tasks WHERE stage=?",
                                  (workflow.STAGE_DECOMPOSE,)).fetchone()["id"]

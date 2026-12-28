@@ -185,8 +185,10 @@ class TestNothingElseWasRemoved(unittest.TestCase):
         # 「重工解法設計中」那一棒缺 rework_plan，舊版借用 `action.missing` →
         # 訊息講「缺 action」，但那一棒根本沒有 action 欄位）。
         self.assertEqual(len(workflow.GAP_HINTS), 66)
-        # 16 個（2026-12-04：新增 `fbflow_request_seat_release`——請人釋放席位）。
-        self.assertEqual(len(mcp_server.TOOLS), 17)
+        # 18 個（2026-12-04：新增 `fbflow_request_seat_release`——請人釋放席位；
+        # 2026-12-29：新增 `fbflow_design_notes_complete`——PLANNER 交出
+        # 「設計決策回報」清單，GRILL ME 之後、拆單之前新增的一關）。
+        self.assertEqual(len(mcp_server.TOOLS), 18)
 
     def test_every_module_still_imports(self):
         """刪除造成的語法錯／孤兒名稱會在這裡爆出來。"""

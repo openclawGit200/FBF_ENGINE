@@ -126,11 +126,13 @@ class TestInstallerConfig(unittest.TestCase):
         self.assertIn("fbflow_register", initialize["result"]["instructions"])
         tools = json.loads(lines[1])
         names = [t["name"] for t in tools["result"]["tools"]]
-        # 13 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
+        # 18 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
         # ＋ `fbflow_work_supersede`（需求變了 → 開新工單、舊單標成已取代）
         # ＋ `fbflow_report_post_close`（結案後問要不要產生改善意見或新 SKILL）
         # ＋ `fbflow_request_seat_release`（席位被占住 → 請人釋放；2026-12-04 DEC-023）
-        self.assertEqual(len(names), 17, "工具數不對：%s" % names)
+        # ＋ `fbflow_design_notes_complete`（PLANNER 交出「設計決策回報」清單；
+        #   2026-12-29 使用者指示新增的一關：GRILL ME 之後、拆單之前）
+        self.assertEqual(len(names), 18, "工具數不對：%s" % names)
         self.assertIn("fbflow_status", names)
 
     def test_cross_host_install_requires_the_target_python(self):

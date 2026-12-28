@@ -388,6 +388,21 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": _schema({"task_id": _STR}, ["task_id"]),
     },
     {
+        "name": "fbflow_design_notes_complete",
+        "title": "交出設計決策回報",
+        "description": ("**交出這一關的產出**（2026-12-29 使用者指示）："
+                        "GRILL ME 之後、拆單之前，把你想到、但需求裡沒寫的"
+                        "**品味與設計決策**（附上考慮過的其他選項）交給使用者。"
+                        "交完這一棒結束，**下一段（拆單）才會被派**。"
+                        "notes 放給使用者看的那份清單原文"
+                        "（真的沒有，也要明講「沒有」）。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "notes"},
+        "required": ["task_id", "notes"],
+        "inputSchema": _schema({"task_id": _STR, "notes": _STR},
+                                ["task_id", "notes"]),
+    },
+    {
         "name": "fbflow_report_capacity",
         "title": "回報產能諮詢的答案",
         "description": "**回報使用者對「要不要多開席位」的決定**（2026-12-04 DEC-025）。"
@@ -1354,6 +1369,19 @@ class MCPServer:
                                   args: Dict[str, Any]) -> Dict[str, Any]:
         try:
             coordinator.complete_decompose(args["task_id"], session_id)
+        except ValueError as exc:
+            return fail(CODE_WORK_REJECTED, str(exc))
+        return ok({"task_id": args["task_id"]})
+
+    def _tool_design_notes_complete(self, coordinator: Any, session_id: str,
+                                    args: Dict[str, Any]) -> Dict[str, Any]:
+        """**「設計決策回報」交件**（2026-12-29 使用者指示）。
+
+        交完 → 那一棒結束 → 下一段（拆單）才會被派。
+        """
+        try:
+            coordinator.complete_design_notes(
+                args["task_id"], session_id, str(args.get("notes") or ""))
         except ValueError as exc:
             return fail(CODE_WORK_REJECTED, str(exc))
         return ok({"task_id": args["task_id"]})

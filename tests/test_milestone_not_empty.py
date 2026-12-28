@@ -71,6 +71,9 @@ class TestDecomposeRequiresWorkInMilestone(Harness):
     """第 2 道：拆單放行時，空段不放行。"""
 
     def _decompose_task(self):
+        # **先過「設計決策回報」關卡**（2026-12-29 使用者指示新增）
+        # → 那一關完成，引擎才派拆單。
+        self.complete_design_notes()
         self.coordinator.tick()
         row = self.conn.execute(
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",

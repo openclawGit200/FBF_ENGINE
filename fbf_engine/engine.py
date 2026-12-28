@@ -272,6 +272,12 @@ MAX_STAGE_REJECTIONS = 3
 #: 而且停下來時**附上「錯在哪一欄、照什麼改」**（不是一句「請裁決」）。
 MAX_STAGE_FORMAT_ROUNDS = 6
 
+#: 「設計決策回報」關卡**完成**的標記（2026-12-29 使用者指示）。
+#:
+#: 這一關在 GRILL ME 之後、拆單之前；**完成才派拆單**——
+#: 順序是使用者指定的規則，不是順便。
+DESIGN_NOTES_DONE_COUNTER = "design_notes_done"
+
 #: 同一張單、同一棒，被「逾時收掉」幾次就**停止自動重派**（改標待人裁決）。
 #:
 #: 為什麼要有這個上限（2026-12-14 DEC-032）：歸屬鎖會把重派**送回原席位**，
@@ -2384,11 +2390,14 @@ class Coordinator:
         #      不留空位（留空會被下一拍的自動認領搶走）。
         self._process_seat_release_requests(report)
 
-        # 0) 專案啟動三段（第 2、3 段；第 1 段是人類 join 三個席位）：
+        # 0) 專案啟動：GRILL → **設計決策回報** → DECOMPOSE（第 1 段是人類 join 三個席位）：
         #    沒已確認需求 → 派 GRILL（釐清＋複述＋問同意），**不建工單**；
-        #    有已確認需求 → 收掉 grill，再派 DECOMPOSE（分解並建工單），
-        #    第一張工單一建出來 DECOMPOSE 自動收掉。
+        #    需求已確認 → 收掉 grill → 派「設計決策回報」
+        #    （2026-12-29 使用者指示：把 PLANNER 訪談時想到、但需求裡沒寫的
+        #      **品味與設計決策**交給人看，附上考慮過的其他選項）
+        #    → 那一關完成，才派 DECOMPOSE（分解並建工單）。
         self._dispatch_grill(report)
+        self._dispatch_design_notes(report)
         self._dispatch_decompose(report)
 
         # 1) 候選提交：pending 與 unverified 都要看（unverified 是等回執）
@@ -3996,6 +4005,53 @@ class Coordinator:
                           session_id=assigned["session_id"])
         report["dispatched"].append({"grill": task_id, "task": task_id})
 
+    def _dispatch_design_notes(self, report: Dict[str, Any]) -> None:
+        """**設計決策回報**關卡（2026-12-29 使用者指示）：GRILL 之後、拆單之前。
+
+        使用者要的是「PLANNER 想到、但需求裡沒寫的**品味與設計決策**」，
+        附上考慮過的其他選項——那是訪談過程裡才看得到、需求草稿不會記的東西。
+
+        **守衛（全部機器可查，不靠提示詞自覺）**：
+        - 沒有已確認需求 → 不派（GRILL 還沒完成，這一關在它後面）。
+        - 已經有工單 → 不派（拆單已經開始，這一關只管第一次拆單之前）。
+        - 還有 open 的 decompose task → 不派（**別在進行中的流程中間插一關**）。
+        - 已經回報過 → 不再派（每個專案一次）。
+        - 還有 open 的 design_notes task → 不重派。
+        - PLANNER 席位沒空閒 → 等下一輪。
+        """
+        confirmed = self.conn.execute(
+            store.SQL_REQUIREMENT_COUNT_CONFIRMED
+        ).fetchone()["n"]
+        if not confirmed:
+            return
+        if self.conn.execute("SELECT COUNT(*) AS n FROM works").fetchone()["n"]:
+            return
+        if self.conn.execute(
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
+                (workflow.STAGE_DECOMPOSE,)).fetchone()["n"]:
+            return
+        if store.counter_value(self.conn, DESIGN_NOTES_DONE_COUNTER):
+            return
+        if self.conn.execute(
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
+                (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]:
+            return
+        assigned = self._pick_free_session("PLANNER")
+        if assigned is None:
+            return  # PLANNER 沒席位、或正在忙 → 下一輪再試
+        with store.tx(self.conn):
+            task_id = store.next_id(self.conn, "tasks", "T", 6)
+            self.conn.execute(
+                store.SQL_TASK_INSERT_WORK_ONLY,
+                (task_id, None, workflow.STAGE_DESIGN_NOTES,
+                 assigned["session_id"], "PLANNER", store.now(), store.now()))
+            text = prompts.render_design_notes_prompt(task_id, self.root)
+            self._enqueue_outbox(self.conn, task_id, "dispatch",
+                                 assigned["session_id"], "PLANNER", task_id, text)
+            store.journal(self.conn, "design_notes.dispatch", task_id,
+                          session_id=assigned["session_id"])
+        report["dispatched"].append({"design_notes": task_id, "task": task_id})
+
     def _dispatch_decompose(self, report: Dict[str, Any]) -> None:
         """三段啟動的第 3 段：人類同意（需求已確認）→ 提示 PLANNER 分解建工單。
 
@@ -4009,6 +4065,10 @@ class Coordinator:
             store.SQL_REQUIREMENT_COUNT_CONFIRMED
         ).fetchone()["n"]
         if not confirmed:
+            return
+        # **設計決策回報還沒完成 → 不派拆單**（2026-12-29 使用者指示的關卡順序）。
+        # 那一關是「GRILL 之後、下一階段之前」——順序是規則的一部分。
+        if not store.counter_value(self.conn, DESIGN_NOTES_DONE_COUNTER):
             return
         if not self._undecomposed_requirements():
             return
@@ -4306,6 +4366,31 @@ class Coordinator:
         while ("%s%d" % (prefix, index)) in used:
             index += 1
         return "%s%d" % (prefix, index)
+
+    def complete_design_notes(self, task_id: str, session_id: str,
+                              notes: str) -> None:
+        """**「設計決策回報」交件**（2026-12-29 使用者指示）。
+
+        這一關完成 → 下一段（拆單）才會被派。
+
+        `notes` ＝ 給使用者看的那份清單原文。**引擎把它存進 journal**——
+        對話會被壓縮、會被關掉，正本得留下痕跡（這是引擎一貫的做法：
+        重要的事不只存在對話裡）。
+        """
+        if not (notes or "").strip():
+            raise ValueError("要交出清單（真的沒有，也要明講「沒有」）")
+        with store.tx(self.conn):
+            task = self.conn.execute(
+                "SELECT status FROM tasks WHERE id=? AND stage=? AND assigned_session=?",
+                (task_id, workflow.STAGE_DESIGN_NOTES, session_id)).fetchone()
+            if task is None or task["status"] not in ("open", "done"):
+                raise ValueError("找不到此 session 的設計決策回報任務")
+            if task["status"] == "done":
+                return
+            store.mark_task_done(self.conn, task_id)
+            store.journal(self.conn, "design_notes.close", task_id,
+                          session_id=session_id, detail={"notes": notes})
+            store.counter_mark_once(self.conn, DESIGN_NOTES_DONE_COUNTER)
 
     def complete_decompose(self, task_id: str, session_id: str) -> None:
         with store.tx(self.conn):

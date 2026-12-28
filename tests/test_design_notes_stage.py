@@ -1,0 +1,151 @@
+"""**「設計決策回報」關卡**（2026-12-29 使用者指示）。
+
+**使用者要的**：「不要動 GRILL ME，在 GRILL ME 完成後、要進下一階段前，多加這一關」——
+提示詞是：「從剛剛 grill me 的過程中以及提供給你的規格書，文件等，
+分析一下有沒有你想到、但我的提示詞裡沒提到的品味與設計決策。
+把它們輸出給我，並附上你針對每一項考慮過的其他選項」。
+
+**為什麼值得做成一個關卡**（而不是加在 GRILL 的提示詞裡）：
+那些決策是**只有 PLANNER 在訪談過程中才看得到**、而需求草稿不會記的東西。
+不加這一關，它們就隨著訪談結束消失在對話裡——沒有人看過，
+後面的施工也不知道有人曾經想過別的做法。
+
+**這個檔守五件事**：
+1. 提示詞要帶著使用者那一段（原文 + 執行規定）。
+2. 需求確認後 → **先派這一關**，**不派拆單**。
+3. 這一關完成 → 才派拆單（順序是規則的一部分）。
+4. 清單要**留在正本**（journal）——對話會被壓縮、會被關掉。
+5. **已經在跑的專案不受影響**（有工單 → 不派這一關）。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from fbf_engine import engine, prompts, store, workflow  # noqa: E402
+from tests.test_fbf_engine import Harness  # noqa: E402
+
+
+class DesignNotesHarness(Harness):
+    """共用輔助：查這一關的 task、journal。"""
+
+    def notes_task(self, status="open"):
+        return self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = ?",
+            (workflow.STAGE_DESIGN_NOTES, status)).fetchone()
+
+    def decompose_task(self):
+        return self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_DECOMPOSE,)).fetchone()
+
+
+class TestDesignNotesPrompt(DesignNotesHarness):
+    """第 1 件事：提示詞要帶著使用者那一段。"""
+
+    def test_提示詞帶著使用者那一段(self):
+        """**使用者逐字給的指示**要真的出現在派工提示詞裡。"""
+        prompt = prompts.render_design_notes_prompt("T-000001", "")
+        self.assertIn("品味與設計決策", prompt)
+        self.assertIn("其他選項", prompt)
+        self.assertIn("grill me", prompt)
+
+    def test_提示詞要說清楚輸出給誰跟交件方式(self):
+        """沒有交件方式 → 這一棒會做完就結束，引擎永遠收不掉它。"""
+        prompt = prompts.render_design_notes_prompt("T-000001", "")
+        self.assertIn("fbflow_design_notes_complete", prompt)
+        self.assertIn("使用者", prompt)
+
+    def test_不要動grill_me(self):
+        """使用者明確說**不要動 GRILL ME**——那一段的提示詞不能被塞這件事。"""
+        grill = prompts.render_grill_prompt("T-000001", "")
+        self.assertNotIn("品味與設計決策", grill)
+
+
+class TestDesignNotesOrder(DesignNotesHarness):
+    """第 2、3 件事：順序——這一關在拆單之前。"""
+
+    def test_需求確認後先派這一關不派拆單(self):
+        """setUp 已種一條已確認需求 → tick → 派這一關，**不派拆單**。"""
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.assertIsNotNone(task, "需求已確認 → 應派「設計決策回報」")
+        self.assertEqual(task["assigned_role"], "PLANNER")
+        self.assertIsNone(self.decompose_task(),
+                          "這一關完成前不得派拆單（順序是規則的一部分）")
+
+    def test_這一關完成才派拆單(self):
+        """交出清單 → 下一趟 tick → 才派拆單。"""
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"],
+                                               "決策一：…；其他選項：…")
+        self.coordinator.tick()
+        self.assertIsNotNone(self.decompose_task(), "這一關完成 → 應派拆單")
+
+    def test_交件要帶清單(self):
+        """**沒有也要明講「沒有」**——空白不收（免得這一關被靜靜跳過）。"""
+        self.coordinator.tick()
+        task = self.notes_task()
+        with self.assertRaises(ValueError):
+            self.coordinator.complete_design_notes(task["id"], task["assigned_session"], "  ")
+        with self.assertRaises(ValueError):
+            self.coordinator.complete_design_notes(task["id"], task["assigned_session"], "")
+
+    def test_清單會留在正本(self):
+        """**對話會被壓縮、會被關掉**——清單要寫進 journal。"""
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"],
+                                               "決策一：選 A；其他選項：B（太慢）、C（不適用）")
+        row = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'design_notes.close'"
+            " ORDER BY seq DESC LIMIT 1"          # journal 的主鍵是 seq（不是 id）
+        ).fetchone()
+        self.assertIsNotNone(row, "journal 要留下這一關的產出")
+        self.assertIn("其他選項", row["detail"])
+        # task 收掉 → 這一棒結束
+        status = self.conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task["id"],)).fetchone()["status"]
+        self.assertEqual(status, "done")
+
+    def test_不會重複派(self):
+        """完成之後不再派（每個專案一次）。"""
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"], "清單")
+        self.coordinator.tick()
+        self.coordinator.tick()
+        n = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE stage = ?",
+            (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]
+        self.assertEqual(n, 1, "這一關每個專案只做一次")
+
+
+class TestDesignNotesDoesNotDisturbExistingProjects(DesignNotesHarness):
+    """第 5 件事：**已經在跑的專案不受影響**。"""
+
+    def test_已經有工單就不派這一關(self):
+        """拆單已經開始（有工單）→ 不要在進行中的流程中間插一關。"""
+        self.make_work()
+        self.coordinator.tick()
+        self.assertIsNone(self.notes_task(),
+                          "已經有工單 → 不派「設計決策回報」")
+
+    def test_拆單已經在進行中就不派這一關(self):
+        """已經有 open 的 decompose task → 同樣不插一關。"""
+        self.coordinator.tick()
+        self.complete_design_notes()
+        self.coordinator.tick()
+        self.assertIsNotNone(self.decompose_task())
+        n = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE stage = ?",
+            (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]
+        self.assertEqual(n, 1, "已經派過一次 → 不再派")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -638,6 +638,64 @@ def render_grill_prompt(task_id: str, project_root: str = "") -> str:
     return "\n".join(lines)
 
 
+def render_design_notes_prompt(task_id: str, project_root: str = "") -> str:
+    """**設計決策回報**關卡（給 PLANNER）——GRILL ME 之後、拆單之前。
+
+    使用者指示（2026-12-29）：「不要動 GRILL ME，在 GRILL ME 完成後、
+    要進下一階段前，多加這一關」。
+
+    **這一關沒有 payload 格式要背**——它的產出是**給使用者看的清單**，
+    所以提示詞直接寫清楚「要分析什麼、寫成什麼樣、寫給誰看」。
+    """
+    documents = []
+    if project_root:
+        for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md"):
+            if os.path.isfile(os.path.join(project_root, name)):
+                documents.append(name)
+    lines = [
+        "【FBF ENGINE 設計決策回報】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_DESIGN_NOTES,
+        "role: PLANNER",
+        "",
+        "**GRILL ME 已完成**（需求已確認），**還沒拆單**。這一棒不建工單，"
+        "只做下面這一件事。",
+        "",
+        "## 你要做的事",
+        "從剛剛 grill me 的過程中以及提供給你的規格書，文件等，"
+        "分析一下有沒有你想到、但我的提示詞裡沒提到的品味與設計決策。"
+        "把它們輸出給我，並附上你針對每一項考慮過的其他選項。",
+        "（上面是使用者逐字給你的指示；「我」＝使用者。）",
+        "",
+        "## 怎麼做",
+        "- **先讀**：fbflow_status()（需求已確認的那一版）、"
+        "fbflow_read(target_kind=requirement, target_id=<需求 id>)，"
+        "以及專案根目錄的規格書與文件（%s）。"
+        % ("、".join(documents) or "專案根目錄既有文件"),
+        "- **來源有兩個，兩個都要看**：剛剛 GRILL ME 的訪談過程"
+        "（你問過、我答過、你推敲過的），以及提供給你的規格書與文件。"
+        "**訪談裡沒寫進草稿、文件裡也沒寫的**——那些就是這一關要找出來的東西。",
+        "- **每項寫三段**：**決策是什麼** ／ **為什麼這樣選** ／ "
+        "**考慮過但沒選的選項與取捨**（其他選項要具體，"
+        "寫得出「也考慮過 X，但因為 Y 沒選」，不是「也想過別的」）。",
+        "- **沒有符合條件的就明講「沒有」**——不要為了交差編造。"
+        "編出來的決策會誤導後面的施工。",
+        "- **輸出給使用者**：這份清單直接寫在這一回覆裡（使用者要看到它）。",
+        "",
+        "## 交件",
+        "呼叫 fbflow_design_notes_complete(task_id, notes)："
+        "notes 放你給使用者的那份清單原文"
+        "（引擎會把它存進 journal，正本留下痕跡）。"
+        "呼叫之後這一棒就結束，**下一段（拆單）才會被派**。",
+        "",
+        "讀正本（唯讀）：",
+        "  fbflow_status()",
+        "",
+    ]
+    lines.extend(rule_lines())
+    return "\n".join(lines)
+
+
 def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
     """三段啟動的第 3 段（給 PLANNER）：人類已同意 → 開始分解並生成工單。
 

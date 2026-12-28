@@ -155,6 +155,22 @@ class Harness(unittest.TestCase):
             args.append(stage)
         return self.conn.execute(sql + " ORDER BY created_at DESC LIMIT 1", args).fetchone()
 
+    def complete_design_notes(self, notes="（測試用的設計決策清單）"):
+        """**走完「設計決策回報」關卡**（2026-12-29 使用者指示新增的一關）。
+
+        GRILL ME 之後、拆單之前：PLANNER 交出清單 → **引擎才派拆單**。
+        測試裡凡是要走到拆單，都得先過這一關。
+        """
+        self.coordinator.tick()
+        task = self.conn.execute(
+            "SELECT id, assigned_session FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_DESIGN_NOTES,)).fetchone()
+        if task is None:
+            return None
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"],
+                                               notes)
+        return task["id"]
+
     def detach_mother_work(self, work_id="W-001"):
         """**讓母單不要佔住席位**（ISSUE 測試用）。
 
@@ -396,11 +412,25 @@ class TestStateMachine(Harness):
             "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
             (workflow.STAGE_GRILL,)).fetchone()["n"]
         self.assertEqual(n, 0, "人類同意後不得再派 grill")
-        # 同意後第 3 段開始：decompose 派給 PLANNER（還沒工單 → 要分解）
+        # 同意後：**先過「設計決策回報」關卡**（2026-12-29 使用者指示新增的一關），
+        # 這一關完成才派拆單。
+        notes = self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_DESIGN_NOTES,)).fetchone()
+        self.assertIsNotNone(notes, "需求已確認 → 應派「設計決策回報」")
+        self.assertEqual(notes["assigned_role"], "PLANNER")
+        dec = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_DECOMPOSE,)).fetchone()["n"]
+        self.assertEqual(dec, 0, "這一關完成前不得派 decompose")
+        # 交出清單 → 下一趟 tick 才派拆單
+        self.coordinator.complete_design_notes(notes["id"], notes["assigned_session"],
+                                               "清單")
+        self.coordinator.tick()
         dec = self.conn.execute(
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
             (workflow.STAGE_DECOMPOSE,)).fetchone()
-        self.assertIsNotNone(dec, "需求已確認、尚無工單 → 應派 decompose")
+        self.assertIsNotNone(dec, "這一關完成 → 應派 decompose")
         self.assertEqual(dec["assigned_role"], "PLANNER")
         payload = self.conn.execute(
             "SELECT payload FROM outbox WHERE task_id = ?", (dec["id"],)).fetchone()
@@ -423,7 +453,8 @@ class TestStateMachine(Harness):
         引擎核對「每個已確認需求都有工單」才放行——
         不是「看到有工單就算拆完」（那會漏掉別的需求沒拆）。
         """
-        # setUp 已種 R-001 已確認 → tick 派 decompose（沒有 grill）
+        # setUp 已種 R-001 已確認 → 先過「設計決策回報」關卡，再派 decompose（沒有 grill）
+        self.complete_design_notes()
         self.coordinator.tick()
         dec = self.conn.execute(
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
@@ -454,6 +485,8 @@ class TestStateMachine(Harness):
 
     def test_decompose_complete_refuses_while_a_requirement_has_no_work(self):
         """**覆蓋核對**：還有已確認需求沒建工單 → 拒絕收掉；補齊才放行。"""
+        # 先過「設計決策回報」關卡（2026-12-29 新增）→ 那一關完成，引擎才派拆單
+        self.complete_design_notes()
         self.coordinator.tick()
         dec = self.conn.execute(
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
