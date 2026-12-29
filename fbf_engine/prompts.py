@@ -638,7 +638,9 @@ def render_grill_prompt(task_id: str, project_root: str = "") -> str:
     return "\n".join(lines)
 
 
-def render_design_notes_prompt(task_id: str, project_root: str = "") -> str:
+def render_design_notes_prompt(task_id: str, project_root: str = "",
+                               requirements: Optional[List[str]] = None,
+                               late: Optional[List[str]] = None) -> str:
     """**設計決策回報**關卡（給 PLANNER）——GRILL ME 之後、拆單之前。
 
     使用者指示（2026-12-29）：「不要動 GRILL ME，在 GRILL ME 完成後、
@@ -646,20 +648,44 @@ def render_design_notes_prompt(task_id: str, project_root: str = "") -> str:
 
     **這一關沒有 payload 格式要背**——它的產出是**給使用者看的清單**，
     所以提示詞直接寫清楚「要分析什麼、寫成什麼樣、寫給誰看」。
+
+    `requirements` ＝ 這一棒處理哪幾條需求；`late` ＝ 裡面哪些是
+    **事後補報**（需求已經拆成工單了，但設計決策還沒回報過）。
     """
     documents = []
     if project_root:
         for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md"):
             if os.path.isfile(os.path.join(project_root, name)):
                 documents.append(name)
+    requirements = list(requirements or [])
+    late = set(late or [])
     lines = [
         "【FBF ENGINE 設計決策回報】",
         "task_id: %s" % task_id,
         "stage: %s" % workflow.STAGE_DESIGN_NOTES,
         "role: PLANNER",
         "",
-        "**GRILL ME 已完成**（需求已確認），**還沒拆單**。這一棒不建工單，"
+        "**GRILL ME 已完成**（需求已確認）。這一棒不建工單，"
         "只做下面這一件事。",
+        "",
+        "## 這一棒處理哪幾條需求",
+    ]
+    if requirements:
+        lines.append("需求：%s。" % "、".join(requirements))
+        if late:
+            late_ids = [rid for rid in requirements if rid in late]
+            # **單複數要對**（2026-12-29）：decompose 進行中可能同時來好幾條需求
+            # → 一律寫「那條需求…它的」會讀成文法怪异的句子。
+            if len(late_ids) == 1:
+                body = ("那條需求已經拆成工單了，但它的設計決策還沒有人回報過"
+                        " → 這一棒把那份紀錄補上。")
+            else:
+                body = ("那些需求已經拆成工單了，但它們的設計決策還沒有人回報過"
+                        " → 這一棒把那些紀錄補上。")
+            lines.append("其中 %s 是**事後補報**：%s" % ("、".join(late_ids), body))
+    else:
+        lines.append("（沒有指定 → 把這個專案已確認的需求都看一次。）")
+    lines += [
         "",
         "## 你要做的事",
         "從剛剛 grill me 的過程中以及提供給你的規格書，文件等，"

@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -65,6 +66,28 @@ class TestDesignNotesPrompt(DesignNotesHarness):
         """使用者明確說**不要動 GRILL ME**——那一段的提示詞不能被塞這件事。"""
         grill = prompts.render_grill_prompt("T-000001", "")
         self.assertNotIn("品味與設計決策", grill)
+
+    def test_提示詞要說清楚這一棒處理哪幾條需求(self):
+        """角色要知道自己在處理哪幾條——不然不知道該分析什麼。"""
+        prompt = prompts.render_design_notes_prompt("T-000001", "", ["R-001", "R-002"])
+        self.assertIn("R-001", prompt)
+        self.assertIn("R-002", prompt)
+
+    def test_補報那棒要說明是補報(self):
+        """**事後補報**那一棒：提示詞要講清楚那條需求已經拆成工單了。"""
+        prompt = prompts.render_design_notes_prompt(
+            "T-000001", "", ["R-001", "R-002"], ["R-002"])
+        self.assertIn("補報", prompt)
+        self.assertIn("R-002", prompt)
+
+    def test_多條一起補報時單複數要對(self):
+        """**decompose 進行中可以同時來好幾條需求** → 一律寫「那條需求…它的」
+        會讀成文法怪异的句子（2026-12-29）。"""
+        prompt = prompts.render_design_notes_prompt(
+            "T-000001", "", ["R-002", "R-003"], ["R-002", "R-003"])
+        self.assertIn("R-002、R-003", prompt)
+        self.assertIn("那些需求", prompt)
+        self.assertNotIn("那條需求", prompt)
 
 
 class TestDesignNotesOrder(DesignNotesHarness):
@@ -275,6 +298,32 @@ class TestDesignNotesCoversLateRequirements(DesignNotesHarness):
             "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
             (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]
         self.assertEqual(n, 0, "補報完 → 沒有開著的補報棒")
+
+    def test_補報棒的提示詞要帶到需求(self):
+        """整合層：**實際派出去的**提示詞要指名那一條、並說明是補報。"""
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"], "清單")
+        self.coordinator.tick()
+        dt = self.decompose_task()
+        self._seed_requirement("R-002", confirmed=True)
+        self.coordinator.create_work("第一張單", "R-001", "把東西做出來",
+                                     [{"name": "out.txt"}])
+        self.coordinator.create_work("第二張單", "R-002", "把東西做出來",
+                                     [{"name": "out2.txt"}], "")
+        self.coordinator.complete_decompose(dt["id"], dt["assigned_session"])
+        self.coordinator.tick()
+        nt = self.notes_task()
+        row = self.conn.execute(
+            "SELECT payload FROM outbox WHERE task_id = ? AND kind = 'dispatch'"
+            " ORDER BY id DESC LIMIT 1", (nt["id"],)).fetchone()
+        self.assertIsNotNone(row, "補報棒要有派工提示詞")
+        try:
+            text = json.loads(row["payload"]).get("text", "")
+        except (TypeError, ValueError):
+            text = row["payload"]
+        self.assertIn("R-002", text, "提示詞要指名要補報哪條需求")
+        self.assertIn("補報", text, "提示詞要說明這是事後補報")
 
 
 if __name__ == "__main__":

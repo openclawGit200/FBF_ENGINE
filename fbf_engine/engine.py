@@ -4044,7 +4044,9 @@ class Coordinator:
                 store.SQL_TASK_INSERT_WORK_ONLY,
                 (task_id, None, workflow.STAGE_DESIGN_NOTES,
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
-            text = prompts.render_design_notes_prompt(task_id, self.root)
+            text = prompts.render_design_notes_prompt(
+                task_id, self.root, targets,
+                [rid for rid in targets if rid in skipped])
             self._enqueue_outbox(self.conn, task_id, "dispatch",
                                  assigned["session_id"], "PLANNER", task_id, text)
             store.journal(self.conn, "design_notes.dispatch", task_id,
