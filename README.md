@@ -1139,7 +1139,7 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 - **同一份定義兩處用**：`workflow.stage_contract` 同時供守衛檢查與提示詞渲染——
   **不可能「提示詞說要交 A、守衛卻要求 B」**。
 
-### 5.2 第二層：守衛與缺口代碼（65 個）
+### 5.2 第二層：守衛與缺口代碼（74 個）
 
 每個硬拒絕都回傳**穩定缺口代碼 ＋ 缺哪個欄位 ＋ 可行下一步**——
 只丟代碼，角色看不懂就改不對。代碼集中在 `fbf_engine/workflow.py` 的 `GAP_HINTS`，
@@ -1147,8 +1147,9 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 
 | 類別 | 缺口代碼 | 擋什麼 |
 |---|---|---|
+| **訪談（GRILL ME）** | `grill.interview_missing`、`grill.shape_invalid`、`grill.no_questions`、`grill.question_unanswered`、`grill.cover_unknown`、`grill.open_questions`、`grill.assumptions_unresolved`、`grill.target_not_covered` | **需求沒有訪談紀錄就不能被確認**；訪談紀錄形狀不對／一題都沒有／答案空白／`covers` 指向不存在的需求。**但「還有未決項」「還有使用者沒講過的假設」「這一棒沒涵蓋被問的那條需求」→ 引擎不擋**：訪談結束由 PLANNER 判斷，引擎只**留痕**（人在確認前會看到）。**引擎管下限，模型管上限** |
 | **需求與解法** | `requirement.unconfirmed`、`requirement.unknown`、`solutions.count`、`solution.field_missing`、`solution.too_similar`、`solution.priority_invalid`、`solution.not_concrete`、`design_note.missing`、`selection.missing`、`selection.unknown_solution` | 沒人確認就開工；只交一個案子；兩案其實同一案；**兩案沒分 fastest／best**；**解法寫不出任何具體東西（檔案／端點／欄位／可跑指令）**；選了不存在的案 |
-| **驗收設計與驗證層級** | `checks.missing`、`check.field_missing`、`check.duplicate_id`、`check.requirement_unknown`、`check.requirement_mismatch`、`check.threshold_lowered`、`check.required_downgraded`、`check.layer_missing`、`check.layer_not_in_work`、`check.chain_mocked`、`check.result_deleted`、`check.manual_needs_missing`、`acceptance.not_designed`、`layer.missing`、`layer.invalid`、`layer.conflict`、`layer.not_declared`、`layer.ownership_missing`、`layer.uncovered` | 驗收題目不完整／指向沒確認的需求／**偷偷放寬門檻**／把必檢降級／**鏈路層用 mock 取證**／**層級沒宣告或沒歸屬（責任真空）**／**待人測條款沒說明要備什麼真實資源**／**check 欄位形狀不對（`check.field_missing`：退件會指名是哪一條 check 的哪一欄）** |
+| **驗收設計與驗證層級** | `checks.missing`、`check.field_missing`、`check.duplicate_id`、`check.requirement_unknown`、`check.requirement_mismatch`、`check.threshold_lowered`、`check.required_downgraded`、`check.layer_missing`、`check.layer_not_in_work`、`check.chain_mocked`、`check.result_deleted`、`check.manual_needs_missing`、`check.needs_user_with_test`、`check.needs_user_undeclared`、`acceptance.not_designed`、`layer.missing`、`layer.invalid`、`layer.conflict`、`layer.not_declared`、`layer.ownership_missing`、`layer.uncovered` | 驗收題目不完整／指向沒確認的需求／**偷偷放寬門檻**／把必檢降級／**鏈路層用 mock 取證**／**層級沒宣告或沒歸屬（責任真空）**／**待人測條款沒說明要備什麼真實資源**／**需要真實資源的條款卻宣告成可自動跑**／**check 欄位形狀不對（`check.field_missing`：退件會指名是哪一條 check 的哪一欄）** |
 | **交件內容與證據** | `outputs.missing`、`output.expected_path_missing`、`evidence.missing`、`evidence.hash_mismatch`、`cases_ran.zero`、`result.missing`、`result.status_invalid`、`result.evidence_missing`、`selfcheck.missing`、`done.missing`、`unfinished.invalid`、`handoff.missing` | 沒交產物／產物對不上／**宣稱驗過但一件案例都沒跑**／缺自檢／缺已完成事項／缺交接檔 |
 | **驗收誠信與總判** | `verify.self_conflict`、`verdict.pass`、`verdict.fail`、`verdict.partial` | **驗自己在本工單做的施工**；你說 close 但**程式算出的總判**不是 pass |
 | **結案與重工** | `action.invalid`、`action.missing`、`rework_type.invalid`、`rework_plan.missing`、`rework.limit_reached`、`revision.limit_reached`、`review.diagnosis_invalid`、`review.remedy_invalid`、`review.required`、`review.revise_not_allowed` | 動作不合法；**無限重工**；用無限修訂拖時間；診斷與處置不匹配 |
@@ -1159,9 +1160,17 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 
 | 類別 | 什麼算在內 | 怎麼處理 |
 |---|---|---|
-| **格式類** | 表格／欄位／形狀沒填對（`check.field_missing`、`result.evidence_missing`、`handoff.missing`、`cases_ran.zero`…） | **不計入**「停等人」的預算 → 照樣重派；另有 `MAX_STAGE_FORMAT_ROUNDS = 6` 的防呆上限，到上限才停，且**附上「錯在哪一欄、照什麼改」** |
-| **內容類** | 工作本身有問題（門檻被放寬、`required` 被降級、鏈路層用 mock、層級不歸屬…） | 照舊計入 `MAX_STAGE_REJECTIONS = 3` → 超過就標待人裁決 |
+| **格式類** | 表格／欄位／形狀沒填對（`check.field_missing`、`result.evidence_missing`、`handoff.missing`、`cases_ran.zero`、**`grill.shape_invalid`／`grill.no_questions`／`grill.question_unanswered`**…） | **不計入**「停等人」的預算 → 照樣重派；另有 `MAX_STAGE_FORMAT_ROUNDS = 6` 的防呆上限，到上限才停，且**附上「錯在哪一欄、照什麼改」** |
+| **內容類** | 工作本身有問題（門檻被放寬、`required` 被降級、鏈路層用 mock、層級不歸屬、**`grill.cover_unknown`**…） | 照舊計入 `MAX_STAGE_REJECTIONS = 3` → 超過就標待人裁決 |
 | **傳輸層** | 重放防護、角色不符（`receipt.message_reused`、`role.denied`） | 兩個預算都不算 |
+
+**訪談的三條「判斷型」缺口不退件**（`grill.open_questions`、`grill.assumptions_unresolved`、
+`grill.target_not_covered`）：**訪談結束由 PLANNER 判斷**，引擎不准用「還有未決項」去替它判斷
+「夠不夠」→ 這些只**留痕**（journal ＋ 人在確認前看得到的摘要）。
+
+**訪談的重派上限**：同一條需求被派訪談棒 **3 次**（`GRILL_MAX_DISPATCHES`）仍未被涵蓋
+→ 不再派它，記 `grill.interview_stalled` → 人在 `fbflow_status` 看得到，
+人的出口是 `fbf.py requirement confirm --interview-file <檔>` 手動補上訪談紀錄。
 
 live 實例：NEXTFLOW-MVP 的 **W-014**（2026-12-25 19:43 → 2026-12-26 07:48）——
 verify 交件的 `evidence` 交成**物件清單** → 被判 `result.evidence_missing` → 連退 4 次 →
@@ -1393,7 +1402,7 @@ fbf_engine/
   project.py                專案加入：建正本／席位／設定檔 ＋ session→專案綁定
   coordinator.py            常駐協調器（timer ＋ 租約）
   engine.py                 協調器：tick、套用提交、派工、計數、租約、里程碑、ISSUE、結案檢視
-  workflow.py               規則正本：十狀態契約、交件契約、守衛、65 個缺口代碼與說明
+  workflow.py               規則正本：十狀態契約、交件契約、守衛、74 個缺口代碼與說明
   store.py                  SQLite schema、交易、租約、資料存取、WI／結案後詢問的表
   platform.py               派工（host CLI / OpenCode）與 presence、派工提示詞、message_id nonce
   hostterm.py               宿主終端層（host CLI terminal send、transcript 定位）
