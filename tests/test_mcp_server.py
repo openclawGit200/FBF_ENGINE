@@ -842,13 +842,15 @@ class TestHumanCommandsNotExposed(MCPHarness):
             self.assertNotIn(forbidden, names)
 
     def test_tool_count(self):
-        # 18 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
+        # 19 個：10 個既有工具 ＋ `fbflow_project_join`（新專案加入引擎的入口）
         # ＋ `fbflow_work_supersede`（需求變了 → 開新工單、舊單標成已取代）
         # ＋ `fbflow_report_post_close`（結案後問要不要產生改善意見或新 SKILL）
         # ＋ `fbflow_requirement_draft`（需求草稿；人確認指定版本一次）
         # ＋ `fbflow_decompose_complete`（PLANNER 明確提交拆單完成；引擎核對工單覆蓋）
         # ＋ `fbflow_design_notes_complete`（PLANNER 交出「設計決策回報」清單；
         #    2026-12-29 使用者指示新增的一關：GRILL ME 之後、拆單之前）
+        # ＋ `fbflow_grill_notes_complete`（PLANNER 交出 GRILL ME 訪談紀錄；
+        #    2026-12-29 DEC-062：訪談沒有交件 → 需求不准被確認）
         # ＋ `fbflow_request_seat_release`（席位被占住 → **請人**釋放；2026-12-04 DEC-023）。
         #    它**不是**把 `role release` 搬到 MCP 面上：只建立請求，
         #    真正的釋放要等**人**回覆同意（見 `tests/test_seat_release_request.py`）。
@@ -856,7 +858,7 @@ class TestHumanCommandsNotExposed(MCPHarness):
         #    2026-12-04 DEC-025）。它**不是**把開席位的權力搬到 MCP 面上：
         #    只是回報人的決定，真正的開席位由引擎在**收到人的同意之後**才做
         #    （見 `tests/test_capacity_advisory.py`）。
-        self.assertEqual(len(mcp_server.TOOLS), 18)
+        self.assertEqual(len(mcp_server.TOOLS), 19)
 
     def test_capacity_report_is_not_a_direct_seat_opening_tool(self):
         """**產能諮詢的回報 ≠ 開席位的權力**（2026-12-04 DEC-025）。

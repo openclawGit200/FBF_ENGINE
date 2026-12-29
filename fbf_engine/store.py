@@ -141,7 +141,9 @@ SQL_POST_CLOSE_REVIEW_BY_ID = "SELECT * FROM post_close_reviews WHERE id = ?"
 
 # --- requirements
 SQL_REQUIREMENT_BY_ID = "SELECT * FROM requirements WHERE id = ?"
-SQL_REQUIREMENT_CONFIRMED = ("SELECT id, text, success_criterion FROM requirements"
+#: **訪談紀錄一起帶出來**（2026-12-29 補充指示）——
+#: 訪談紀錄不能變成「只有引擎看得到、人看不到的東西」。
+SQL_REQUIREMENT_CONFIRMED = ("SELECT id, text, success_criterion, interview FROM requirements"
                              " WHERE confirmed_at IS NOT NULL AND confirmed_at <> ''"
                              " ORDER BY id")
 SQL_REQUIREMENT_COUNT_CONFIRMED = "SELECT COUNT(*) AS n FROM requirements WHERE confirmed_at IS NOT NULL"
@@ -371,6 +373,11 @@ CREATE TABLE IF NOT EXISTS requirements (
     -- GRILL 訪談時 PLANNER 倒推的死因與跟人談出來的對策；
     -- **需求確認前必須齊備**（見 fbf.py 的 requirement confirm 守衛）。
     premortem         TEXT NOT NULL DEFAULT '[]',
+    -- **GRILL ME 訪談紀錄**（2026-12-29 DEC-062）：JSON，見 workflow.INTERVIEW_CONTRACT。
+    -- NULL = 這條需求還沒訪談過 → 需求確認的硬門檻（fbf.py requirement confirm）。
+    -- 形狀：{"rounds":[{"questions":[{"id","question","recommendation","answer"}],
+    --                     "open":[], "assumptions":[]}]}
+    interview         TEXT,
     created_at        TEXT NOT NULL
 );
 
@@ -947,6 +954,11 @@ MIGRATIONS = [
     # **事前驗尸**（2026-12-12 DEC-031）：見 SCHEMA 的說明。
     # 舊資料一律空陣列 → **已確認的需求不受影響**（gate 只作用在新確認）。
     ("requirements", "premortem", "TEXT NOT NULL DEFAULT '[]'"),
+    # **GRILL ME 訪談紀錄**（2026-12-29 DEC-062）：需求有沒有被訪談過，
+    # 決定它能不能被確認（`fbf.py requirement confirm` 的硬門檻）。
+    # 既有專案的資料庫是舊 schema 建的 → 第一次用到就會炸 → 必須有遷移。
+    # **既有需求不追溯**：NULL 代表還沒訪談過，只有「未確認」的需求才受這道門檻管。
+    ("requirements", "interview", "TEXT"),
     ("works", "validation_layers", "TEXT NOT NULL DEFAULT '[]'"),
     ("works", "layer_ownership", "TEXT NOT NULL DEFAULT '{}'"),
     ("checks", "layer", "TEXT"),

@@ -27,6 +27,27 @@ from fbf_engine import (compact, engine, hostact, platform, prompts, receipts,  
                          store, workflow)
 
 
+#: 合法訪談紀錄（2026-12-29 DEC-062）——
+#: 需求**沒有訪談紀錄就不能被確認**，所以測試要放行確認就必須附一份。
+#: `covers`＝這一場訪談決定了哪幾條需求（**可以涵蓋多條**）。
+INTERVIEW = {
+    "covers": ["R-001"],
+    "rounds": [{
+        "questions": [{"id": "Q1", "question": "這個需求要驗到哪一層？",
+                       "recommendation": "邏輯層", "answer": "邏輯層就好"}],
+        "open": [], "assumptions": [],
+    }],
+}
+
+
+def write_interview_file(directory, name="interview.json"):
+    """寫一份**合法**訪談紀錄檔 → 路徑（給 CLI 的 `--interview-file`）。"""
+    path = os.path.join(directory, name)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(INTERVIEW, fh, ensure_ascii=False)
+    return path
+
+
 def fake_verifier(endpoint, session_id, message_id, task_id,
                   dispatched_at=None, submitted_at=None, binary="opencode"):
     """測試替身：假平台回執核對器。**只證明流程，不證明平台。**"""
@@ -129,9 +150,9 @@ class Harness(unittest.TestCase):
         with store.tx(self.conn):
             self.conn.execute(
                 "INSERT INTO requirements(id, text, success_criterion, confirmed_at,"
-                " premortem, created_at) VALUES (?,?,?,?,?,?)",
+                " premortem, interview, created_at) VALUES (?,?,?,?,?,?,?)",
                 (requirement_id, "做出可驗收的產物", "產物存在且雜湊相符",
-                 store.now() if confirmed else None, '[{"cause": "死因一", "mitigation": "對策一"}, {"cause": "死因二", "mitigation": "對策二"}, {"cause": "死因三", "mitigation": "對策三"}]', store.now()))
+                 store.now() if confirmed else None, '[{"cause": "死因一", "mitigation": "對策一"}, {"cause": "死因二", "mitigation": "對策二"}, {"cause": "死因三", "mitigation": "對策三"}]', json.dumps(INTERVIEW, ensure_ascii=False), store.now()))
 
     def make_work(self, work_id="W-001", milestone_id=""):
         return self.coordinator.create_work("測試工單", "R-001", "把東西做出來",
@@ -353,8 +374,11 @@ class TestStateMachine(Harness):
     def test_grill_dispatched_when_no_confirmed_requirement(self):
         """三段啟動：沒有人類確認的需求 → tick 派 grill 給 PLANNER，不建工單。"""
         # 清掉 setUp 種的已確認需求 → 模擬剛 join 完的專案
+        # **訪談紀錄也要一起清掉**（2026-12-29 DEC-062）：派工條件是
+        # 「未確認**且未訪談**」→ 訪談過的需求不再被派訪談棒。
         with store.tx(self.conn):
-            self.conn.execute("UPDATE requirements SET confirmed_at = NULL")
+            self.conn.execute(
+                "UPDATE requirements SET confirmed_at = NULL, interview = ''")
         report = self.coordinator.tick()
         grill = self.conn.execute(
             "SELECT * FROM tasks WHERE stage = ?", (workflow.STAGE_GRILL,)).fetchone()
@@ -390,7 +414,8 @@ class TestStateMachine(Harness):
         跟 `REWORK_BUILD` 被蓋掉時一樣：兩邊照著同一個錯寫，測試全綠。
         """
         with store.tx(self.conn):
-            self.conn.execute("UPDATE requirements SET confirmed_at = NULL")
+            self.conn.execute(
+                "UPDATE requirements SET confirmed_at = NULL, interview = ''")
         # grill 被派出
         self.coordinator.tick()
         grill = self.conn.execute(

@@ -379,6 +379,31 @@ TOOLS: List[Dict[str, Any]] = [
             ["text", "criterion", "validation_layers"]),
     },
     {
+        "name": "fbflow_grill_notes_complete",
+        "title": "交出訪談紀錄",
+        "description": (
+            "**交出這一輪的 GRILL ME 訪談紀錄**（2026-12-29 DEC-062）："
+            "幾輪問了什麼、使用者怎麼答、還有什麼沒問完。"
+            "形狀：{\"covers\":[\"R-001\"],\"rounds\":[{\"questions\":[{\"id\","
+            "\"question\",\"recommendation\",\"answer\"}],\"open\":[],"
+            "\"assumptions\":[]}]}。"
+            "**`covers` 必填**＝這一場訪談決定了哪幾條需求（**可以涵蓋多條**，"
+            "一次問完不要拆成很多場；專案層級的第一次訪談寫空陣列）。"
+            "列到不存在的需求 → `grill.cover_unknown`；"
+            "沒涵蓋這一棒被派去訪談的那條 → `grill.target_not_covered`。"
+            "**`open` 與 `assumptions` 必須是空陣列**——還有沒問完的、"
+            "或把使用者沒講過的假設當成結論，都會被引擎擋下來。"
+            "**`answer` 要逐字引用使用者的回話**（不是你的轉述）。"
+            "沒有交件 → 需求不准被確認。"
+            "**引擎只驗程序完整性**（有沒有交、形狀對不對）；"
+            "訪談「夠不夠」「對不對」是使用者的事，引擎判不了。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "interview"},
+        "required": ["task_id", "interview"],
+        "inputSchema": _schema({"task_id": _STR, "interview": _OBJ},
+                                ["task_id", "interview"]),
+    },
+    {
         "name": "fbflow_decompose_complete",
         "title": "完成拆單",
         "description": "提交拆單完成。引擎確認每項有效需求已有工單才放行。",
@@ -1167,8 +1192,21 @@ class MCPServer:
                                        (target_id,)).fetchone()
             if requirement is None:
                 return fail(CODE_NOT_FOUND, "找不到需求 %s" % target_id)
+            # **訪談紀錄要人看得到**（2026-12-29 補充指示）：
+            # 整列回傳（本來就有 `interview` 欄位）＋ 另外給一份**解析好的**
+            # （`interview` 欄位是 JSON 字串，不解析的話人看的是一坨字串）。
+            raw = dict(requirement)
+            interview = None
+            if (raw.get("interview") or "").strip():
+                try:
+                    interview = json.loads(raw["interview"])
+                except (TypeError, ValueError):
+                    interview = None
             return ok({"kind": "requirement",
-                       "requirement": dict(requirement),
+                       "requirement": raw,
+                       # **逐題的問與答**（人一眼看得出問了什麼、答了什麼）
+                       "interview": interview,
+                       "interview_summary": workflow.interview_summary(interview),
                        "confirmed": bool(requirement["confirmed_at"])})
         if kind == "instruction":
             # **工作指示（WI）**：跨工單的經驗庫。
@@ -1364,6 +1402,19 @@ class MCPServer:
                               premortem_json, store.now()))
             row = conn.execute("SELECT * FROM requirements WHERE id=?", (requirement_id,)).fetchone()
             return ok({"requirement": dict(row)})
+
+    def _tool_grill_notes_complete(self, coordinator: Any, session_id: str,
+                                   args: Dict[str, Any]) -> Dict[str, Any]:
+        """**GRILL ME 訪談交件**（2026-12-29 DEC-062）。
+
+        形狀不合格 → 回缺口代碼與「要改哪一欄」（角色才改得對）。
+        """
+        try:
+            coordinator.complete_grill_notes(args["task_id"], session_id,
+                                            args.get("interview"))
+        except ValueError as exc:
+            return fail(CODE_WORK_REJECTED, str(exc))
+        return ok({"task_id": args["task_id"]})
 
     def _tool_decompose_complete(self, coordinator: Any, session_id: str,
                                   args: Dict[str, Any]) -> Dict[str, Any]:

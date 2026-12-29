@@ -177,18 +177,27 @@ class TestNothingElseWasRemoved(unittest.TestCase):
         """刪除不該動到任何契約的規模。"""
         self.assertEqual(len(workflow.WORK_STATES), 10)
         self.assertEqual(len(workflow.ISSUE_STATES), 6)
-        # 66 個（2026-12-25：新增 `check.needs_user_with_test` 與
+        # 74 個（2026-12-29 DEC-062 決策 2：新增 2 條——
+        # `grill.cover_unknown`（`covers` 裡有不存在的需求）與
+        # `grill.target_not_covered`（被派去訪談的那條沒被涵蓋）；
+        # 2026-12-29 DEC-062：新增 6 條 GRILL ME 訪談的缺口——
+        # `grill.interview_missing`／`grill.shape_invalid`／`grill.no_questions`／
+        # `grill.question_unanswered`／`grill.open_questions`／
+        # `grill.assumptions_unresolved`；
+        # 2026-12-25：新增 `check.needs_user_with_test` 與
         # `check.needs_user_undeclared`——需要「人給的關鍵資料」的條款不得排在
         # 開發階段；2026-12-24：新增 `check.manual_needs_missing`——待人測條款
         # 必須說明需要什麼真實資源；2026-12-15：新增 `solution.not_concrete`——
         # 解法要寫成可實作的指示；2026-12-07：新增 `rework_plan.missing`——
         # 「重工解法設計中」那一棒缺 rework_plan，舊版借用 `action.missing` →
         # 訊息講「缺 action」，但那一棒根本沒有 action 欄位）。
-        self.assertEqual(len(workflow.GAP_HINTS), 66)
-        # 18 個（2026-12-04：新增 `fbflow_request_seat_release`——請人釋放席位；
+        self.assertEqual(len(workflow.GAP_HINTS), 74)
+        # 19 個（2026-12-04：新增 `fbflow_request_seat_release`——請人釋放席位；
         # 2026-12-29：新增 `fbflow_design_notes_complete`——PLANNER 交出
-        # 「設計決策回報」清單，GRILL ME 之後、拆單之前新增的一關）。
-        self.assertEqual(len(mcp_server.TOOLS), 18)
+        # 「設計決策回報」清單，GRILL ME 之後、拆單之前新增的一關；
+        # 2026-12-29 DEC-062：新增 `fbflow_grill_notes_complete`——
+        # PLANNER 交出 GRILL ME 訪談紀錄，沒有交件需求就不能被確認）。
+        self.assertEqual(len(mcp_server.TOOLS), 19)
 
     def test_every_module_still_imports(self):
         """刪除造成的語法錯／孤兒名稱會在這裡爆出來。"""

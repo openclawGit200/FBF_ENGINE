@@ -26,7 +26,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fbf_engine import mcp_server, store, workflow  # noqa: E402
-from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
+from tests.test_fbf_engine import HANDOFF, Harness, write_interview_file  # noqa: E402
 
 #: WORKER 交件裡的私密標記——**任何** session 可讀的通道都不該出現。
 PRIVATE_MARKS = ("WORKER_PRIVATE_DONE", "WORKER_PRIVATE_UNFINISHED",
@@ -88,7 +88,11 @@ class TestHumanConfirmsTheDraftVersion(_MCPProject):
         import fbf
         args = argparse.Namespace(project=self.tmp, id=requirement_id,
                                   version=version, text="", criterion="",
-                                  confirmed_by="human", supersedes=[])
+                                  confirmed_by="human", supersedes=[],
+                                  # **訪談紀錄**（2026-12-29 DEC-062）：需求沒有
+                                  # 訪談紀錄就不能被確認 → 這裡附一份合法的，
+                                  # 讓這個檔守的還是「版本對不上就拒絕」。
+                                  interview_file=write_interview_file(self.tmp))
         return run_cli(fbf.cmd_requirement_confirm, args)
 
     def test_confirming_a_stale_draft_version_is_refused(self):

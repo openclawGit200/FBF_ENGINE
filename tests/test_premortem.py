@@ -30,6 +30,19 @@ GOOD = [
     {"cause": "沒有人會用這個流程", "mitigation": "先找一個真實用例走一次"},
     {"cause": "做完也驗不出來", "mitigation": "補一個可重跑的驗收腳本"},
 ]
+#: 合法訪談紀錄（2026-12-29 DEC-062）。
+#:
+#: 需求**沒有訪談紀錄就不能被確認** → 這個檔守的是「事前驗尸」那條 gate，
+#: 所以它給的草稿要**先有訪談紀錄**，否則會被訪談那條 gate 先擋下來
+#: （守的行為不變，只是把前置條件補齊）。
+GOOD_INTERVIEW = {
+    "covers": ["R-777"],
+    "rounds": [{
+        "questions": [{"id": "Q1", "question": "這個需求要驗到哪一層？",
+                       "recommendation": "邏輯層", "answer": "邏輯層就好"}],
+        "open": [], "assumptions": [],
+    }],
+}
 
 
 class TestPremortemRules(unittest.TestCase):
@@ -162,13 +175,33 @@ class TestPremortemBlocksConfirmation(unittest.TestCase):
             os.environ[mcp_server.ENV_PROJECT_ROOT] = self._old_root
 
     def _seed_draft(self, premortem_json="[]"):
-        """塞一條**尚未確認**的需求（草稿）。"""
+        """塞一條**尚未確認**的需求（草稿）。
+
+        **訪談紀錄一併塞好**（2026-12-29 DEC-062）：需求沒有訪談紀錄
+        就不能被確認 → 不補的話會被訪談那條 gate 先擋下來，
+        這個檔要守的「事前驗尸」那條 gate 就測不到。
+        """
         with store.tx(self.conn):
             self.conn.execute(
                 "INSERT INTO requirements(id,text,success_criterion,confirmed_at,"
-                " premortem,created_at,draft_version)"
-                " VALUES('R-777','做東西','做出來',NULL,?,?,1)",
-                (premortem_json, store.now()))
+                " premortem,interview,created_at,draft_version)"
+                " VALUES('R-777','做東西','做出來',NULL,?,?,?,1)",
+                (premortem_json, json.dumps(GOOD_INTERVIEW, ensure_ascii=False),
+                 store.now()))
+
+    def _interview_file(self, name="interview.json", covers=None):
+        """寫一份**合法**訪談紀錄檔 → 路徑（CLI `--interview-file` 用）。
+
+        `covers`＝預設用草稿那條（`R-777`）；**建立並確認**的路徑要傳 `[]`
+        （正要建立的那條需求還不存在 → 沒有別的需求可涵蓋）。
+        """
+        payload = dict(GOOD_INTERVIEW)
+        if covers is not None:
+            payload["covers"] = list(covers)
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        return path
 
     def _confirm(self, requirement_id, premortem=None):
         import argparse
@@ -221,7 +254,10 @@ class TestPremortemBlocksConfirmation(unittest.TestCase):
 
         args = argparse.Namespace(project=self.tmp, id="", text="新需求",
                                   criterion="做出來", confirmed_by="human",
-                                  supersedes=[], version=1, premortem=[])
+                                  supersedes=[], version=1, premortem=[],
+                                  # **訪談紀錄先給**（2026-12-29 DEC-062）→
+                                  # 擋下來的必須是「事前驗尸」，不是訪談。
+                                  interview_file=self._interview_file("iv-create.json", covers=[]))
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = self.fbf.cmd_requirement_confirm(args)
@@ -238,7 +274,8 @@ class TestPremortemBlocksConfirmation(unittest.TestCase):
         args = argparse.Namespace(project=self.tmp, id="", text="新需求",
                                   criterion="做出來", confirmed_by="human",
                                   supersedes=[], version=1,
-                                  premortem=["死因一=對策一", "死因二=對策二", "死因三=對策三"])
+                                  premortem=["死因一=對策一", "死因二=對策二", "死因三=對策三"],
+                                  interview_file=self._interview_file("iv-create.json", covers=[]))
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = self.fbf.cmd_requirement_confirm(args)

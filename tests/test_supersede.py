@@ -26,6 +26,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fbf_engine import mcp_server, store, workflow  # noqa: E402
+from tests.test_fbf_engine import write_interview_file  # noqa: E402
 
 PLANNER = "ses_planner"
 THINKER = "ses_thinker"
@@ -258,7 +259,11 @@ class TestRequirementSupersede(SuperseHarness):
                                   # 事前驗尸是硬 gate（DEC-031）→ 確認前要給 3 筆。
                                   premortem=[
                                       "死因一=對策一", "死因二=對策二", "死因三=對策三",
-                                  ])
+                                  ],
+                                  # **訪談紀錄**（2026-12-29 DEC-062）：需求沒有
+                                  # 訪談紀錄就不能被確認 → 附一份合法的，
+                                  # 這個檔守的還是「取代關係有沒有記到」。
+                                  interview_file=write_interview_file(self.tmp))
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             code = fbf.cmd_requirement_confirm(args)

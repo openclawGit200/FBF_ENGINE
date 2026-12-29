@@ -24,6 +24,7 @@ PKG = os.path.dirname(HERE)
 sys.path.insert(0, PKG)
 
 from fbf_engine import engine, mcp_server, paths, platform, store, workflow  # noqa: E402
+from tests.test_fbf_engine import write_interview_file  # noqa: E402
 
 CLI = os.path.join(PKG, "fbf.py")
 
@@ -132,7 +133,9 @@ class TestInstallerConfig(unittest.TestCase):
         # ＋ `fbflow_request_seat_release`（席位被占住 → 請人釋放；2026-12-04 DEC-023）
         # ＋ `fbflow_design_notes_complete`（PLANNER 交出「設計決策回報」清單；
         #   2026-12-29 使用者指示新增的一關：GRILL ME 之後、拆單之前）
-        self.assertEqual(len(names), 18, "工具數不對：%s" % names)
+        # ＋ `fbflow_grill_notes_complete`（PLANNER 交出 GRILL ME 訪談紀錄；
+        #   2026-12-29 DEC-062：沒有交件 → 需求不准被確認）
+        self.assertEqual(len(names), 19, "工具數不對：%s" % names)
         self.assertIn("fbflow_status", names)
 
     def test_cross_host_install_requires_the_target_python(self):
@@ -363,8 +366,11 @@ class TestCliEndToEnd(unittest.TestCase):
         self.assertEqual(out["project_code"], "PRJ-E2E01")
 
         # 2) requirement confirm（建立並確認）
+        #    **訪談紀錄是硬門檻**（2026-12-29 DEC-062）→ 要附一份。
+        interview = write_interview_file(self.tmp)
         code, out = self.cli("requirement", "confirm", "--text", "做出燈具",
                              "--criterion", "燈亮著且雜湊相符",
+                             "--interview-file", interview,
                              "--premortem", "沒電=接電池",
                              "--premortem", "不亮=加保險絲",
                              "--premortem", "沒人用=附說明書")
@@ -480,12 +486,14 @@ class TestCliEndToEnd(unittest.TestCase):
 
     def test_requirement_confirm_by_id(self):
         self.cli("init")
+        interview = write_interview_file(self.tmp)
         code, out = self.cli("requirement", "confirm", "--text", "T", "--criterion", "C",
+                             "--interview-file", interview,
                              "--premortem", "死因一=對策一",
                              "--premortem", "死因二=對策二",
                              "--premortem", "死因三=對策三")
         requirement_id = out["requirement"]["id"]
-        # 取消確認 → 再確認
+        # 取消確認 → 再確認（訪談紀錄已經存在正本裡 → 不必再給檔案）
         conn = store.connect(self.project)
         try:
             with store.tx(conn):

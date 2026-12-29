@@ -38,7 +38,7 @@ import secrets
 import sqlite3
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -60,6 +60,93 @@ def _err(code: str, message: str, **details: Any) -> int:
                       "details": details}, ensure_ascii=False, indent=2),
           file=sys.stderr)
     return 1
+
+
+def _unknown_covers(conn: Any, interview: Any,
+                    allow: Optional[List[str]] = None) -> List[str]:
+    """`covers` 裡**不存在**的需求 id（→ 內容類缺口 `grill.cover_unknown`）。
+
+    `allow`＝**允許的例外**（建立並確認時，「正要建立的那條需求」還不存在
+    → 允許先寫在 `covers` 裡）。
+    """
+    extra = set(allow or [])
+    return [rid for rid in workflow.interview_covers(interview)
+            if rid not in extra
+            and not conn.execute("SELECT 1 FROM requirements WHERE id = ?",
+                                 (rid,)).fetchone()]
+
+
+def _peek_next_requirement_id(conn: Any) -> str:
+    """**預覽**下一個需求 id（**不動計數器**）。
+
+    建立並確認時，人寫的訪談紀錄裡 `covers` 可能先寫上
+    「正要建立的那條需求」的 id → 那是正常的（它還沒被建立）。
+    """
+    row = conn.execute(store.SQL_COUNTER_VALUE, ("requirements",)).fetchone()
+    value = int(row["value"]) + 1 if row else 1
+    return "R-%03d" % value
+
+
+def _apply_interview_to_covers(conn: Any, interview: Any) -> List[str]:
+    """把訪談紀錄寫進 **`covers` 裡存在且未確認**的需求 → 回傳寫了哪幾條。
+
+    **一場訪談可以涵蓋多條需求**（2026-12-29 決策 2）→
+    那些需求之後**不用再給 `--interview-file`** 就准被確認。
+    **既有已確認的需求不追溯**。
+    """
+    written: List[str] = []
+    for rid in workflow.interview_covers(interview):
+        row = conn.execute("SELECT confirmed_at FROM requirements WHERE id = ?",
+                           (rid,)).fetchone()
+        if row is None or (row["confirmed_at"] or "").strip():
+            continue
+        conn.execute("UPDATE requirements SET interview = ? WHERE id = ?",
+                     (json.dumps(interview, ensure_ascii=False), rid))
+        written.append(rid)
+    return written
+
+
+def _load_interview_file(path: str) -> Any:
+    """讀**訪談紀錄檔**（JSON）。沒給路徑 → 回 None。
+
+    讀不到／不是合法 JSON → 丟 ValueError（人話）。
+    （2026-12-29 DEC-062：需求沒有訪談紀錄就不准被確認。）
+    """
+    if not (path or "").strip():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except OSError as exc:
+        raise ValueError("讀不到訪談紀錄檔 %s：%s" % (path, exc))
+    except ValueError as exc:
+        raise ValueError("訪談紀錄檔 %s 不是合法的 JSON：%s" % (path, exc))
+
+
+def _interview_problem(interview: Any) -> Optional[Tuple[str, str]]:
+    """訪談紀錄形狀不合格 → (缺口代碼, 人話)；沒問題回 None。"""
+    gaps, details = workflow.check_interview(interview)
+    if not gaps:
+        return None
+    return (gaps[0], workflow.interview_problem_text(gaps, details))
+
+
+def _interview_of(row: Any) -> Any:
+    """從需求列取出**解析好的**訪談紀錄（沒有／壞掉 → None）。
+
+    `requirements.interview` 存的是 JSON 字串；要給人看的時候得先解析。
+    """
+    raw = ""
+    try:
+        raw = (row["interview"] or "") if row is not None else ""
+    except (KeyError, IndexError, TypeError):
+        raw = ""
+    if not str(raw).strip():
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _force_utf8_output() -> None:
@@ -200,6 +287,14 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
 
     `--premortem "死因=對策"`（可重複，**要 3 筆**）：事前驗尸。
     需求沒被倒推過最致命的死因 → **不准確認**（2026-12-12 DEC-031）。
+
+    `--interview-file <path>`：**GRILL ME 訪談紀錄**（JSON 檔，2026-12-29 DEC-062）。
+    需求**沒有訪談紀錄 → 不准確認**（訪談是使用者指示的核心，沒有它
+    就沒有訪談的痕跡）。人自己寫訪談紀錄也算數（CLI 是人的通道），
+    會存進 `requirements.interview` ＋ journal。
+    檔案裡的 **`covers`**（＝這一場訪談決定了哪幾條需求，**可以涵蓋多條**）
+    → 訪談紀錄會寫進**被涵蓋的每一條需求** → 那幾條之後不用再給
+    `--interview-file` 就准被確認（既有已確認的需求不追溯）。
     """
     conn = _conn(args)
     try:
@@ -212,9 +307,40 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                 # **已確認的需求不受新 gate 影響**——升版不能擋掉既有流程
                 # （舊需求在事前驗尸這條規則之前就確認了）。
                 if row["confirmed_at"]:
-                    return _out({"ok": True, "requirement": dict(row)})
+                    return _out({"ok": True, "requirement": dict(row),
+                                 # **訪談摘要**：人一眼看得出問了什麼、答了什麼
+                                 # （2026-12-29 補充指示：訪談紀錄要人看得到）。
+                                 "interview_summary": workflow.interview_summary(
+                                     _interview_of(row))})
                 if row["draft_version"] is not None and getattr(args, "version", None) != row["draft_version"]:
                     return _err("requirement.stale", "請核對草稿版本後再確認")
+                # **訪談紀錄是硬門檻**（2026-12-29 DEC-062）：
+                # 沒訪談過的需求不准被確認（既有已確認的需求**不追溯**）。
+                try:
+                    interview = _load_interview_file(
+                        getattr(args, "interview_file", ""))
+                except ValueError as exc:
+                    return _err(workflow.GAP_GRILL_SHAPE_INVALID, str(exc))
+                if interview is None and not (row["interview"] or "").strip():
+                    return _err(workflow.GAP_GRILL_INTERVIEW_MISSING,
+                                "需求 %s 還沒有 GRILL ME 訪談紀錄——"
+                                "先讓 PLANNER 交訪談紀錄"
+                                "（fbflow_grill_notes_complete），"
+                                "或自己寫一份用 --interview-file 給。" % args.id)
+                if interview is not None:
+                    problem = _interview_problem(interview)
+                    if problem:
+                        return _err(problem[0], problem[1])
+                    unknown = _unknown_covers(conn, interview)
+                    if unknown:
+                        return _err(workflow.GAP_GRILL_COVER_UNKNOWN,
+                                    "`covers` 裡有不存在的需求：%s"
+                                    "——只列真的存在的需求 id。" % "、".join(unknown))
+                    conn.execute("UPDATE requirements SET interview = ? WHERE id = ?",
+                                 (json.dumps(interview, ensure_ascii=False), args.id))
+                    # **一場訪談可以涵蓋多條需求**（2026-12-29 決策 2）→
+                    # 被 covers 的那些需求之後不用再給 `--interview-file`。
+                    _apply_interview_to_covers(conn, interview)
                 # **事前驗尸是硬門檻**（DEC-031）：正本裡沒有完整的
                 # 3 個死因＋對策 → 這條需求還沒被倒推過，不該被確認。
                 problem = workflow.premortem_stored_problem(row["premortem"])
@@ -227,6 +353,25 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                 if not args.text or not args.criterion:
                     return _err("CONTENT-MISSING",
                                 "要嘛給 --id，否則 --text 與 --criterion 都要給")
+                # **建立並確認：一樣要先有訪談紀錄**（2026-12-29 DEC-062）。
+                try:
+                    interview = _load_interview_file(
+                        getattr(args, "interview_file", ""))
+                except ValueError as exc:
+                    return _err(workflow.GAP_GRILL_SHAPE_INVALID, str(exc))
+                if interview is None:
+                    return _err(workflow.GAP_GRILL_INTERVIEW_MISSING,
+                                "建立並確認也要有訪談紀錄——"
+                                "用 --interview-file <JSON 檔> 給一份。")
+                problem = _interview_problem(interview)
+                if problem:
+                    return _err(problem[0], problem[1])
+                unknown = _unknown_covers(conn, interview,
+                                         allow=[_peek_next_requirement_id(conn)])
+                if unknown:
+                    return _err(workflow.GAP_GRILL_COVER_UNKNOWN,
+                                "`covers` 裡有不存在的需求：%s"
+                                "——只列真的存在的需求 id。" % "、".join(unknown))
                 # 建立並確認：一樣要先過事前驗尸（沒倒推 → 不建立）。
                 problem = workflow.premortem_problem(args.premortem)
                 if problem:
@@ -235,9 +380,17 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                 requirement_id = store.next_id(conn, "requirements", "R", 3)
                 conn.execute(
                     "INSERT INTO requirements(id, text, success_criterion, confirmed_at,"
-                    " premortem, created_at) VALUES(?,?,?,?,?,?)",
+                    " premortem, interview, created_at) VALUES(?,?,?,?,?,?,?)",
                     (requirement_id, args.text, args.criterion, store.now(),
-                     json.dumps(premortem, ensure_ascii=False), store.now()))
+                     json.dumps(premortem, ensure_ascii=False),
+                     json.dumps(interview, ensure_ascii=False), store.now()))
+                store.journal(conn, "grill.notes", requirement_id, actor="human",
+                              detail={"interview": interview,
+                                      "requirement_id": requirement_id,
+                                      "covers": workflow.interview_covers(interview)})
+                # **一場訪談可以涵蓋多條需求**（2026-12-29 決策 2）→
+                # 被 covers 的那些需求之後不用再給 `--interview-file`。
+                _apply_interview_to_covers(conn, interview)
             # **需求層的取代關係**：這條需求取代哪些舊需求（人類宣告）。
             for old_id in (getattr(args, "supersedes", None) or []):
                 old_id = str(old_id).strip()
@@ -285,7 +438,16 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                                      "requirement_id": requirement_id})
         row = conn.execute("SELECT * FROM requirements WHERE id = ?",
                            (requirement_id,)).fetchone()
+        interview = _interview_of(row)
         return _out({"ok": True, "requirement": dict(row),
+                     # **訪談摘要**（2026-12-29 補充指示）：
+                     # 人一眼看得出問了幾題、每題問了什麼、答了什麼。
+                     # 全文用 `fbf.py requirement interview --id <id>` 看。
+                     "interview_summary": workflow.interview_summary(interview),
+                     # **不誠實訊號**（只留痕、不阻擋）：哪一題的回答只是
+                     # 把建議照抄一遍 → **讓人自己判斷**。
+                     "answer_echoes_recommendation":
+                         workflow.interview_answer_echoes(interview),
                      "grill_tasks_closed": grill_ids,
                      # 舊欄位保留；現在代表「已結案的專案又有新工作了」。
                      "project_reopened": reopened,
@@ -293,6 +455,36 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                      # （使用者裁決 2026-11-28：專案已結案就開新工單＝新專案）。
                      "new_project_on_next_work": reopened,
                      "project_code": project.current_code(conn)})
+    finally:
+        conn.close()
+
+
+def cmd_requirement_interview(args: argparse.Namespace) -> int:
+    """**印出這條需求的訪談紀錄全文**（2026-12-29 補充指示）。
+
+    **為什麼要有這條指令**：訪談紀錄是**人要判斷的東西** →
+    人得**看得到**、看得懂、**逐字可核對**。
+    `requirement confirm` 給的是摘要（每題前 80 字）→ 逐字核對要看全文。
+
+    **純唯讀**：只查 `requirements` 表，**不改任何東西**。
+    """
+    conn = _conn(args)
+    try:
+        row = conn.execute("SELECT * FROM requirements WHERE id = ?",
+                           (args.id,)).fetchone()
+        if row is None:
+            return _err("requirement.missing", "找不到需求 %s" % args.id)
+        interview = _interview_of(row)
+        return _out({"ok": True,
+                     "requirement_id": args.id,
+                     "confirmed": bool(row["confirmed_at"]),
+                     # **全文**（JSON pretty-print）＋摘要。
+                     "interview": interview,
+                     "interview_summary": workflow.interview_summary(interview),
+                     # **不誠實訊號**（2026-12-29 補充指示 C）：
+                     # 哪些題目的回答只是把建議照抄一遍 → **留給人判斷**。
+                     "answer_echoes_recommendation":
+                         workflow.interview_answer_echoes(interview)})
     finally:
         conn.close()
 
@@ -1413,7 +1605,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="這條需求取代哪些舊需求（可重複；需求變了要新增而不是改舊的）")
     p_conf.add_argument("--premortem", action="append", default=[],
                         help="事前驗尸的一筆，格式「死因=對策」（可重複，要 3 筆）")
+    p_conf.add_argument("--interview-file", default="",
+                        help="GRILL ME 訪談紀錄的 JSON 檔（需求沒有訪談紀錄就不准確認）；"
+                             "檔案裡的 `covers` 會把訪談紀錄寫進被涵蓋的每一條需求")
     p_conf.set_defaults(func=cmd_requirement_confirm)
+    p_interview = p_req_sub.add_parser(
+        "interview", help="印出需求的訪談紀錄全文（唯讀）")
+    p_interview.add_argument("--id", default="",
+                              help="需求 ID（例如 R-001）")
+    p_interview.set_defaults(func=cmd_requirement_interview)
     p_req.set_defaults(func=lambda a: _err("usage", "requirement 要指定子命令"))
 
     p_engine = sub.add_parser("engine", help="協調器")

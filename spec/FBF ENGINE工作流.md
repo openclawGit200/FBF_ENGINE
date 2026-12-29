@@ -170,6 +170,76 @@ ISSUE單的解法表有「案號」欄位（1 起算），PLANNER 選案在 sele
 
 
 
+### GRILL ME 訪談契約：訪談要交件，需求沒有訪談紀錄就不能被確認
+
+	2026-12-29 使用者裁示（DEC-062）：**訪談沒有交件就沒有痕跡**——
+	需求可以被跳過確認，整個 GRILL ME 可以從未被跑過
+	（live 實測：`tasks` 裡 stage='grill' 0 列、grill 相關 submissions 0 筆）。
+	所以 GRILL ME 那一棒**必須交件**，訪談紀錄要進正本。
+	**交件方式**：PLANNER 呼叫 `fbflow_grill_notes_complete(task_id, interview)`。
+
+	**交件形狀**（`interview`）：
+	```
+	{
+	  "covers": ["R-001", "R-002"],
+	  "rounds": [{
+	    "questions": [{"id": "Q1", "question": "問了什麼",
+	                   "recommendation": "你的建議答案",
+	                   "answer": "使用者的原話回答"}],
+	    "open": [], "assumptions": []
+	  }]
+	}
+	```
+	- `covers`：**必填**（陣列）。＝**這一場訪談決定了哪幾條需求**。
+	  **一場訪談可以涵蓋多條需求**——PLANNER 一次問完，不要把同一場訪談拆成很多場。
+	  引擎把訪談紀錄寫進 `covers` 裡**存在且未確認**的每一條需求
+	  → 那些需求「已訪談過」→ 不再各自被派一場訪談。
+	  （`covers` 必填、可以空——空的是「專案層級的第一次訪談」。）
+	- `rounds`／`questions`：非空陣列；每題要有 `question` 與**非空 `answer`**。
+	- `open`／`assumptions`：必須是陣列，且**必須為空**
+	  （還有沒問完的、或把 USER 沒講過的假設當成結論 → 不准收尾）。
+
+	**守衛與缺口代碼**（引擎只守**程序完整性**）：
+	| 缺口代碼 | 什麼時候用 |
+	|---|---|
+	| `grill.interview_missing` | 需求沒有訪談紀錄 → `requirement confirm` 不放行 |
+	| `grill.shape_invalid` | 交件形狀不對（含 `covers` 缺） |
+	| `grill.no_questions` | 這一輪一題都沒有 |
+	| `grill.question_unanswered` | 某題沒有 USER 的回答 |
+	| `grill.open_questions` | 還有沒問完的點 |
+	| `grill.assumptions_unresolved` | 還有 USER 沒講過的假設 |
+	| `grill.cover_unknown` | `covers` 裡有不存在的需求 id |
+	| `grill.target_not_covered` | 這一棒被派去訪談的需求，沒被 `covers` 涵蓋 |
+
+	**分工（三層，引擎沒有智能）**：
+	1. **引擎（純程式）只負責程序完整性**：訪談有沒有交、交得形狀對不對、
+	   PLANNER 有沒有把自己還沒解決的點誠實寫下來。
+	   **引擎沒有智能，它判斷不了「這場訪談夠不夠」**。
+	2. **PLANNER（有智能）負責「夠不夠」**：frontier 空了沒——
+	   每個分枝走過、每個事實查過、沒有靜默假設。靠提示詞與交件內容。
+	3. **人負責「對不對」**：訪談紀錄必須**人看得到、看得懂、逐字可核對**——
+	   `fbflow_read(target_kind="requirement")` 帶得出訪談紀錄與摘要；
+	   `fbf.py requirement confirm` 的輸出帶 `interview_summary`（問了幾題、
+	   每題前 80 字）；`fbf.py requirement interview --id <需求 ID>` 印全文（唯讀）。
+
+	**逐字引用**：`answer` 要**逐字引用 USER 的回話**（不是 PLANNER 的轉述、
+	不是「使用者同意」四個字；USER 只回「同意」就照寫「同意」）。
+	若某題的 `answer` 跟同一題的 `recommendation` 去掉空白後完全一樣 →
+	高度懷疑「USER 根本沒回話，只是照建議按了同意」→
+	**不擋**（USER 可能真的就是同意），但引擎記一筆 journal
+	`grill.answer_echoes_recommendation` → 讓人在確認之前看得到。
+
+	**退件預算**：`grill.cover_unknown`／`grill.target_not_covered` 是**內容類**
+	→ 照 DEC-060 的規則計入退件預算；退太多次 → 那一棒收掉、標待人裁決、
+	引擎不再重派（**不會無限重派**）。形狀類的缺口（照契約改一次就能過）
+	**不計**入預算。
+
+	**確認硬門檻**：需求沒有訪談紀錄 → `requirement confirm` 不放行
+	（既有**已確認**的需求**不追溯**）。
+	人自己寫訪談紀錄也算數：`requirement confirm --interview-file <檔>`，
+	檔案裡的 `covers` 會把訪談紀錄寫進被涵蓋的每一條需求。
+
+
 ### 角色隔離：THINKER 讀不到 WORKER 的施工自檢
 
 驗收要獨立，所以 THINKER 不能先看到 WORKER 的自檢結論——否則它會被帶著走。
