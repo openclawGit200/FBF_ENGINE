@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shutil
@@ -35,7 +36,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fbf_engine import engine, mcp_server, prompts, store, workflow  # noqa: E402
-from tests.test_fbf_engine import Harness  # noqa: E402
+from tests.test_fbf_engine import Harness, write_interview_file  # noqa: E402
 from tests.test_mcp_server import MCPHarness, PLANNER  # noqa: E402
 
 #: 一份**合法**的訪談紀錄（契約形狀）。
@@ -91,21 +92,51 @@ class TestInterviewShapeGuard(unittest.TestCase):
                          "open": [], "assumptions": []}]})
         self.assertIn(workflow.GAP_GRILL_QUESTION_UNANSWERED, gaps)
 
-    def test_open_items_block_the_end(self):
-        """**還有沒問完的點 → 不准收尾**（誠實寫下未決項）。"""
+    def test_open_items_do_not_block_the_end(self):
+        """**還有沒問完的點 → 不擋收尾**（2026-12-29 使用者指示）。
+
+        **它原本守的是「PLANNER 有沒有把未決項寫下來」** →
+        改成守「**有寫下來，而且留痕、人看得到**」。
+        """
         gaps, _ = workflow.check_interview(
             {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼",
                                        "answer": "答什麼"}],
                          "open": ["還沒問完的"], "assumptions": []}]})
         self.assertIn(workflow.GAP_GRILL_OPEN_QUESTIONS, gaps)
+        self.assertEqual(workflow.blocking_interview_gaps(gaps), [],
+                         "未決項不該擋收尾（結束由 PLANNER 判斷）")
+        self.assertIn(workflow.GAP_GRILL_OPEN_QUESTIONS,
+                      workflow.GRILL_NON_BLOCKING_GAPS)
 
-    def test_assumptions_block_the_end(self):
-        """**把使用者沒講過的假設當成結論 → 不准收尾**。"""
+    def test_assumptions_do_not_block_the_end(self):
+        """**把使用者沒講過的假設當成結論 → 不擋收尾**，但要留痕。"""
         gaps, _ = workflow.check_interview(
             {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼",
                                        "answer": "答什麼"}],
                          "open": [], "assumptions": ["我猜使用者要這個"]}]})
         self.assertIn(workflow.GAP_GRILL_ASSUMPTIONS_UNRESOLVED, gaps)
+        self.assertEqual(workflow.blocking_interview_gaps(gaps), [],
+                         "假設不該擋收尾（結束由 PLANNER 判斷）")
+        self.assertIn(workflow.GAP_GRILL_ASSUMPTIONS_UNRESOLVED,
+                      workflow.GRILL_NON_BLOCKING_GAPS)
+
+    def test_the_shape_gaps_still_block(self):
+        """**程序完整性沒被削弱**：形狀不對 → 還是要擋。"""
+        for code, payload in (
+            (workflow.GAP_GRILL_SHAPE_INVALID,
+             {"covers": [], "rounds": [{"questions": [{"id": "Q1"}],
+                                       "open": [], "assumptions": []}]}),
+            (workflow.GAP_GRILL_NO_QUESTIONS,
+             {"covers": [], "rounds": [{"questions": [], "open": [],
+                                       "assumptions": []}]}),
+            (workflow.GAP_GRILL_QUESTION_UNANSWERED,
+             {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼"}],
+                                       "open": [], "assumptions": []}]}),
+        ):
+            gaps, _ = workflow.check_interview(payload)
+            self.assertIn(code, gaps)
+            self.assertIn(code, workflow.blocking_interview_gaps(gaps),
+                          "形狀錯誤要擋（那是資料錯誤，不是判斷）")
 
     def test_every_gap_has_a_hint(self):
         """**每個缺口都要有人話**——PLANNER 才知道要改哪一欄。"""
@@ -451,19 +482,42 @@ class TestInterviewCovers(Harness):
         self.assertIn(workflow.GAP_GRILL_COVER_UNKNOWN,
                       json.loads(gaps[-1]["gaps"]))
 
-    def test_a_target_that_is_not_covered_is_refused(self):
-        """**被派去訪談的那條卻沒被涵蓋 → 退件**（不會無限重派）。"""
+    def test_a_target_that_is_not_covered_does_not_block(self):
+        """**沒涵蓋目標 → 不阻擋**（2026-12-29 使用者指示：結束由 PLANNER 判斷）。
+
+        **訪談照收**，但要**留痕**；那一條需求還是「未確認且未訪談」
+        → **下一趟會再被派一棒訪談**。
+        """
         task = self._grill_task()
         interview = {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
-        with self.assertRaises(ValueError) as caught:
-            self.coordinator.complete_grill_notes(
-                task["id"], task["assigned_session"], interview)
-        self.assertIn("R-001", str(caught.exception))
-        gaps = self.conn.execute(
-            "SELECT gaps FROM decisions WHERE action = 'rejected'").fetchall()
-        self.assertTrue(gaps)
-        self.assertIn(workflow.GAP_GRILL_TARGET_NOT_COVERED,
-                      json.loads(gaps[-1]["gaps"]))
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"], interview)
+        # **訪談照收**：棒子收掉、訪談紀錄裡沒有綁到那條需求。
+        status = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
+                                   (task["id"],)).fetchone()["status"]
+        self.assertEqual(status, "done", "沒涵蓋目標不該擋收尾")
+        row = self.conn.execute(
+            "SELECT interview FROM requirements WHERE id = 'R-001'").fetchone()
+        self.assertFalse((row["interview"] or "").strip(),
+                         "沒被 covers 的需求不該拿到訪談紀錄")
+        # **留痕**：journal 有 `grill.target_not_covered`。
+        rows = self.conn.execute(
+            "SELECT detail FROM journal"
+            " WHERE op = 'grill.target_not_covered'").fetchall()
+        self.assertTrue(rows, "沒涵蓋目標要留痕")
+        self.assertEqual(json.loads(rows[-1]["detail"])["requirement_id"], "R-001")
+
+    def test_a_target_that_is_not_covered_gets_another_interview(self):
+        """**那一條需求下一趟會被再派一棒**（它還是未確認且未訪談）。"""
+        task = self._grill_task()
+        interview = {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"], interview)
+        self.coordinator.tick()
+        again = self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_GRILL,)).fetchone()
+        self.assertIsNotNone(again, "沒被涵蓋的需求下一趟要被再派一棒訪談")
 
     def test_too_many_rejections_stop_and_wait_for_a_human(self):
         """**退件太多次 → 收掉那一棒、停等人**（不會無限重派）。"""
@@ -558,14 +612,325 @@ class TestSpecDeclaresTheContract(unittest.TestCase):
             self.assertIn(code, spec)
 
     def test_the_spec_says_who_judges_what(self):
-        """**分工那句話**要寫在 spec：引擎只守程序完整性。"""
+        """**分工那句話**要寫在 spec：引擎管下限，模型管上限。"""
         spec = self._spec()
-        self.assertIn("程序完整性", spec)
-        self.assertIn("判斷不了", spec)
+        self.assertIn("引擎管下限，模型管上限", spec)
+        self.assertIn("引擎不該、也沒有能力代替智能判斷", spec)
+
+    def test_the_spec_says_engine_guards_the_floor(self):
+        """**分工要寫成規則正本的措辭**（不是只寫在註解裡）。"""
+        spec = self._spec()
+        self.assertIn("下限", spec)
+        self.assertIn("上限", spec)
+        self.assertIn("數量門檻", spec)
 
     def test_the_spec_says_one_interview_can_cover_many_requirements(self):
         spec = self._spec()
         self.assertIn("可以涵蓋多條需求", spec)
+
+
+class TestUnresolvedDoesNotBlock(Harness):
+    """**未決項不擋收尾**（2026-12-29 使用者指示）——但要**留痕**、人看得到。
+
+    **使用者指示原文**：「GRILL ME 階段由 PLANNER 決定是否結束」
+    → 引擎不准用「還有未決項」去擋結束（那是引擎在替 PLANNER 判斷「夠不夠」）。
+    """
+
+    def setUp(self):
+        super().setUp()
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE requirements SET confirmed_at = NULL, interview = ''"
+                " WHERE id = 'R-001'")
+
+    def _grill_task(self):
+        self.coordinator.tick()
+        return self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_GRILL,)).fetchone()
+
+    def _interview_with(self, open_items=None, assumptions=None):
+        return {"covers": ["R-001"], "rounds": [{
+            "questions": [{"id": "Q1", "question": "問什麼", "answer": "答什麼"}],
+            "open": list(open_items or []),
+            "assumptions": list(assumptions or [])}]}
+
+    def _stored(self):
+        row = self.conn.execute(
+            "SELECT interview FROM requirements WHERE id = 'R-001'").fetchone()
+        return json.loads(row["interview"] or "{}")
+
+    def test_open_items_do_not_block_the_submission(self):
+        task = self._grill_task()
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"],
+            self._interview_with(open_items=["還沒問完的"]))
+        status = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
+                                   (task["id"],)).fetchone()["status"]
+        self.assertEqual(status, "done", "未決項不該擋收尾")
+        # **訪談紀錄本身保留未決項**（人看得到）。
+        self.assertEqual(self._stored()["rounds"][0]["open"], ["還沒問完的"])
+
+    def test_assumptions_do_not_block_the_submission(self):
+        task = self._grill_task()
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"],
+            self._interview_with(assumptions=["我猜使用者要這個"]))
+        status = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
+                                   (task["id"],)).fetchone()["status"]
+        self.assertEqual(status, "done", "假設不該擋收尾")
+        self.assertEqual(self._stored()["rounds"][0]["assumptions"],
+                         ["我猜使用者要這個"])
+
+    def test_the_unresolved_items_leave_a_trace(self):
+        """**留痕**：journal 的 `grill.unresolved_declared`。"""
+        task = self._grill_task()
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"],
+            self._interview_with(open_items=["還沒問完的"],
+                                 assumptions=["我猜使用者要這個"]))
+        rows = self.conn.execute(
+            "SELECT detail FROM journal"
+            " WHERE op = 'grill.unresolved_declared'").fetchall()
+        self.assertTrue(rows, "未決項要留痕")
+        detail = json.loads(rows[-1]["detail"])
+        self.assertEqual(detail["requirement_id"], "R-001")
+        self.assertEqual(detail["rounds"][0]["open"], ["還沒問完的"])
+        self.assertEqual(detail["rounds"][0]["assumptions"], ["我猜使用者要這個"])
+        self.assertEqual(detail["count"], 2)
+
+    def test_the_summary_shows_the_unresolved_items(self):
+        """**人看得到**：摘要裡有「還有 N 個未決項／假設」＋內容。"""
+        task = self._grill_task()
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"],
+            self._interview_with(open_items=["還沒問完的"],
+                                 assumptions=["我猜使用者要這個"]))
+        summary = workflow.interview_summary(self._stored())
+        self.assertEqual(summary["unresolved"]["count"], 2)
+        self.assertEqual(summary["unresolved"]["open"], 1)
+        self.assertEqual(summary["unresolved"]["assumptions"], 1)
+        self.assertEqual(summary["unresolved"]["items"][0]["open"], ["還沒問完的"])
+
+
+class TestDesignNotesComesAfterTheInterview(Harness):
+    """**訪談結束就接「設計決策回報」**（2026-12-29 使用者指示）。
+
+    新順序：**訪談交件 → 設計決策回報 → 人確認需求 → 拆單**。
+    """
+
+    def setUp(self):
+        super().setUp()
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE requirements SET confirmed_at = NULL, interview = ''"
+                " WHERE id = 'R-001'")
+
+    def _interview(self):
+        self.coordinator.tick()
+        task = self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_GRILL,)).fetchone()
+        self.assertIsNotNone(task, "應該先派訪談棒")
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"],
+            {"covers": ["R-001"], "rounds": [{
+                "questions": [{"id": "Q1", "question": "問什麼", "answer": "答什麼"}],
+                "open": [], "assumptions": []}]})
+        return task
+
+    def _open_task(self, stage):
+        return self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
+            (stage,)).fetchone()
+
+    def test_the_interview_is_followed_by_design_notes(self):
+        """**訪談交件 → 下一趟 tick 就派 design_notes**（不等人 confirm）。"""
+        self._interview()
+        self.coordinator.tick()
+        notes = self._open_task(workflow.STAGE_DESIGN_NOTES)
+        self.assertIsNotNone(notes, "訪談結束就該接設計決策回報")
+        self.assertEqual(notes["assigned_role"], "PLANNER")
+        row = self.conn.execute(
+            "SELECT confirmed_at FROM requirements WHERE id = 'R-001'").fetchone()
+        self.assertIsNone(row["confirmed_at"], "這一關不等人確認需求")
+
+    def test_the_design_notes_prompt_says_the_human_reads_it_first(self):
+        """**寫給人看**——人會在確認需求之前看到這份清單。"""
+        self._interview()
+        self.coordinator.tick()
+        notes = self._open_task(workflow.STAGE_DESIGN_NOTES)
+        payload = self.conn.execute(
+            "SELECT payload FROM outbox WHERE task_id = ?",
+            (notes["id"],)).fetchone()["payload"]
+        self.assertIn("訪談", payload)
+        self.assertIn("人會在確認需求之前看到", payload)
+
+    def test_decompose_waits_for_the_human_confirmation(self):
+        """**順序**：訪談 → 設計決策回報 → **人確認** → 才派拆單。"""
+        self._interview()
+        self.coordinator.tick()
+        notes = self._open_task(workflow.STAGE_DESIGN_NOTES)
+        self.assertIsNotNone(notes)
+        self.coordinator.complete_design_notes(
+            notes["id"], notes["assigned_session"], "（測試用的設計決策清單）")
+        self.coordinator.tick()
+        self.assertIsNone(self._open_task(workflow.STAGE_DECOMPOSE),
+                          "人還沒確認需求 → 不該派拆單")
+        # **人確認需求**
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE requirements SET confirmed_at = ? WHERE id = 'R-001'",
+                (store.now(),))
+        self.coordinator.tick()
+        self.assertIsNotNone(self._open_task(workflow.STAGE_DECOMPOSE),
+                             "人確認了 → 該派拆單")
+
+    def test_an_existing_project_is_not_asked_to_report_history(self):
+        """**live NEXTFLOW-MVP 的保護**：有工單、無訪談紀錄 → 不派 design_notes。
+
+        那 7 條已確認需求**既沒有訪談紀錄、也已有工單** → 三個來源都不命中。
+        """
+        with store.tx(self.conn):
+            # **live 的真實狀態**：已確認、有工單、**沒有訪談紀錄**。
+            self.conn.execute(
+                "UPDATE requirements SET confirmed_at = ?, interview = ''",
+                (store.now(),))
+        self.make_work()          # R-001 已經有工單了
+        self.coordinator.tick()
+        self.assertIsNone(self._open_task(workflow.STAGE_DESIGN_NOTES),
+                          "既有需求（有工單、無訪談紀錄）不該被要求補報")
+
+    def test_an_interviewed_requirement_is_reported_once(self):
+        """**回報過了就不會一直派**（`design_notes.close` 的 covers 為準）。"""
+        self._interview()
+        self.coordinator.tick()
+        notes = self._open_task(workflow.STAGE_DESIGN_NOTES)
+        self.coordinator.complete_design_notes(
+            notes["id"], notes["assigned_session"], "（測試用的設計決策清單）")
+        self.coordinator.tick()
+        self.assertIsNone(self._open_task(workflow.STAGE_DESIGN_NOTES),
+                          "已回報過 → 不該再派")
+
+
+class TestGrillDispatchLimit(Harness):
+    """**重派上限**：避免「反覆不涵蓋 → 無限迴圈」（2026-12-29 使用者指示）。
+
+    **為什麼要有**：2026-12-29 指示把 `grill.target_not_covered` 改成**不阻擋**
+    （結束由 PLANNER 判斷）→ 那一條需求永遠是「未確認且未訪談」
+    → 永遠被派 → **席位空轉、燒 token、沒有錯誤訊號**。
+    → 加上限：同一條需求被派達 **3 次**仍未被涵蓋 → 不再派，標待人處理。
+    """
+
+    def setUp(self):
+        super().setUp()
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE requirements SET confirmed_at = NULL, interview = ''"
+                " WHERE id = 'R-001'")
+
+    def _grill_task(self):
+        self.coordinator.tick()
+        return self.conn.execute(
+            "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_GRILL,)).fetchone()
+
+    def _miss_once(self):
+        """派一棒 ＋ 交一份**沒有涵蓋 R-001** 的訪談（引擎不阻擋）。"""
+        task = self._grill_task()
+        self.assertIsNotNone(task, "應該要派訪談棒")
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"],
+            {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]})
+
+    def test_after_three_misses_it_is_not_dispatched_again(self):
+        """**連續 3 次沒被涵蓋 → 第 4 次不再派**。"""
+        for _ in range(engine.GRILL_MAX_DISPATCHES):
+            self._miss_once()
+        task = self._grill_task()
+        self.assertIsNone(task, "超過上限 → 不該再派訪談棒")
+        rows = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'grill.interview_stalled'"
+        ).fetchall()
+        self.assertTrue(rows, "要留下「卡住了」的痕跡")
+        detail = json.loads(rows[-1]["detail"])
+        self.assertEqual(detail["requirement_id"], "R-001")
+        self.assertEqual(detail["dispatches"], engine.GRILL_MAX_DISPATCHES)
+
+    def test_the_stall_is_recorded_only_once(self):
+        """**同一條需求不會每趟 tick 都寫一筆**。"""
+        for _ in range(engine.GRILL_MAX_DISPATCHES):
+            self._miss_once()
+        for _ in range(3):
+            self.coordinator.tick()
+        n = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM journal"
+            " WHERE op = 'grill.interview_stalled'").fetchone()["n"]
+        self.assertEqual(n, 1, "卡住的紀錄只寫一次")
+
+    def test_covering_a_requirement_resets_the_count(self):
+        """**被涵蓋過 → 計數歸零**（不會被舊的失敗次數拖累）。"""
+        # 先被派一次、再被涵蓋
+        task = self._grill_task()
+        self.coordinator.complete_grill_notes(
+            task["id"], task["assigned_session"],
+            {"covers": ["R-001"], "rounds": GOOD_INTERVIEW["rounds"]})
+        row = self.conn.execute(
+            "SELECT interview FROM requirements WHERE id = 'R-001'").fetchone()
+        self.assertTrue((row["interview"] or "").strip())
+        # 需求又變了 → 要重新訪談（清掉訪談紀錄 → 又是待訪談）
+        with store.tx(self.conn):
+            self.conn.execute("UPDATE requirements SET interview = ''")
+        task = self._grill_task()
+        self.assertIsNotNone(task,
+                             "被涵蓋過的需求要重新訪談時，計數應該歸零 → 照樣派")
+
+    def test_the_human_can_still_supply_the_interview(self):
+        """**人的出口**：停下來之後，用 `--interview-file` 補上 → 可以被確認。"""
+        import argparse
+        import contextlib
+        import io
+
+        import fbf
+
+        for _ in range(engine.GRILL_MAX_DISPATCHES):
+            self._miss_once()
+        self.assertIsNone(self._grill_task(), "超過上限 → 不該再派")
+        # **人手动補訪談紀錄** → 需求不再卡住 → 可以被確認。
+        path = write_interview_file(self.tmp, "iv-stalled.json")
+        args = argparse.Namespace(project=self.tmp, id="R-001", text="",
+                                  criterion="", confirmed_by="human",
+                                  supersedes=[], version=1, premortem=[],
+                                  interview_file=path)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = fbf.cmd_requirement_confirm(args)
+        self.assertEqual(code, 0, out.getvalue())
+        row = self.conn.execute(
+            "SELECT confirmed_at FROM requirements WHERE id = 'R-001'").fetchone()
+        self.assertIsNotNone(row["confirmed_at"], "補上訪談紀錄 → 需求可被確認")
+
+    def test_the_stalled_requirement_is_visible_to_the_human(self):
+        """**人要看得到**（fbflow_status 與 CLI engine status 都列得出來）。"""
+        for _ in range(engine.GRILL_MAX_DISPATCHES):
+            self._miss_once()
+        self.coordinator.tick()
+        stalled = self.coordinator.interview_stalled_requirements()
+        self.assertTrue(stalled, "卡住的需求要列得出來")
+        self.assertEqual(stalled[0]["requirement_id"], "R-001")
+        self.assertEqual(stalled[0]["dispatches"], engine.GRILL_MAX_DISPATCHES)
+        self.assertIn("interview-file", stalled[0]["hint"])
+
+    def test_the_prompt_names_the_target_requirement(self):
+        """**提示詞要明講這一棒要訪談哪條、要涵蓋它**（減少白跑）。"""
+        task = self._grill_task()
+        self.assertIsNotNone(task)
+        payload = self.conn.execute(
+            "SELECT payload FROM outbox WHERE task_id = ?",
+            (task["id"],)).fetchone()["payload"]
+        self.assertIn("R-001", payload)
+        self.assertIn("這一棒就是為了訪談 R-001", payload)
+        self.assertIn("放進 `covers`", payload)
 
 
 class CliProject(unittest.TestCase):
@@ -784,6 +1149,30 @@ class TestInterviewIsVisibleOnCli(CliProject):
         self.assertNotEqual(code, 0, payload)
         self.assertEqual(payload.get("code"), workflow.GAP_GRILL_COVER_UNKNOWN)
 
+    def test_the_cli_interview_command_shows_the_unresolved_items(self):
+        """**未決項要人看得到**（人才能判斷「夠不夠」）。"""
+        import fbf
+        interview = {"covers": ["R-777"], "rounds": [{
+            "questions": [{"id": "Q1", "question": "問什麼", "answer": "答什麼"}],
+            "open": ["還沒問完的"], "assumptions": ["我猜使用者要這個"]}]}
+        self._seed(interview=interview)
+        code, payload = self._run(fbf.cmd_requirement_interview, id="R-777")
+        self.assertEqual(code, 0, payload)
+        unresolved = payload["interview_summary"]["unresolved"]
+        self.assertEqual(unresolved["count"], 2)
+        self.assertEqual(unresolved["items"][0]["open"], ["還沒問完的"])
+
+    def test_the_cli_confirm_output_shows_the_unresolved_items(self):
+        """**確認的輸出也要帶未決項**（人確認之前就看得到）。"""
+        import fbf
+        interview = {"covers": ["R-777"], "rounds": [{
+            "questions": [{"id": "Q1", "question": "問什麼", "answer": "答什麼"}],
+            "open": ["還沒問完的"], "assumptions": []}]}
+        self._seed(interview=interview)
+        code, payload = self._run(fbf.cmd_requirement_confirm, id="R-777")
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["interview_summary"]["unresolved"]["count"], 1)
+
     def test_the_cli_interview_command_prints_the_full_record(self):
         """**唯讀指令**：印出訪談紀錄全文（人得能逐字核對）。"""
         import fbf
@@ -833,11 +1222,82 @@ class TestPrompt(unittest.TestCase):
         self.assertIn("摘要寫給使用者看", prompt)
         self.assertIn("requirement interview", prompt)
 
+    def test_there_is_no_quantity_threshold(self):
+        """**引擎管下限，模型管上限**——沒有「至少 N 題／N 字／N 輪」的門檻。
+
+        這種門檻等於**引擎在管上限**（規定訪談要多少才准收尾）→
+        與 2026-12-29 使用者的定調衝突。
+        """
+        gaps, _ = workflow.check_interview(
+            {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "好？",
+                                                      "answer": "好"}],
+                                       "open": [], "assumptions": []}]})
+        self.assertEqual(gaps, [], "一題、答案兩個字 → 照樣通過（引擎不管上限）")
+
+    def test_the_prompt_says_engine_guards_the_floor(self):
+        """**提示詞要把上下限講給 PLANNER 聽**。"""
+        prompt = self._prompt()
+        self.assertIn("下限由引擎守", prompt)
+        self.assertIn("上限是你的責任", prompt)
+
     def test_the_grill_prompt_says_the_engine_cannot_judge(self):
         """**引擎沒有智能**——不要讓人誤以為引擎會判斷訪談品質。"""
         prompt = self._prompt()
-        self.assertIn("程序完整性", prompt)
-        self.assertIn("判不了訪談的品質", prompt)
+        self.assertIn("引擎管下限，模型管上限", prompt)
+        self.assertIn("它不會替你決定「夠了」", prompt)
+
+    def test_the_grill_prompt_says_the_end_is_the_planners_call(self):
+        """**訪談結束由 PLANNER 判斷**（2026-12-29 使用者指示）。"""
+        prompt = self._prompt()
+        self.assertIn("訪談結束由你判斷", prompt)
+
+    def test_the_grill_prompt_says_unresolved_items_do_not_block(self):
+        """**未決項不擋收尾，但人會看到**。"""
+        prompt = self._prompt()
+        self.assertIn("不會擋你收尾", prompt)
+        self.assertIn("人會在確認需求之前看到", prompt)
+
+    def test_the_startup_is_now_four_stages(self):
+        """**三段 → 四段**（DEC-061 加了「設計決策回報」那一關）。"""
+        prompt = self._prompt()
+        self.assertIn("共 4 段", prompt)
+        self.assertIn("四段說明", prompt)
+        self.assertNotIn("共 3 段", prompt)
+        self.assertNotIn("三段說明", prompt)
+
+    def test_the_startup_explanation_has_the_new_order(self):
+        """**順序**：席位 → 訪談 → 設計決策回報 → 人確認 → 拆單。"""
+        prompt = self._prompt()
+        self.assertLess(prompt.index("段 2"), prompt.index("段 3"))
+        self.assertLess(prompt.index("段 3"), prompt.index("段 4"))
+        self.assertIn("設計決策回報", prompt)
+
+    def test_the_decompose_prompt_calls_itself_the_fourth_stage(self):
+        decompose = prompts.render_decompose_prompt("T-000001", "")
+        self.assertIn("四段啟動的第 4 段", decompose)
+        self.assertNotIn("三段啟動", decompose)
+
+    def test_the_stale_three_stage_wording_is_gone(self):
+        """**「三段」不能還留在啟動階段的說明裡**（2026-12-29 指示第 9 點）。
+
+        剩下的「三段」只有兩種意思：角色接力（PLANNER／THINKER／WORKER）
+        與設計決策的「每項寫三段」——那兩處不是啟動階段。
+        """
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        paths = [os.path.join(root, "fbf.py")]
+        paths += sorted(glob.glob(os.path.join(root, "fbf_engine", "*.py")))
+        stale = []
+        for path in paths:
+            with open(path, encoding="utf-8") as handle:
+                for number, line in enumerate(handle, 1):
+                    if "三段" not in line:
+                        continue
+                    if ("三段接力" in line or "寫三段" in line
+                            or "每項寫三段" in line):
+                        continue
+                    stale.append("%s:%d" % (os.path.basename(path), number))
+        self.assertEqual(stale, [],
+                         "啟動階段的說明不該還寫「三段」：%s" % stale)
 
     def test_the_grill_prompt_carries_the_contract(self):
         prompt = self._prompt()
@@ -851,12 +1311,12 @@ class TestPrompt(unittest.TestCase):
     def test_the_method_notes_say_the_same_thing(self):
         notes = " ".join(prompts.METHOD_NOTES[workflow.STAGE_GRILL])
         self.assertIn("逐字", notes)
-        self.assertIn("程序完整性", notes)
+        self.assertIn("引擎管下限，模型管上限", notes)
 
     def test_the_role_rules_say_the_same_thing(self):
         rules = " ".join(prompts.ROLE_RULES["PLANNER"])
         self.assertIn("逐字", rules)
-        self.assertIn("引擎判不了", rules)
+        self.assertIn("引擎管下限，模型管上限", rules)
 
 
 if __name__ == "__main__":

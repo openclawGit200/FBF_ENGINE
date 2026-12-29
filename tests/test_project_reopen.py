@@ -213,9 +213,13 @@ class TestNewProjectCode(Harness):
         # **用 `--id` 確認既有的未確認需求**（不要用 `--text` 建立的）：
         # 測試直接 INSERT 需求、沒走 `store.next_id` → counters 表不同步。
         self._seed_requirement("R-002", confirmed=False)
+        # **訪談紀錄是確認的硬門檻**（2026-12-29 DEC-062）→ 附一份。
+        from tests.test_fbf_engine import write_interview_file
+        interview = write_interview_file(self.tmp)
         env = dict(os.environ, FBF_PROJECT_ROOT=self.tmp)
         out = subprocess.run(
-            [sys.executable, cli, "requirement", "confirm", "--id", "R-002"],
+            [sys.executable, cli, "requirement", "confirm", "--id", "R-002",
+             "--interview-file", interview],
             capture_output=True, text=True, env=env, cwd=self.tmp)
         self.assertEqual(out.returncode, 0, out.stderr)
         data = json.loads(out.stdout)

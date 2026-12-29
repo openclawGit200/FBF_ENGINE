@@ -124,11 +124,19 @@ def _load_interview_file(path: str) -> Any:
 
 
 def _interview_problem(interview: Any) -> Optional[Tuple[str, str]]:
-    """訪談紀錄形狀不合格 → (缺口代碼, 人話)；沒問題回 None。"""
+    """訪談紀錄**資料錯誤** → (缺口代碼, 人話)；沒問題回 None。
+
+    **只擋資料錯誤**（形狀不對、id 不存在）——
+    「還有未決項」「還有沒講過的假設」**不擋**
+    （2026-12-29 使用者指示：訪談結束由 PLANNER 判斷，
+    引擎不准用未決項去擋結束 → 只留痕，讓人在確認之前看得到）。
+    """
     gaps, details = workflow.check_interview(interview)
-    if not gaps:
+    blocking = workflow.blocking_interview_gaps(gaps)
+    if not blocking:
         return None
-    return (gaps[0], workflow.interview_problem_text(gaps, details))
+    return (blocking[0], workflow.interview_problem_text(
+        blocking, [d for d in details if d.get("code") in blocking]))
 
 
 def _interview_of(row: Any) -> Any:
@@ -424,7 +432,7 @@ def cmd_requirement_confirm(args: argparse.Namespace) -> int:
                                       "note": "下一張工單開出來時會發新的專案代碼"})
                 reopened = True
             # 人類同意 = GRILL 段的完成訊號 → 收掉還開著的 grill task，
-            # 下一輪 tick 才會開始生成工單（三段中的第 3 段）。
+            # 下一輪 tick 才會開始生成工單（四段中的第 4 段）。
             grill_ids = [r["id"] for r in conn.execute(
                 "SELECT id FROM tasks WHERE stage = ? AND status = 'open'",
                 (workflow.STAGE_GRILL,)).fetchall()]
@@ -592,6 +600,17 @@ def cmd_engine_status(args: argparse.Namespace) -> int:
             seats = coordinator.seat_status()
             # **巡檢**：哪張單有問題（停滯、派不到、等人太久…）。
             health = coordinator.health_check()
+            # **卡在訪談的需求**（2026-12-29 使用者指示）：
+            # 被派了太多次訪談棒、一直沒被 `covers` 涵蓋 → 引擎停止重派 →
+            # **人要看得到**，也**人有余地**（`requirement confirm --interview-file`）。
+            interview_stalled = coordinator.interview_stalled_requirements()
+            for item in interview_stalled:
+                warnings.append(
+                    "需求 %s 卡在訪談：被派了 %d 次訪談棒都沒被涵蓋 → "
+                    "引擎不再重派；用 `fbf.py requirement confirm --id %s "
+                    "--interview-file <檔>` 手動補訪談紀錄。"
+                    % (item["requirement_id"], item["dispatches"],
+                       item["requirement_id"]))
             # **引擎版本落後的席位**（2026-11-26）：
             # session 的 MCP server 是它啟動時那一版 → 引擎升級後它還是舊版
             # → 新增的工具它看不到、用不了。
@@ -632,6 +651,8 @@ def cmd_engine_status(args: argparse.Namespace) -> int:
             "compact_mode": compact.mode_of(conn),
             "milestones": [dict(m) for m in milestones],
             "awaiting": [dict(a) for a in awaiting],
+            # **卡在訪談的需求**（2026-12-29 使用者指示）→ 人看得到。
+            "interview_stalled": interview_stalled,
             "seats": seats,
             "stale_seats": [s for s in seats if s.get("stale")],
             # **引擎版本**（2026-11-26）：哪些 session 還是舊版 → 需要人重連。
@@ -1492,12 +1513,15 @@ def cmd_join(args: argparse.Namespace) -> int:
                  "claude_config": info["claude_config"],
                  "db": info["db"], "roles_created": info["roles_created"],
                  "python": command, "opencode_endpoint": info["opencode_endpoint"],
-                 "note": "這個專案已經加入 FBF ENGINE。啟動三段（給人看）：\n"
+                 "note": "這個專案已經加入 FBF ENGINE。啟動四段（給人看）：\n"
                          "1) 三個角色席位加入（本命令已建 P1／T1／W1；"
                          "session 啟動後各自 fbflow_register 認領，或 engine tick 自動 enroll）；\n"
                          "2) engine tick 會派 GRILL 給 PLANNER：讀專案文件、"
-                         "釐清範圍／目標／產出、用自己的話複述後問你同不同意；\n"
-                         "3) 你跑 requirement confirm 同意後，才生成工單、"
+                         "倒推 3 個死因、一輪問一組 frontier，"
+                         "訪談結束由 PLANNER 判斷（結束後交出訪談紀錄）；\n"
+                         "3) 接著派「設計決策回報」給 PLANNER："
+                         "把「你提示詞裡沒提到的品味與設計決策」交給你看；\n"
+                         "4) 你跑 requirement confirm 同意後，才生成工單、"
                          "開始 design→…→closed 流水線。"})
 
 

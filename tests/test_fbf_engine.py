@@ -147,12 +147,29 @@ class Harness(unittest.TestCase):
                     (role, short, sid, "opencode", store.now()))
 
     def _seed_requirement(self, requirement_id="R-001", confirmed=True):
+        """種一條需求（**已確認、但沒有訪談紀錄**）。
+
+        **為什麼不帶訪談紀錄**（2026-12-29 決策 2 之後）：
+        帶訪談紀錄的需求會讓引擎**立刻派「設計決策回報」**（訪談結束就接那一關）
+        → PLANNER 席位被占住 → 每個走完整流程的測試都會卡住。
+        不帶訪談紀錄＝**既有專案的狀態**（live NEXTFLOW-MVP 的 7 條需求就是這樣：
+        已確認、有工單、沒有訪談紀錄）→ 不會被要求補報歷史需求。
+        要測「訪談過的需求」時，另外呼叫 `_interview(...)`。
+        """
         with store.tx(self.conn):
             self.conn.execute(
                 "INSERT INTO requirements(id, text, success_criterion, confirmed_at,"
-                " premortem, interview, created_at) VALUES (?,?,?,?,?,?,?)",
+                " premortem, created_at) VALUES (?,?,?,?,?,?)",
                 (requirement_id, "做出可驗收的產物", "產物存在且雜湊相符",
-                 store.now() if confirmed else None, '[{"cause": "死因一", "mitigation": "對策一"}, {"cause": "死因二", "mitigation": "對策二"}, {"cause": "死因三", "mitigation": "對策三"}]', json.dumps(INTERVIEW, ensure_ascii=False), store.now()))
+                 store.now() if confirmed else None, '[{"cause": "死因一", "mitigation": "對策一"}, {"cause": "死因二", "mitigation": "對策二"}, {"cause": "死因三", "mitigation": "對策三"}]', store.now()))
+
+    def _interview(self, requirement_id="R-001", interview=None):
+        """把訪談紀錄寫進某條需求（=「這一場訪談決定了它」）。"""
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE requirements SET interview = ? WHERE id = ?",
+                (json.dumps(interview if interview is not None else INTERVIEW,
+                            ensure_ascii=False), requirement_id))
 
     def make_work(self, work_id="W-001", milestone_id=""):
         return self.coordinator.create_work("測試工單", "R-001", "把東西做出來",

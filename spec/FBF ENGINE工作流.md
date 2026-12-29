@@ -196,31 +196,46 @@ ISSUE單的解法表有「案號」欄位（1 起算），PLANNER 選案在 sele
 	  → 那些需求「已訪談過」→ 不再各自被派一場訪談。
 	  （`covers` 必填、可以空——空的是「專案層級的第一次訪談」。）
 	- `rounds`／`questions`：非空陣列；每題要有 `question` 與**非空 `answer`**。
-	- `open`／`assumptions`：必須是陣列，且**必須為空**
-	  （還有沒問完的、或把 USER 沒講過的假設當成結論 → 不准收尾）。
+	- `open`／`assumptions`：必須是陣列；**非空不擋收尾**（見下面「結束時機」）。
+
+	**結束時機（2026-12-29 使用者指示）**：**GRILL ME 階段由 PLANNER 決定是否結束**
+	——他交件就是結束。**引擎不准用「還有未決項」「沒涵蓋目標需求」去擋結束**
+	（那是引擎在替 PLANNER 判斷「夠不夠」，與「引擎沒有智能」直接衝突）。
+	→ 那些只**留痕**：journal（`grill.unresolved_declared`／`grill.target_not_covered`）
+	＋訪談紀錄本身 → **人在確認之前看得到**。
 
 	**守衛與缺口代碼**（引擎只守**程序完整性**）：
-	| 缺口代碼 | 什麼時候用 |
-	|---|---|
-	| `grill.interview_missing` | 需求沒有訪談紀錄 → `requirement confirm` 不放行 |
-	| `grill.shape_invalid` | 交件形狀不對（含 `covers` 缺） |
-	| `grill.no_questions` | 這一輪一題都沒有 |
-	| `grill.question_unanswered` | 某題沒有 USER 的回答 |
-	| `grill.open_questions` | 還有沒問完的點 |
-	| `grill.assumptions_unresolved` | 還有 USER 沒講過的假設 |
-	| `grill.cover_unknown` | `covers` 裡有不存在的需求 id |
-	| `grill.target_not_covered` | 這一棒被派去訪談的需求，沒被 `covers` 涵蓋 |
+	| 缺口代碼 | 什麼時候用 | 會擋收尾嗎 |
+	|---|---|---|
+	| `grill.interview_missing` | 需求沒有訪談紀錄 → `requirement confirm` 不放行 | 是（那是確認的門檻） |
+	| `grill.shape_invalid` | 交件形狀不對（含 `covers` 缺） | **是**（資料錯誤） |
+	| `grill.no_questions` | 這一輪一題都沒有 | **是**（資料錯誤） |
+	| `grill.question_unanswered` | 某題沒有 USER 的回答 | **是**（資料錯誤） |
+	| `grill.cover_unknown` | `covers` 裡有不存在的需求 id | **是**（資料錯誤） |
+	| `grill.open_questions` | 還有沒問完的點 | **否** → 留痕，人看得到 |
+	| `grill.assumptions_unresolved` | 還有 USER 沒講過的假設 | **否** → 留痕，人看得到 |
+	| `grill.target_not_covered` | 這一棒被派去訪談的需求，沒被 `covers` 涵蓋 | **否** → 留痕；那一條需求下一趟會再被派一棒訪談 |
 
-	**分工（三層，引擎沒有智能）**：
-	1. **引擎（純程式）只負責程序完整性**：訪談有沒有交、交得形狀對不對、
-	   PLANNER 有沒有把自己還沒解決的點誠實寫下來。
-	   **引擎沒有智能，它判斷不了「這場訪談夠不夠」**。
-	2. **PLANNER（有智能）負責「夠不夠」**：frontier 空了沒——
-	   每個分枝走過、每個事實查過、沒有靜默假設。靠提示詞與交件內容。
-	3. **人負責「對不對」**：訪談紀錄必須**人看得到、看得懂、逐字可核對**——
-	   `fbflow_read(target_kind="requirement")` 帶得出訪談紀錄與摘要；
-	   `fbf.py requirement confirm` 的輸出帶 `interview_summary`（問了幾題、
-	   每題前 80 字）；`fbf.py requirement interview --id <需求 ID>` 印全文（唯讀）。
+	**分工：引擎管下限，模型管上限。**
+	- **下限**＝「有沒有真的做 GRILL ME」：訪談有沒有交件、交件的形狀對不對、
+	  需求有沒有訪談依據才能被確認、關卡的順序對不對——
+	  這些由**引擎用程式擋**。
+	- **上限**＝「GRILL ME 能做得多好、多深入、多徹底」：這**只有智能管得了**，
+	  由 **PLANNER 判斷**（frontier 追到哪裡、還有沒有沒問的、假設清不清理得掉），
+	  **使用者的回答深度也決定訪談能到多深**。
+	- **引擎不該、也沒有能力代替智能判斷「夠不夠」。**
+	  → 所以引擎**不准**用「還有未決項」「沒涵蓋目標需求」去擋結束
+	  （那是拿下限的規則去管上限）；那些只**留痕**，讓人看到、
+	  由人與 PLANNER 判斷。
+	- **引擎也沒有「數量門檻」**：沒有「至少 N 題」「每題至少 N 字」
+	  「至少 M 輪」這種規定——那等於**引擎在管上限**，
+	  規定訪談要多少才准收尾，與使用者的定調衝突。
+	  下限只有「至少 1 題、答案非空」這種**改一次就能過**的資料檢查。
+	- **人負責「對不對」**：訪談紀錄必須**人看得到、看得懂、逐字可核對**——
+	  `fbflow_read(target_kind="requirement")` 帶得出訪談紀錄與摘要；
+	  `fbf.py requirement confirm` 的輸出帶 `interview_summary`
+	  （問了幾題、每題前 80 字、**還有幾個未決項／假設**）；
+	  `fbf.py requirement interview --id <需求 ID>` 印全文（唯讀）。
 
 	**逐字引用**：`answer` 要**逐字引用 USER 的回話**（不是 PLANNER 的轉述、
 	不是「使用者同意」四個字；USER 只回「同意」就照寫「同意」）。
@@ -229,15 +244,41 @@ ISSUE單的解法表有「案號」欄位（1 起算），PLANNER 選案在 sele
 	**不擋**（USER 可能真的就是同意），但引擎記一筆 journal
 	`grill.answer_echoes_recommendation` → 讓人在確認之前看得到。
 
-	**退件預算**：`grill.cover_unknown`／`grill.target_not_covered` 是**內容類**
+	**退件預算**：`grill.cover_unknown` 是**內容類**
 	→ 照 DEC-060 的規則計入退件預算；退太多次 → 那一棒收掉、標待人裁決、
 	引擎不再重派（**不會無限重派**）。形狀類的缺口（照契約改一次就能過）
-	**不計**入預算。
+	**不計**入預算。**退件預算機制原本只有工單／ISSUE 階段有**，
+	這裡是**同一套機制第一次用在 task-only 階段**（同一張 `decisions` 表、
+	同一個常數、同一個分類函式）。
 
 	**確認硬門檻**：需求沒有訪談紀錄 → `requirement confirm` 不放行
 	（既有**已確認**的需求**不追溯**）。
 	人自己寫訪談紀錄也算數：`requirement confirm --interview-file <檔>`，
 	檔案裡的 `covers` 會把訪談紀錄寫進被涵蓋的每一條需求。
+
+	**訪談結束就接「設計決策回報」（2026-12-29 使用者指示）**：
+	訪談交件 → 那一條需求有訪談紀錄 → **下一趟 tick 就派「設計決策回報」**
+	→ **不等人確認需求** → 使用者看完那份清單再跑 `requirement confirm`
+	→ 引擎才派拆單（拆單的「需求已確認」條件不變）。
+	**既有專案不受影響**：已確認、有工單、**沒有訪談紀錄**的需求
+	（live 的 7 條就是這樣）→ 三個來源都不命中 → 不會被要求補報歷史需求。
+
+	**重派上限（避免無限迴圈）**：2026-12-29 使用者指示把
+	`grill.target_not_covered` 改成**不阻擋**（結束由 PLANNER 判斷），
+	但那一條需求永遠是「未確認且未訪談」→ 永遠被派
+	→ **席位空轉、燒 token、而且沒有任何錯誤訊號**。
+	所以：**同一條需求被派達 3 次仍沒有被 `covers` 涵蓋 → 不再派它**
+	（數字與 `MAX_STAGE_REJECTIONS` 相同：三次還弄不清楚，
+	就不是「再試一次」會好的事，需要**人介入**）。
+	- **計數依據**：journal `grill.dispatch` 的 `requirement_id`；
+	  **被涵蓋過就歸零**（需求一旦被涵蓋，它就不再是待訪談的）。
+	- **停下來的樣子**：journal `grill.interview_stalled`（需求 id ＋ 已派幾次）
+	  ＋ `fbflow_status` 與 `fbf.py engine status` 的 `interview_stalled` 清單
+	  → **人要看得到**。
+	- **人的出口**：`fbf.py requirement confirm --id <需求 ID> --interview-file <檔>`
+	  手動補上訪談紀錄 → 那一條需求就不再卡住（**不另開新命令**）。
+	- **提示詞**要明講「**這一棒就是為了訪談 <需求 ID>**，請務必把它放進 `covers`」
+	  → 減少白跑。
 
 
 ### 角色隔離：THINKER 讀不到 WORKER 的施工自檢

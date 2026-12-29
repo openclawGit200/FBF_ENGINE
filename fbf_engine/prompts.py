@@ -85,7 +85,8 @@ ROLE_RULES: Dict[str, List[str]] = {
         "讓他自己判斷「夠不夠」；並提醒他確認之前可以看全文"
         "（`fbf.py requirement interview --id <需求 ID>`）。",
         "**「夠不夠」是你跟人要判斷的，引擎判不了**——"
-        "引擎只驗程序（有沒有交、形狀對不對、有沒有誠實寫下未決項）。",
+        "**訪談結束由你判斷**；**引擎管下限，模型管上限**"
+        "（引擎只驗程序：有沒有交、形狀對不對、有沒有誠實寫下未決項）。",
         "需求未經人類明確確認前不得建立工單。",
         workflow.VALIDATION_LAYER_NOTE,
         "**層級屬於需求，你不能自己決定**：需求沒宣告層級 → 不要猜，"
@@ -201,7 +202,8 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "每輪的回答會解開新的問題 → 下一輪再問；**事實自己查**，不要問人；"
         "**frontier 空了才收工**（每個分枝都走過、每個事實都查過、沒有靜默假設）。",
         "`answer` **逐字引用使用者回話**；交件後把訪談摘要寫給使用者看——"
-        "**「夠不夠」你與使用者判斷**，引擎只驗**程序完整性**（它沒有智能）。",
+        "**引擎管下限，模型管上限**：上限由你與使用者判斷，"
+        "引擎只驗資料有沒有寫錯。",
         "實驗能解決的選擇，先做原型再依觀察建議；"
         "產品／偏好這種實驗解決不了的，保留給人決定。",
     ],
@@ -576,17 +578,22 @@ def render_session_prompt(conn: sqlite3.Connection, session_id: str,
 
 
 def render_grill_prompt(task_id: str, project_root: str = "",
-                        pending_requirements: Optional[List[str]] = None
-                        ) -> str:
+                        pending_requirements: Optional[List[str]] = None,
+                        target_requirement: str = "") -> str:
     """專案啟動 → 生成工單前的 GRILL ME 派工提示詞（給 PLANNER）。
 
-    三段中的第 2 段：分析專案文件 → **事前驗尸（倒推 3 個死因）** →
+    四段中的第 2 段：分析專案文件 → **事前驗尸（倒推 3 個死因）** →
     釐清範圍／目標／產出 → **用自己的話複述** → 問使用者是否同意。
     **不建工單**——工單要等人類 `requirement confirm`（同意）之後才生成。
 
     `pending_requirements`＝**目前還沒訪談過的需求 id 清單**
     （2026-12-29 決策 2）→ 提示詞要把它交給 PLANNER，
     讓它**一次問完**並在 `covers` 裡宣告這一場涵蓋了哪幾條。
+
+    `target_requirement`＝**這一棒要訪談的那條需求**
+    → 提示詞要明講「這一棒就是為了訪談它，請在 `covers` 裡涵蓋它」
+    （漏了它 → 那一條需求會被再派一棒；連續 3 次沒涵蓋 → 引擎停止重派、
+    等人手動補訪談紀錄）。
     """
     documents = []
     if project_root:
@@ -599,7 +606,7 @@ def render_grill_prompt(task_id: str, project_root: str = "",
         "stage: %s" % workflow.STAGE_GRILL,
         "role: PLANNER",
         "",
-        "這是專案啟動的第 2 段（共 3 段）。**還不能生成工單。**",
+        "這是專案啟動的第 2 段（共 4 段）。**還不能生成工單。**",
         "",
         "## 你要做的事（GRILL ME）",
         "先讀這個專案裡的任務／需求文件（路徑：%s）。" % (project_root or "專案根目錄"),
@@ -642,28 +649,44 @@ def render_grill_prompt(task_id: str, project_root: str = "",
         "- 使用者還沒說同意，就不要往下走。",
         "- **不准跳過事前驗尸**——三個死因沒倒推過，草稿就存不進去。",
         "",
-        "## 給人類的三段說明",
+        "## 給人類的四段說明",
         "段 1：三個角色席位加入（join 已建 P1／T1／W1；session 認領或 tick 自動 enroll）。",
-        "段 2：你現在這一段——GRILL ME 倒推 3 個死因 + 釐清 + 複述 + 問同意。",
-        "段 3：人類跑 `fbf.py requirement confirm --id <需求 ID> --version <草稿版本>` 後，",
+        "段 2：你現在這一段——GRILL ME 訪談"
+        "（倒推 3 個死因 → 一輪問一組 frontier → 訪談交件）。",
+        "      **訪談結束由你判斷**：frontier 空了就交件。",
+        "段 3：設計決策回報（**下一棒**）——把你在訪談裡想到、"
+        "但需求裡沒寫的東西交給人看。",
+        "段 4：人類跑 `fbf.py requirement confirm --id <需求 ID> --version <草稿版本>` 後，",
         "      engine 才生成工單、走 design→…→closed。",
         "",
         "## 訪談怎麼收尾（2026-12-29 新增）",
         "訪談是**多輪**的：一輪問一組（frontier），使用者回答後會解開新的問題 → 下一輪再問。",
         "**結束條件：frontier 空了才收工**——每個分枝都走過、每個事實都查過、沒有靜默假設。",
+        "**訪談結束由你判斷**：frontier 空了就交件——"
+        "**引擎不會替你判斷「夠不夠」**（它沒有智能，只驗形狀與資料有沒有寫錯）。",
         "還沒問完的點放進 `open`；你當成真的、但使用者沒講過的假設放進 `assumptions`——"
-        "**這兩項不空就不准收尾**（要去問使用者，或把假設寫進需求正文）。",
+        "**這兩項不會擋你收尾**（結束由你判斷），"
+        "但**人會在確認需求之前看到你寫的東西**"
+        "→ **誠實寫出來，不要藏**。",
         "",
         "**一次訪談可以涵蓋多條需求（2026-12-29 決策 2）**：",
         ("目前有 %d 條需求還沒訪談過：%s。"
          % (len(pending_requirements), "、".join(pending_requirements)))
         if pending_requirements else
         "目前沒有已建的需求（這是專案層級的第一次訪談）。",
+        # **這一棒有指定目標需求** → 明講要涵蓋它（2026-12-29 使用者指示：
+        # 漏了它 → 那一條需求會被再派一棒；連續 3 次沒涵蓋 → 引擎停止重派）。
+        ("**這一棒就是為了訪談 %s**——請務必把它放進 `covers`。"
+         "（漏了它 → 那一條需求會被再派一棒訪談；連續 3 次都沒涵蓋 → "
+         "引擎就停止重派了，等人手動補訪談紀錄。）" % target_requirement)
+        if target_requirement else
+        "（這是專案層級的訪談：沒有指定的需求 → `covers` 可以是空陣列。）",
         "**請一次問完**（不要把同一場訪談拆成很多場），"
         "並在訪談紀錄的 **`covers`** 裡宣告這一場涵蓋了哪幾條需求 id。",
         "**`covers` 必填**（陣列；可以是空陣列——那是專案層級的第一次訪談）；"
         "列到不存在的需求 id → 退件 `grill.cover_unknown`；"
-        "這一棒被派去訪談的那條需求沒被涵蓋 → 退件 `grill.target_not_covered`。",
+        "這一棒被派去訪談的那條需求沒被涵蓋 → **不擋你收尾**，"
+        "但那一條需求下一趟會再被派一棒訪談（它還是「未確認且未訪談」）。",
         "",
         "**`answer` 要逐字引用使用者的回話**——不是你的轉述、不是「使用者同意」"
         "四個字；使用者只回了「同意」就照樣寫「同意」，"
@@ -676,17 +699,24 @@ def render_grill_prompt(task_id: str, project_root: str = "",
         "交件方式：訪談結束（frontier 空）要呼叫 "
         "**fbflow_grill_notes_complete(task_id, interview)**，"
         "interview 依契約形狀（covers／rounds／questions／open／assumptions）；"
-        "**open 與 assumptions 必須是空陣列**——"
-        "還有沒問完的、或把使用者沒講過的假設當成結論，都會被引擎擋下來。",
+        "**`open` 與 `assumptions` 必須是陣列**"
+        "（不為空**不會擋你收尾**，但人會在確認之前看到裡面寫了什麼）。",
         "訪談紀錄會存進正本（journal）＋ **寫進 `covers` 裡的每一條需求**"
         "→ **需求沒有訪談紀錄就不能被確認**。",
         "",
         "**交件之後（這一步不能跳）**：把訪談紀錄的**題目 ＋ 使用者的原話**"
         "**摘要寫給使用者看**，並提醒他：確認之前可以看全文"
         "（`fbf.py requirement interview --id <需求 ID>`）。",
-        "**「夠不夠」「對不對」是你與使用者的判斷**——引擎沒有智能，"
-        "它只驗**程序完整性**（有沒有交、形狀對不對、有沒有誠實寫下未決項），"
-        "它**判不了訪談的品質**。",
+        "**「引擎管下限，模型管上限」**（2026-12-29 使用者指示）：",
+        "**下限由引擎守**：它會擋「沒交訪談紀錄」「形狀不對」「答案空白」——"
+        "這些是資料錯誤，改一次就能過。",
+        "**上限是你的責任**：問多深、追到什麼程度、什麼算徹底，"
+        "引擎管不了也管不著，只有你能判斷。"
+        "**它不會替你決定「夠了」**——所以沒問完就別收尾；"
+        "使用者回答得含糊時，**追問是你的事**（那是上限，不是下限）。",
+        "（`open`／`assumptions` 不會擋你收尾，"
+        "但**人會在確認之前看到你寫了什麼**——那是把上限的線索交給人看，"
+        "不是引擎在替你判斷。）",
         "",
         "訪談契約（標準形狀）：%s" % workflow.INTERVIEW_CONTRACT["standard"],
         "範例：",
@@ -731,8 +761,8 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
         "stage: %s" % workflow.STAGE_DESIGN_NOTES,
         "role: PLANNER",
         "",
-        "**GRILL ME 已完成**（需求已確認）。這一棒不建工單，"
-        "只做下面這一件事。",
+        "**GRILL ME 訪談已完成**（PLANNER 判定結束；**需求可能還等你確認**）——"
+        "這一棒不建工單，只做下面這一件事。",
         "",
         "## 這一棒處理哪幾條需求",
     ]
@@ -760,8 +790,9 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
         "（上面是使用者逐字給你的指示；「我」＝使用者。）",
         "",
         "## 怎麼做",
-        "- **先讀**：fbflow_status()（需求已確認的那一版）、"
-        "fbflow_read(target_kind=requirement, target_id=<需求 id>)，"
+        "- **先讀**：fbflow_status()（需求清單）、"
+        "fbflow_read(target_kind=requirement, target_id=<需求 id>)"
+        "（**裡面有這一場訪談的紀錄**，包含使用者逐字的回答），"
         "以及專案根目錄的規格書與文件（%s）。"
         % ("、".join(documents) or "專案根目錄既有文件"),
         "- **來源有兩個，兩個都要看**：剛剛 GRILL ME 的訪談過程"
@@ -778,7 +809,9 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
         "呼叫 fbflow_design_notes_complete(task_id, notes)："
         "notes 放你給使用者的那份清單原文"
         "（引擎會把它存進 journal，正本留下痕跡）。"
-        "呼叫之後這一棒就結束，**下一段（拆單）才會被派**。",
+        "呼叫之後這一棒就結束；**人看完你的清單、跑 requirement confirm 之後**，"
+        "下一段（拆單）才會被派。",
+        "**人會在確認需求之前看到你這份清單**——所以寫給人看，不是寫給引擎看。",
         "",
         "讀正本（唯讀）：",
         "  fbflow_status()",
@@ -789,7 +822,7 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
 
 
 def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
-    """三段啟動的第 3 段（給 PLANNER）：人類已同意 → 開始分解並生成工單。
+    """四段啟動的第 4 段（給 PLANNER）：人類已同意 → 開始分解並生成工單。
 
     這一段在 grill 收掉、需求已確認之後派：PLANNER 照三句話原則把
     已確認需求拆成工單，並用 `fbflow_work_create` 建出第一張工單。
@@ -806,7 +839,7 @@ def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
         "stage: %s" % workflow.STAGE_DECOMPOSE,
         "role: PLANNER",
         "",
-        "人類已確認需求（三段啟動的第 3 段開始）。**這張 task 本身就是你的任務。**",
+        "人類已確認需求（四段啟動的第 4 段開始）。**這張 task 本身就是你的任務。**",
         "",
     ]
     if confirmed:

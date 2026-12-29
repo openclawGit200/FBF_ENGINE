@@ -391,12 +391,14 @@ TOOLS: List[Dict[str, Any]] = [
             "一次問完不要拆成很多場；專案層級的第一次訪談寫空陣列）。"
             "列到不存在的需求 → `grill.cover_unknown`；"
             "沒涵蓋這一棒被派去訪談的那條 → `grill.target_not_covered`。"
-            "**`open` 與 `assumptions` 必須是空陣列**——還有沒問完的、"
-            "或把使用者沒講過的假設當成結論，都會被引擎擋下來。"
+            "**`open` 與 `assumptions` 必須是陣列**——"
+            "不為空**不會擋你收尾**（訪談結束由你判斷），"
+            "但**人會在確認需求之前看到你寫了什麼**→ 誠實寫出來。"
             "**`answer` 要逐字引用使用者的回話**（不是你的轉述）。"
             "沒有交件 → 需求不准被確認。"
-            "**引擎只驗程序完整性**（有沒有交、形狀對不對）；"
-            "訪談「夠不夠」「對不對」是使用者的事，引擎判不了。"),
+            "**引擎管下限，模型管上限**：它只擋資料錯誤"
+            "（沒交、形狀不對、答案空白、id 不存在）；"
+            "訪談「多深入、多徹底」只有智能與使用者管得了。"),
         "for_roles": ["PLANNER"],
         "allowed": {"task_id", "interview"},
         "required": ["task_id", "interview"],
@@ -1558,6 +1560,10 @@ class MCPServer:
             # 人問引擎也問不到 → 單子靜靜卡著，沒有人知道要開 session
             # （live 實測：2026-11-23 00:43~10:41 零訊息、10 小時零提交）。
             "unassigned": coordinator.unassigned_targets(),
+            # **卡在訪談的需求**（2026-12-29 使用者指示）：
+            # 被派了太多次訪談棒、一直沒被 `covers` 涵蓋 → 引擎停止重派 →
+            # **人要看得到**（人可用 `requirement confirm --interview-file` 補）。
+            "interview_stalled": coordinator.interview_stalled_requirements(),
             # **巡檢結果**：哪張單有問題（停滯、派不到、等人太久…）。
             "health": coordinator.health_check(),
             # **上下文收合紀錄**：哪個 session 什麼時候 compact 過、

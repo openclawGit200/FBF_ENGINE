@@ -272,6 +272,25 @@ MAX_STAGE_REJECTIONS = 3
 #: 而且停下來時**附上「錯在哪一欄、照什麼改」**（不是一句「請裁決」）。
 MAX_STAGE_FORMAT_ROUNDS = 6
 
+#: **同一條需求最多被派幾次訪談棒**（2026-12-29 使用者指示）。
+#:
+#: **為什麼要有這個上限**：2026-12-29 使用者指示「GRILL ME 階段由 PLANNER
+#: 決定是否結束」→ `grill.target_not_covered`（這一棒被派去訪談的需求，
+#: 交件的 `covers` 卻沒涵蓋它）**改成不阻擋**（引擎不該替 PLANNER 判斷）。
+#: 但那會留下一個**無限迴圈**：那一條需求永遠是「未確認且未訪談」
+#: → 永遠被派 → PLANNER 可能一直不涵蓋它 → **席位空轉、燒 token、
+#: 而且沒有任何錯誤訊號**。
+#:
+#: **為什麼是 3**：跟 `MAX_STAGE_REJECTIONS`（退件上限）同一個數字——
+#: 三次還弄不清楚，就不是「再試一次」會好的事，需要**人介入**
+#: （人要自己用 `requirement confirm --interview-file` 補上訪談紀錄）。
+#: 少於 3 次太嚴（一次沒涵蓋就停＝正常流程被擋住）；
+#: 多於 3 次只是多燒幾輪 token、不會讓結果不同。
+#:
+#: **「被涵蓋過就歸零」**：需求一旦被 `covers` 涵蓋（訪談紀錄寫進去了），
+#: 它就不再是待訪談的 → 計數歸零，不會被舊的失敗次數拖累。
+GRILL_MAX_DISPATCHES = 3
+
 #: 「設計決策回報」關卡在 GRILL ME 之後、拆單之前；**完成才派拆單**——
 #: 順序是使用者指定的規則，不是順便。
 #:
@@ -3994,6 +4013,12 @@ class Coordinator:
         for requirement_id in pending:
             if self._grill_rejection_count(requirement_id) > MAX_STAGE_REJECTIONS:
                 continue          # 停等人裁決中 → 不再派
+            # **反覆不涵蓋 → 不再派**（2026-12-29 使用者指示）：
+            # `target_not_covered` 不阻擋（結束由 PLANNER 判斷），
+            # 但沒有上限就會無限重派 → 席位空轉、燒 token、沒有錯誤訊號。
+            if self._grill_dispatch_count(requirement_id) >= GRILL_MAX_DISPATCHES:
+                self._note_grill_stalled(requirement_id)
+                continue          # 超過上限 → 不再派（等人手動補訪談）
             return requirement_id
         if pending:
             return None          # 有待訪談的需求，但都停等人了 → 不派
@@ -4006,6 +4031,85 @@ class Coordinator:
         if self._grill_rejection_count("") > MAX_STAGE_REJECTIONS:
             return None          # 專案層級訪談退件太多次 → 停等人裁決
         return ""                # 空字串＝專案層級的第一次訪談
+
+    def _grill_dispatch_count(self, requirement_id: str) -> int:
+        """這一條需求**被派過幾次訪談棒**（**自從上次被涵蓋之後**）。
+
+        **被涵蓋過就歸零**（2026-12-29 使用者指示）：需求一旦被 `covers` 涵蓋
+        （訪談紀錄寫進去了），它就不再是待訪談的 → 舊的失敗次數不該拖累它。
+
+        **依據**：journal 的 `grill.dispatch`（detail 帶 `requirement_id`）
+        與 `grill.notes`（detail 帶 `covers`／`requirements_written`）。
+        """
+        base = self._grill_covered_seq(requirement_id)
+        rows = self.conn.execute(
+            "SELECT seq, detail FROM journal WHERE op = 'grill.dispatch'"
+            " AND seq > ?", (base,)).fetchall()
+        count = 0
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if (detail.get("requirement_id") or "").strip() == requirement_id:
+                count += 1
+        return count
+
+    def _grill_covered_seq(self, requirement_id: str) -> int:
+        """這一條需求**最近一次被涵蓋**的 journal seq（沒有 → 0）。"""
+        best = 0
+        rows = self.conn.execute(
+            "SELECT seq, detail FROM journal WHERE op = 'grill.notes'").fetchall()
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            written = detail.get("requirements_written") or []
+            covers = detail.get("covers") or []
+            if requirement_id in written or requirement_id in covers:
+                best = max(best, int(row["seq"]))
+        return best
+
+    def interview_stalled_requirements(self) -> List[Dict[str, Any]]:
+        """**卡在訪談的需求**（被派太多次、一直沒被涵蓋）→ 讓人看得到。
+
+        **人的出口**：`fbf.py requirement confirm --id <需求 ID>
+        --interview-file <檔>` 手動補上訪談紀錄 → 那條需求就不再卡住。
+        """
+        out: List[Dict[str, Any]] = []
+        for requirement_id in self._grill_pending_requirements():
+            dispatches = self._grill_dispatch_count(requirement_id)
+            if dispatches >= GRILL_MAX_DISPATCHES:
+                out.append({"requirement_id": requirement_id,
+                            "dispatches": dispatches,
+                            "reason": "grill.interview_stalled",
+                            "hint": "用 `fbf.py requirement confirm --id %s"
+                                    " --interview-file <檔>` 手動補訪談紀錄"
+                                    % requirement_id})
+        return out
+
+    def _note_grill_stalled(self, requirement_id: str) -> None:
+        """**卡住了 → 留痕一次**（journal `grill.interview_stalled`）。
+
+        **只留一次**：同一條需求不會每趟 tick 都寫一筆。
+        """
+        dispatches = self._grill_dispatch_count(requirement_id)
+        if dispatches < GRILL_MAX_DISPATCHES:
+            return
+        rows = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'grill.interview_stalled'"
+            " AND target_id = ?", (requirement_id,)).fetchall()
+        if rows:
+            return
+        with store.tx(self.conn):
+            store.journal(self.conn, "grill.interview_stalled", requirement_id,
+                          detail={"requirement_id": requirement_id,
+                                  "dispatches": dispatches,
+                                  "limit": GRILL_MAX_DISPATCHES,
+                                  "note": "這一條需求被派了 %d 次訪談棒都沒被涵蓋"
+                                          " → 不再派了（避免無限迴圈）；"
+                                          "人可以手動補訪談紀錄。" % dispatches})
 
     def _grill_rejection_count(self, key: str) -> int:
         """這一場訪談被**內容類**退件幾次（key＝需求 id；專案層級＝空字串）。
@@ -4075,7 +4179,7 @@ class Coordinator:
         return self._grill_target() is not None
 
     def _dispatch_grill(self, report: Dict[str, Any]) -> None:
-        """三段啟動的第 2 段：派 GRILL 給 PLANNER（訪談→複述→交件）。
+        """四段啟動的第 2 段：派 GRILL 給 PLANNER（訪談→複述→交件）。
 
         - 已有 open 的 grill task → 不重派。
         - **2026-12-29 DEC-062**：派工條件見 `_grill_target`
@@ -4110,7 +4214,8 @@ class Coordinator:
                 (task_id, None, workflow.STAGE_GRILL,
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
             text = prompts.render_grill_prompt(
-                task_id, self.root, self._grill_pending_requirements())
+                task_id, self.root, self._grill_pending_requirements(),
+                target)
             self._enqueue_outbox(self.conn, task_id, "dispatch",
                                  assigned["session_id"], "PLANNER", task_id, text)
             store.journal(self.conn, "grill.dispatch", task_id,
@@ -4126,9 +4231,17 @@ class Coordinator:
         使用者要的是「PLANNER 想到、但需求裡沒寫的**品味與設計決策**」，
         附上考慮過的其他選項——那是訪談過程裡才看得到、需求草稿不會記的東西。
 
+        **2026-12-29 使用者指示**：訪談**結束就接這一關**，**不等人確認需求**。
+        → targets 的來源多了一個：**有訪談紀錄的需求**（`requirements.interview` 非空）
+        → 訪談交件（covers R-001）→ 下一趟 tick 就派這一關 → PLANNER 把清單交給人看
+        → 使用者看完再跑 `requirement confirm` → 引擎才派拆單
+        （拆單的「需求已確認」條件**不變**）。
+
+        **為什麼這樣不會讓 live NEXTFLOW-MVP 被要求補報歷史需求**：
+        那 7 條需求**既沒有訪談紀錄、也已有工單** → 三個來源都不命中 → 不派。
+
         **守衛（全部機器可查，不靠提示詞自覺）**：
-        - **沒有「已確認卻還沒被回報過」的需求 → 不派**（GRILL 還沒完成，
-          或每一批都已經回報過了）。
+        - 沒有「該回報的需求」→ 不派（三個來源都扣掉已回報過的）。
         - 還有 open 的 decompose task → 不派（**別在進行中的流程中間插一關**）。
         - 還有 open 的 design_notes task → 不重派。
         - PLANNER 席位沒空閒 → 等下一輪。
@@ -4138,7 +4251,12 @@ class Coordinator:
                    if rid not in reported]
         skipped = [rid for rid in self._skipped_requirements()
                    if rid not in reported]
+        # **有訪談紀錄的需求**（2026-12-29 使用者指示：訪談結束就接這一關，
+        # 不等人確認需求）。已回報過的要扣掉（否則會一直重派）。
+        interviewed = [rid for rid in self._interviewed_requirements()
+                       if rid not in reported]
         targets = pending + [rid for rid in skipped if rid not in pending]
+        targets += [rid for rid in interviewed if rid not in targets]
         if not targets:
             return
         if self.conn.execute(
@@ -4169,7 +4287,7 @@ class Coordinator:
         report["dispatched"].append({"design_notes": task_id, "task": task_id})
 
     def _dispatch_decompose(self, report: Dict[str, Any]) -> None:
-        """三段啟動的第 3 段：人類同意（需求已確認）→ 提示 PLANNER 分解建工單。
+        """四段啟動的第 4 段：人類同意（需求已確認）→ 提示 PLANNER 分解建工單。
 
         守衛（全部機器可查，不靠提示詞自覺）：
         - 沒有已確認需求 → 不派（第 2 段還沒完成）。
@@ -4239,6 +4357,20 @@ class Coordinator:
                 continue
             reported.update(detail.get("requirements") or [])
         return reported
+
+    def _interviewed_requirements(self) -> List[str]:
+        """**有訪談紀錄**的需求（`requirements.interview` 非空）。
+
+        **這是「訪談結束就接設計決策回報」的來源**（2026-12-29 使用者指示）：
+        訪談交件 → 那一條需求有訪談紀錄 → **下一趟 tick 就派那一關**
+        → 不必等使用者確認需求。
+
+        **既有專案不受影響**：live NEXTFLOW-MVP 那 7 條需求**沒有訪談紀錄**
+        → 這個來源不命中 → 不會被要求補報歷史需求。
+        """
+        return [row["id"] for row in self.conn.execute(
+            "SELECT id FROM requirements WHERE COALESCE(interview,'')<>''"
+            " ORDER BY id")]
 
     def _skipped_requirements(self) -> List[str]:
         """**被跳過回報**的需求（decompose 進行中才確認的那幾條）。
@@ -4623,6 +4755,19 @@ class Coordinator:
         **`covers`（2026-12-29 決策 2）**：一場訪談**可以涵蓋多條需求** →
         對 `covers` 裡**存在且未確認**的每一條需求，都把訪談紀錄寫進去
         → 那些需求「已訪談過」→ 不再各自被派一場訪談。
+
+        **結束時機由 PLANNER 決定（2026-12-29 使用者指示）**：
+        「GRILL ME 階段由 PLANNER 決定是否結束」→ **引擎不准用
+        「還有未決項」「沒涵蓋目標」去擋結束**（那是引擎在替 PLANNER
+        判斷「夠不夠」，與「引擎沒有智能」直接衝突）。
+        → 那些只**留痕**（journal ＋ 訪談紀錄）→ **人在確認之前看得到**。
+        **保留阻擋的**是**資料錯誤**：形狀不對（shape_invalid／
+        no_questions／question_unanswered）、`covers` 裡有不存在的 id。
+
+        **引擎管下限，模型管上限**：這裡**沒有任何數量門檻**
+        （沒有「至少 N 題」「每題至少 N 字」「至少 M 輪」）——
+        那種門檻等於**引擎在管上限**，規定訪談要多少才准收尾。
+        下限只有「至少 1 題、答案非空」這種**改一次就能過**的資料檢查。
         """
         # **先確認這一棒是你的**（連棒都不對 → 不算退件、不燒預算）。
         task = self.conn.execute(
@@ -4633,14 +4778,17 @@ class Coordinator:
         if task["status"] == "done":
             return
         gaps, details = workflow.check_interview(interview)
-        if gaps:
-            self._reject_grill(task_id, session_id, gaps)
-            raise ValueError(workflow.interview_problem_text(gaps, details))
+        blocking = workflow.blocking_interview_gaps(gaps)
+        if blocking:
+            self._reject_grill(task_id, session_id, blocking)
+            raise ValueError(workflow.interview_problem_text(
+                blocking, [d for d in details if d.get("code") in blocking]))
         covers = workflow.interview_covers(interview)
         unknown = [rid for rid in covers
                    if not self.conn.execute(
                        "SELECT 1 FROM requirements WHERE id = ?", (rid,)).fetchone()]
         if unknown:
+            # **資料錯誤**（id 打錯）→ 擋。這不是判斷。
             self._reject_grill(task_id, session_id,
                                [workflow.GAP_GRILL_COVER_UNKNOWN])
             raise ValueError(
@@ -4648,15 +4796,17 @@ class Coordinator:
                 % "、".join(unknown))
         requirement_id = self._grill_requirement_of(task_id)
         if requirement_id and requirement_id not in covers:
-            # **這一棒被派去訪談它，卻不涵蓋它** → 退件（2026-12-29 決策 2）。
-            # → 記進 `decisions` → 退太多次就停等人（不會無限重派）。
-            self._reject_grill(task_id, session_id,
-                               [workflow.GAP_GRILL_TARGET_NOT_COVERED])
-            raise ValueError(
-                "這一棒被派去訪談需求 %s，但交件的 `covers` 沒有涵蓋它"
-                "（`covers`＝%s）——你既然問了它，就把它的 id 放進 `covers`；"
-                "這一場訪談可以涵蓋**多條**需求，不要拆成很多場。"
-                % (requirement_id, "、".join(covers) or "（空）"))
+            # **不阻擋**（2026-12-29 使用者指示）：結束時機由 PLANNER 決定 →
+            # 引擎不准用「沒涵蓋」去擋結束 → **訪談照收、只留痕**。
+            # 那一條需求還是「未確認且未訪談」→ **下一趟會再被派一棒訪談**。
+            with store.tx(self.conn):
+                store.journal(self.conn, "grill.target_not_covered", task_id,
+                              session_id=session_id,
+                              detail={"requirement_id": requirement_id,
+                                      "covers": covers,
+                                      "note": "訪談照收（結束由 PLANNER 判斷）；"
+                                              "這一條需求沒被涵蓋 → "
+                                              "下一趟會再被派一棒訪談。"})
         with store.tx(self.conn):
             # **寫進被涵蓋的每一條需求**（存在且**未確認**；已確認的不追溯）。
             written: List[str] = []
@@ -4679,9 +4829,25 @@ class Coordinator:
                                   "requirement_id": requirement_id,
                                   "covers": covers,
                                   "requirements_written": written})
-            # **不誠實訊號：只留痕、不阻擋**（2026-12-29 補充指示）。
+            # **未決項／假設：上限資訊的可見化**（2026-12-29 使用者指示）。
+            # 訪談可以帶著未決項結束（結束由 PLANNER 判斷——引擎管下限、模型管上限）
+            # → 引擎**不拿它做通過／不通過的判斷**，只把「還沒解決什麼」
+            # **交給人看** → 人在確認之前自己判斷「夠不夠」。
+            unresolved = workflow.interview_unresolved(interview)
+            if unresolved:
+                store.journal(self.conn, "grill.unresolved_declared", task_id,
+                              session_id=session_id,
+                              detail={"requirement_id": requirement_id,
+                                      "rounds": unresolved,
+                                      "count": sum(len(item["open"])
+                                                   + len(item["assumptions"])
+                                                   for item in unresolved),
+                                      "note": "上限資訊的可見化：不擋收尾"
+                                              "（結束由 PLANNER 判斷）；"
+                                              "人會在確認之前看到這些內容。"})
+            # **不誠實訊號：上限資訊的可見化**（2026-12-29 補充指示）。
             # 引擎分不出「使用者真的同意」跟「使用者根本沒回話」→
-            # 它只能指出「這兩段字一樣」，**判斷交給人**。
+            # 它只指出「這兩段字一樣」，**判斷交給人**（引擎不拿它擋收尾）。
             for echo in workflow.interview_answer_echoes(interview):
                 store.journal(self.conn, "grill.answer_echoes_recommendation",
                               task_id, session_id=session_id,
@@ -4696,10 +4862,22 @@ class Coordinator:
         **為什麼記在 `decisions`**：既有的退件預算機制讀的就是這張表
         （`gap_class` → 只有**內容類**才燒預算）→ **不新增計數器、不新增表**。
 
+        **追認（2026-12-29 使用者指示）**：原本**只有工單／ISSUE 階段**有退件預算
+        （讀 `decisions` ＋ `works.awaiting_human`）；這裡是**同一套機制第一次用在
+        task-only 階段**（訪談棒）——**同一張表、同一個常數
+        （`MAX_STAGE_REJECTIONS`）、同一個分類函式（`workflow.gap_class`）**，
+        沒有另做一套。差別只有一處：task 級沒有 `awaiting_human` 欄位可寫
+        → 用 journal（`task.awaiting_decision`）留痕 ＋ 引擎停止重派。
+
         **預算用完怎麼辦**（照工單那條路走）：
         收掉那一棒（釋放席位）＋ journal `task.awaiting_decision` →
         引擎不再派這條需求的訪談棒（`_grill_target` 會跳過它）
         → **不會無限重派**，等人裁決。
+
+        ⚠️ **2026-12-29 使用者指示後**：現在會被退件的只剩**資料錯誤**
+        （形狀不對、`covers` 裡有不存在的 id）——「還有未決項」「沒涵蓋目標」
+        **不再退件**（結束時機由 PLANNER 判斷），所以這個預算只在
+        「資料一直寫錯」時才會用得上。
         """
         requirement_id = self._grill_requirement_of(task_id)
         key = requirement_id          # 專案層級的訪談 → 空字串

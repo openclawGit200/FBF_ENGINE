@@ -380,7 +380,7 @@ CLOSED = "closed"
 #: 與 `milestone_review` 同型：有 task、無 work）。人確認需求後就關掉。
 STAGE_GRILL = "grill"
 
-#: 三段啟動的第 3 段：人類同意後、生成工單前，提示 PLANNER 分解並建工單。
+#: 四段啟動的第 4 段：人類同意後、生成工單前，提示 PLANNER 分解並建工單。
 #: 也是 task-only（不在九狀態）；第一張工單一建出來就收掉。
 STAGE_DECOMPOSE = "decompose"
 
@@ -524,9 +524,10 @@ GAP_GRILL_SHAPE_INVALID = "grill.shape_invalid"
 GAP_GRILL_NO_QUESTIONS = "grill.no_questions"
 #: 有題目，但某題沒有使用者的回答。
 GAP_GRILL_QUESTION_UNANSWERED = "grill.question_unanswered"
-#: 還有沒問完的點（`open` 非空）→ 不准收尾。
+#: 還有沒問完的點（`open` 非空）→ **不阻擋收尾**，只留痕（上限資訊的可見化）。
 GAP_GRILL_OPEN_QUESTIONS = "grill.open_questions"
-#: 有「使用者沒講過、卻被當成真的」的假設（`assumptions` 非空）→ 不准收尾。
+#: 有「使用者沒講過、卻被當成真的」的假設（`assumptions` 非空）
+#: → **不阻擋收尾**，只留痕（上限資訊的可見化）。
 GAP_GRILL_ASSUMPTIONS_UNRESOLVED = "grill.assumptions_unresolved"
 #: `covers` 裡有不存在的需求 id（2026-12-29 DEC-062 決策 2）。
 GAP_GRILL_COVER_UNKNOWN = "grill.cover_unknown"
@@ -615,10 +616,14 @@ FORMAT_GAPS = frozenset({
     "layer.missing", "layer.invalid",
     # **GRILL ME 訪談的形狀**（2026-12-29 DEC-062）：形狀沒填對 →
     # 照契約改一次就能過 → 格式類（**不燒**退件預算）。
+    # **追認（2026-12-29 使用者指示）**：形狀缺口歸格式類的理由是——
+    # 打錯一次欄位就燒光「停等人」的預算、整條工作流卡 12 小時等人跑一條 CLI，
+    # 那正是 DEC-060 要修的病 → 形狀問題不該算「工作本身有問題」。
     # ⚠️ `grill.open_questions`／`grill.assumptions_unresolved`／
-    # `grill.cover_unknown`／`grill.target_not_covered` **不在這裡**——
-    # 那幾個是**工作本身**的問題（還沒問完、假設沒解、訪談沒涵蓋該涵蓋的）
-    # → 重交不會自己好 → 算**內容類**。
+    # `grill.target_not_covered` **不在這裡**——
+    # 那幾個**連退件都不退了**（2026-12-29 使用者指示：
+    # 訪談結束由 PLANNER 判斷 → 引擎不准用未決項去擋結束），
+    # → 分類對它們已無實質影響（見 `GRILL_NON_BLOCKING_GAPS`）。
     "grill.shape_invalid", "grill.no_questions", "grill.question_unanswered",
 })
 
@@ -687,18 +692,23 @@ GAP_HINTS: Dict[str, str] = {
         "有題目**沒有使用者的回答**——每一題都要記下使用者的**原話**"
         "（沒回答的題不算問過；使用者只回「同意」就照寫「同意」）。"),
     GAP_GRILL_OPEN_QUESTIONS: (
-        "還有**沒問完**的點（`open` 非空）——先回去問完再收工；"
-        "真的沒有未問項時才寫空陣列。"),
+        "還有**沒問完**的點（`open` 非空）——**不擋你收尾**"
+        "（訪談結束由 PLANNER 判斷），但**人會在確認之前看到你寫的東西**"
+        "→ 誠實寫出來，不要藏。"),
     GAP_GRILL_ASSUMPTIONS_UNRESOLVED: (
         "還有**你當成真的、但使用者沒講過的假設**（`assumptions` 非空）"
-        "——必須去問使用者，或已寫進需求正文，否則不准收尾。"),
+        "——**不擋你收尾**，但**人會在確認之前看到**"
+        "→ 誠實寫出來，不要藏。"),
     GAP_GRILL_COVER_UNKNOWN: (
         "`covers` 裡有不存在的需求 id——**只列真的存在的需求**"
-        "（先 `fbflow_read(target_kind=\"requirement\")` 或看正本確認 id）。"),
+        "（先 `fbflow_read(target_kind=\"requirement\")` 或看正本確認 id）。"
+        "（這一條是**資料寫錯**，會擋。）"),
     GAP_GRILL_TARGET_NOT_COVERED: (
         "這一棒被派去訪談的需求**沒有出現在 `covers` 裡**——"
-        "你既然問了它，就把它的 id 放進 `covers`；"
-        "這一場訪談可以涵蓋**多條**需求（一次問完，不要拆成很多場）。"),
+        "**不擋你收尾**，但那一條需求還是「未確認且未訪談」"
+        "→ 下一趟會再被派一棒訪談。"
+        "（你既然問了它，就把它的 id 放進 `covers`；"
+        "這一場訪談可以涵蓋**多條**需求，不要拆成很多場。）"),
     GAP_CHECK_REQUIREMENT_UNKNOWN: "這條 check 指到的需求不存在；每條 check 必須指向一條已確認需求。",
     GAP_SOLUTIONS_COUNT: "solutions 至少要 2 案。",
     "solution.priority_invalid": "請交最快達到驗收（fastest）與限制內整體最佳（best）各一案。",
@@ -1339,17 +1349,16 @@ INTERVIEW_CONTRACT = {"standard": INTERVIEW_STANDARD, "example": INTERVIEW_EXAMP
 def answer_echoes_recommendation(question: Dict[str, Any]) -> bool:
     """**這一題的使用者回答是不是只是把你的建議照抄一遍**（純函式）。
 
-    **為什麼要看這個**（2026-12-29 DEC-062 補充指示）：
+    **這是「上限資訊的可見化」**（2026-12-29 使用者指示）：
     `answer` 跟 `recommendation` 去掉空白後一模一樣 → 高度懷疑
     「使用者根本沒回話，只是照著建議按了同意」。
 
-    **這是「留痕」，不是「阻擋」**：使用者**可能**真的就是同意
-    （那他就該照原話寫「同意」）→ 引擎不能自己擋。
+    **引擎不拿它做通過／不通過的判斷**——它只是把這條線索**交給人看**。
+    使用者**可能**真的就是同意（那他就該照原話寫「同意」）→ 引擎不能自己擋。
     → 引擎只把這種題目記進 journal（`grill.answer_echoes_recommendation`），
     讓**人**在確認之前看得到、自己去判斷。
 
-    **引擎沒有智能**：它分不出「使用者真的同意」跟「使用者根本沒回話」，
-    它只能指出「這兩段字一樣」。**對不對由人判斷。**
+    **引擎管下限，模型管上限**：這裡沒有「答案要多少字才算合格」之類的門檻。
     """
     if not isinstance(question, dict):
         return False
@@ -1408,6 +1417,65 @@ def interview_covers(interview: Any) -> List[str]:
             if isinstance(item, str) and item.strip()]
 
 
+#: **訪談的「判斷型」缺口**：**不阻擋收尾**（2026-12-29 使用者指示）。
+#:
+#: **為什麼不阻擋**：使用者指示「**GRILL ME 階段由 PLANNER 決定是否結束**」。
+#: 結束時機（能不能收尾、要不要進下一關）**由 PLANNER 決定**（他交件就是結束）
+#: → **引擎不准用「還有未決項」去擋結束**：
+#: 那是引擎在替 PLANNER 判斷「夠不夠」，與「引擎沒有智能」直接衝突。
+#:
+#: **那怎麼處理**：**留痕**——寫進 journal（`grill.unresolved_declared`）
+#: 與訪談紀錄本身 → **人在確認之前看得到**（「夠不夠」「對不對」由人判斷）。
+#: 這是「**上限資訊的可見化**」，不是引擎在做通過／不通過的判斷。
+#:
+#: **保留阻擋的**是**資料錯誤**（形狀不對、id 不存在）——那不是判斷，
+#: 是「資料有沒有錯」（**下限**）。
+GRILL_NON_BLOCKING_GAPS = frozenset({
+    GAP_GRILL_OPEN_QUESTIONS,
+    GAP_GRILL_ASSUMPTIONS_UNRESOLVED,
+    GAP_GRILL_TARGET_NOT_COVERED,
+})
+
+
+def blocking_interview_gaps(gaps: List[str]) -> List[str]:
+    """把訪談缺口分成「**會擋收尾的**」與「只留痕的」。
+
+    **會擋的**＝形狀不對、id 不存在（資料錯誤）；
+    **只留痕的**＝還有未決項／沒被涵蓋（那是 PLANNER 與人的判斷）。
+    """
+    return [gap for gap in gaps if gap not in GRILL_NON_BLOCKING_GAPS]
+
+
+def interview_unresolved(interview: Any) -> List[Dict[str, Any]]:
+    """訪談紀錄裡**還沒解決的點**（`open` 與 `assumptions`）→ 逐輪列出。
+
+    **這是「上限資訊的可見化」**（2026-12-29 使用者指示）：
+    引擎**不拿它擋收尾**（結束時機由 PLANNER 判斷，引擎管下限、模型管上限），
+    它只把「還沒解決什麼」**交給人看** → 人在確認之前自己判斷「夠不夠」。
+    """
+    items: List[Dict[str, Any]] = []
+    if not isinstance(interview, dict):
+        return items
+    rounds = interview.get("rounds")
+    if not isinstance(rounds, list):
+        return items
+    for index, raw_round in enumerate(rounds):
+        if not isinstance(raw_round, dict):
+            continue
+        open_items = raw_round.get("open")
+        assumptions = raw_round.get("assumptions")
+        open_list = ([str(item) for item in open_items]
+                     if isinstance(open_items, list) else [])
+        assumption_list = ([str(item) for item in assumptions]
+                           if isinstance(assumptions, list) else [])
+        if not open_list and not assumption_list:
+            continue
+        items.append({"round": "rounds[%d]" % index,
+                      "open": open_list,
+                      "assumptions": assumption_list})
+    return items
+
+
 #: 摘要裡每題最多帶多少字（2026-12-29 補充指示：前 80 字）。
 INTERVIEW_SUMMARY_LIMIT = 80
 
@@ -1421,12 +1489,27 @@ def interview_summary(interview: Any,
     只給一整份 JSON 原文不夠（人得自己從裡面找）→ 給一份
     「問了幾題 ＋ 每題的問題與回答前 80 字」。
 
+    **還有未決項／假設 → 也要列出來**（2026-12-29 使用者指示）：
+    訪談可以帶著未決項結束（**結束由 PLANNER 判斷**），
+    但**人要在確認之前看得到**它到底還沒解決什麼。
+
     **這不是判斷**：摘要只負責「讓人看得到」，
     「這場訪談對不對、夠不夠」仍然是**人**（與 PLANNER）的事。
     """
-    summary: Dict[str, Any] = {"rounds": 0, "questions": 0, "items": [],
-                               "covers": interview_covers(interview),
-                               "truncated": False}
+    unresolved = interview_unresolved(interview)
+    summary: Dict[str, Any] = {
+        "rounds": 0, "questions": 0, "items": [],
+        "covers": interview_covers(interview),
+        # **還沒解決的點**（人看得到 → 人自己判斷「夠不夠」）
+        "unresolved": {
+            "count": sum(len(item["open"]) + len(item["assumptions"])
+                         for item in unresolved),
+            "open": sum(len(item["open"]) for item in unresolved),
+            "assumptions": sum(len(item["assumptions"]) for item in unresolved),
+            "items": unresolved,
+        },
+        "truncated": False,
+    }
     if not isinstance(interview, dict):
         return summary
     rounds = interview.get("rounds")
@@ -1492,8 +1575,10 @@ def check_interview(value: Any) -> Tuple[List[str], List[Dict[str, str]]]:
     - `covers` **必填**（陣列；**可以空**——那是專案層級的第一次訪談）。
     - `rounds` 非空陣列；每輪 `questions` 非空陣列。
     - 每題要有 `question` 與**非空 `answer`**（`recommendation` 選填）。
-    - 每輪 `open` 與 `assumptions` 必須是陣列，且**必須為空**
-      （還有沒問完的、或把使用者沒講過的假設當成結論 → 不准收尾）。
+    - 每輪 `open` 與 `assumptions` 必須是陣列；**非空不阻擋收尾**
+      （結束時機由 PLANNER 判斷，2026-12-29 使用者指示）
+      → 只**留痕**（journal ＋ 訪談紀錄）→ 人在確認之前看得到。
+      見 `GRILL_NON_BLOCKING_GAPS`。
     """
     gaps: List[str] = []
     details: List[Dict[str, str]] = []
@@ -1566,7 +1651,8 @@ def check_interview(value: Any) -> Tuple[List[str], List[Dict[str, str]]]:
                 % _typename(open_items))
         elif open_items:
             add(GAP_GRILL_OPEN_QUESTIONS, "%s.open" % label,
-                "還沒問完：%s——先回去問完再收工。" % "、".join(
+                "還沒問完：%s——**不擋你收尾**（訪談結束由你判斷），"
+                "但**人會在確認之前看到你寫的東西**。" % "、".join(
                     str(item) for item in open_items))
         assumptions = raw_round.get("assumptions")
         if not isinstance(assumptions, list):
@@ -1576,7 +1662,8 @@ def check_interview(value: Any) -> Tuple[List[str], List[Dict[str, str]]]:
         elif assumptions:
             add(GAP_GRILL_ASSUMPTIONS_UNRESOLVED, "%s.assumptions" % label,
                 "還有你當成真的、但使用者沒講過的假設：%s"
-                "——必須去問使用者，或已寫進需求正文。" % "、".join(
+                "——**不擋你收尾**（訪談結束由你判斷），"
+                "但**人會在確認之前看到**。" % "、".join(
                     str(item) for item in assumptions))
     return gaps, details
 
