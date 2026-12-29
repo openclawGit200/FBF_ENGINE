@@ -4682,6 +4682,148 @@ decompose 棒**進行中**才確認的需求 → 守衛「進行中不插關」�
   （拆單收不掉 → decompose task 一直開著 → 「進行中不插關」擋住這一關 → 死）。
 - 迴歸測試：`TestDesignNotesCoversLateRequirements`（2 項）。
 
+---
+
+## DEC-062 — 讓 GRILL ME 真的跑起來：訪談要有交件，引擎只守程序完整性（2026-12-29）
+
+**狀態**　ACTIVE（已實作、已測試、已提交；**live 尚未載入新碼、尚未跑過一次真實訪談**）
+**來源**　使用者指示（2026-12-29），三段：
+
+1. 「既有測試裡有 4 處假設 但是這四個假設 都只問一個問題 這是 grill me 的設計
+   還是我沒有充分發揮 grill me 的功能」
+2. 裁示：選「**給訪談交件＋守衛**」
+3. 追加指示：「**GRILL ME 夠不夠 引擎無法判斷　引擎沒有智能　只有 PLANNER 才能判斷**」
+4. 追加指示：「**GRILL ME 階段由 PLANNER 決定是否結束　結束之後　才接我剛剛加的新關卡**」
+
+### 一、病根：GRILL ME 從來沒有跑過
+
+live 正本唯讀查證（2026-12-29，NEXTFLOW-MVP）：
+
+| 事實 | 證據 |
+|---|---|
+| `tasks` 中 stage=`grill` → **0 列** | 查詢結果 |
+| `submissions` 中含 grill → **0 筆**（126 筆全是工作流階段） | 同上 |
+| `journal` 57 種 op **沒有任何一筆含 grill** | 只有 7 筆 `requirement.confirm`（detail 是空字串） |
+| 流程從「需求已確認」直接跳到 decompose | `decompose.dispatch` 2026-12-24 08:41／`decompose.close` 08:47 |
+| 那 7 條需求**不是問出來的** | 原文帶「（2026-12-24 裁示：…）」、全文帶「本條仍為草稿，待使用者以 CLI 確認後才能開工單。」 |
+| 正本裡**沒有任何訪談痕跡** | 七張表（requirements／tasks／journal／submissions／counters／handoffs／work_instructions）沒有任何 question／asked／qa 欄位；`counters` 也沒有相關 key |
+
+**兩條結構性原因**（不只是「忘了跑」）：
+
+1. **派工守衛寫反了**：原本是「**沒有已確認需求**才派 grill」
+   → 使用者自己先寫好需求 → GRILL ME **永遠不會發生**。
+2. **grill 棒沒有交件**（原提示詞明寫「這一棒**沒有 payload 要交**」）
+   → 問了什麼、答了什麼，正本裡零痕跡 → 引擎無從判斷訪談有沒有發生、有多深。
+
+**連帶的後果**：DEC-061 新增的「設計決策回報」關卡，其素材來源寫的是「**剛剛 grill me 的過程**」
+→ 訪談從未發生 → **那一關在 live 上沒有素材可報**（見 DEC-061 第七節）。
+
+### 二、原始設計 vs FBF 現況
+
+原始 GRILL ME（Matt Pocock 的 `grilling` skill）原文：
+
+- 一輪問**整個 frontier**："Ask the whole frontier in one round: number each question and
+  give your recommended answer."
+- **多輪**推進："Work the tree in rounds."
+- 結束條件 **frontier 空**："The session is done when the frontier is empty: every branch of the
+  design tree visited, every fact looked up, nothing left silently assumed."
+- **事實自己查不問人**："Finding facts is your job, never the user's."
+
+FBF 引擎把它寫窄成「**一次只問一題**」（`prompts.py` 三處：角色通則、`METHOD_NOTES[STAGE_GRILL]`、
+grill 提示詞第 3 步）——**這是 FBF 自己改窄的，不是原設計如此**。
+
+### 三、裁決
+
+1. **訪談要有交件**（新 MCP 工具 `fbflow_grill_notes_complete`，限 PLANNER）。
+   訪談紀錄存 `requirements.interview`（JSON），形狀見 `workflow.INTERVIEW_CONTRACT`：
+   - `covers`（**必填**）＝ 這一場訪談決定了哪幾條需求 → **可以涵蓋多條**
+     （使用者自己寫 7 條需求時是**一次**訪談，不是 7 棒）；
+   - `rounds[].questions[].{id, question, recommendation, answer}`；
+   - `rounds[].open`（還沒問完的）、`rounds[].assumptions`（使用者沒講過的假設）。
+2. **派工守衛改掉**：不再是「有已確認需求 → 不派」，改成
+   「有未確認且**未訪談**的需求 → 派」＋「專案還沒做過任何訪談 → 派專案層級那一棒」
+   （否則專案剛啟動 → GRILL 永不派出 → 訪談無從發生 → 死鎖）。
+3. **需求確認要有訪談依據**：`requirement confirm` 沒有訪談紀錄 → 拒絕（`grill.interview_missing`）；
+   CLI 新增 `--interview-file`（人自己寫的訪談紀錄也算數——CLI 是人的通道，本來就是人的權力）。
+   既有**已確認**的需求**不追溯**（同 DEC-058「新規則只對新宣告生效」）。
+4. **訪談結束由 PLANNER 決定**：他交件就是結束。
+   **引擎不准用「還有未決項」擋他收尾**——那是引擎在替 PLANNER 判斷「夠不夠」。
+   `open`／`assumptions`／`target_not_covered` 改成**留痕不阻擋**（寫 journal、人看得到）。
+5. **訪談結束就接 DEC-061 那一關**（不等人 confirm）：
+   `GRILL ME 訪談（PLANNER 判定結束）→ 設計決策回報（交給人看）→ 人 confirm 需求 → 拆單開工`。
+6. **分工寫死在規則裡**（使用者 2026-12-29 追加指示）：
+
+   > **引擎管下限，模型管上限。**
+   > 下限＝「**有沒有真的做 GRILL ME**」；上限＝「**GRILL ME 能做得多好、多深入、多徹底**」。
+
+   | 誰 | 管什麼 | 怎麼落地 |
+   |---|---|---|
+   | 引擎（純程式，**沒有智能**） | **下限**：有沒有真的做 GRILL ME——訪談有沒有交、形狀對不對、答案是不是空白、需求有沒有訪談依據才能被確認、關卡順序對不對 | 形狀守衛＋缺口代碼（**只擋資料錯誤**） |
+   | PLANNER（有智能） | **上限**：問多深、追到哪裡、什麼算徹底、假設清不清理得掉 | 提示詞＋交件內容（**引擎不替它判斷**） |
+   | 人 | **對不對**：問的這些是不是我要的；**使用者的回答深度也決定訪談能到多深** | confirm 之前看得到訪談紀錄、逐字核對 |
+
+   → **「夠不夠」引擎驗不了**。形狀守衛只證明「有把判斷寫下來」，**不證明「判斷是對的」**
+   （與 DEC-059／060 同一條教訓：形狀可驗，事實不可驗）。
+   → **實作禁令**：不得有任何「數量門檻」（至少 N 題／每題字數下限／至少 M 輪）
+   ——那會變成引擎在管上限。未決項與「答案跟建議一字不差」這類線索**只留痕給人看**，
+   引擎不拿它做通過／不通過的判斷。
+7. **把人的判斷放回流程**：訪談紀錄要人看得到（`fbflow_read`／`fbflow_status`／
+   CLI confirm 的 `interview_summary`／新唯讀 CLI `fbf.py requirement interview --id R-001`）；
+   提示詞要求 PLANNER 交件後把**題目＋使用者原話**摘要寫給使用者看。
+8. **不誠實訊號只留痕、不阻擋**：`answer` 與 `recommendation` 去除空白後完全相同
+   → journal 記 `grill.answer_echoes_recommendation`，人在 confirm 前看得到
+   （使用者可能真的就是同意 → 不阻擋）。
+9. **退件預算機制第一次用在 task-only 階段**：原本只有工單／ISSUE 階段有預算
+   → 這裡用**同一張表、同一個常數、同一個分類函式**（沒有另做一套）。
+   `works.awaiting_human` 對 task 級不適用 → 訪談棒用 journal 留痕、引擎停止重派。
+
+### 四、缺口代碼與分類（DEC-060 的三分類）
+
+| 代碼 | 什麼時候用 | 類別 | 阻擋？ |
+|---|---|---|---|
+| `grill.interview_missing` | 需求沒有訪談交件（confirm 硬門檻） | —（CLI 拒絕） | 是 |
+| `grill.shape_invalid` | 訪談紀錄形狀不對 | 格式類 | 是 |
+| `grill.no_questions` | 一題都沒有 | 格式類 | 是 |
+| `grill.question_unanswered` | 有題目但 `answer` 空 | 格式類 | 是 |
+| `grill.cover_unknown` | `covers` 裡有不存在的需求 id | 內容類 | 是 |
+| `grill.open_questions` | 還有沒問完的題 | 內容類 | **否**（留痕） |
+| `grill.assumptions_unresolved` | 有使用者沒講過的假設 | 內容類 | **否**（留痕） |
+| `grill.target_not_covered` | 這棒有目標需求但 `covers` 沒涵蓋它 | 內容類 | **否**（留痕；那條需求下一趟會被再派） |
+
+**分類的理由**（第 7 輪實作時由本機 chat 提出、主 session 追認）：
+形狀沒填對 → 照契約改一次就能過 → **不該燒掉「停等人」的預算**
+（否則打錯一次欄位就卡 12 小時，那正是 DEC-060 要修的病）。
+
+### 五、驗證
+
+| 輪次 | 做了什麼 | 全套結果 |
+|---|---|---|
+| 第 7 輪 | 訪談交件＋程序完整性守衛＋訪談可涵蓋多條需求（`covers`） | **1078 passed ＋ 16 subtests**（基線 1033 ＋ 45） |
+| 第 8 輪 | `covers` 機制收尾、spec 訪談契約 | **1099 passed ＋ 16 subtests**（＋66 項新測試） |
+| 第 9 輪 | 訪談結束由 PLANNER 決定、訪談結束就接設計決策回報、三段→四段、上下限措辭 | **1121 passed ＋ 16 subtests**（＋22 項） |
+
+- 新增 `tests/test_grill_interview.py`（**88 項**）。
+- 每輪都另外做**不走新測試的端到端煙霧測試**（真的跑引擎）：
+  tick → 派 grill 棒 → 訪談交件（**帶未決項**也照收，journal 出現 `grill.unresolved_declared`）
+  → **下一趟 tick 派 design_notes**（需求還沒被確認）→ design_notes 交件 → **還沒人確認 → 不派拆單**
+  → 人確認需求 → 才派拆單。
+- **live 保護有測試**：既有專案（已確認 ＋ 有工單 ＋ 無訪談紀錄）→ 三個來源都不命中 → 不會被派 design_notes。
+- **「引擎沒有數量門檻」有測試**：一題、答案兩個字 → 照樣通過。
+- commit：`8214e0c`（第 8 輪）＋ 第 9 輪（見下）。**都在本機、未推送**。
+
+### 六、已知沒解決的（誠實記錄）
+
+- **live 還沒載入新碼**，而且 **live 從來沒有跑過一次 GRILL ME**（NEXTFLOW-MVP 至今 0 次）。
+- **還沒真的接上過「訪談 → 設計決策回報 → 人 confirm → 拆單」這一整條**：
+  上面那條端到端是**用測試替身**跑出來的引擎端流程，
+  **沒有真的 PLANNER session 讀過新提示詞、沒有真的使用者看過那份清單、
+  沒有真的 CLI confirm 過**。
+- **上限沒有任何機制能保證**——這是架構本性，不是缺陷：
+  引擎管下限（有沒有真的做），上限（多深入、多徹底）只有智能管得了。
+  引擎能做的只是**把上限的線索露出來給人看**（未決項清單、答案跟建議一字不差的題目）。
+- **「PLANNER 一直不涵蓋被問的那條需求」會反覆被派棒** → 需要重派上限（否則無限迴圈）。
+- 既有 live 的 7 條已確認需求**不追溯** → 它們永遠沒有訪談紀錄。
+
 ### 五、驗證（四輪，每輪都跑同一套可重跑的檢查）
 
 新增 `tests/test_design_notes_stage.py`（**20 項**）。

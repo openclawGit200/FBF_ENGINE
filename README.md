@@ -203,11 +203,11 @@ AI 代理怎麼排隊、怎麼交件、怎麼驗收、怎麼在有人跑錯時�
 ### 1.3 它長什麼樣
 
 ```
-需求（人確認）
-   │
-   ├─ GRILL ME ──→ PLANNER 草擬規格、追問缺口、檢查規格、請你確認
+GRILL ME（訪談：PLANNER 一輪問一組 → 交出訪談紀錄）
    │
    ├─ 設計決策回報 → PLANNER 交出「你提示詞裡沒提到的品味與設計決策」＋考慮過的其他選項
+   │
+需求（人確認）  ← 你看過訪談紀錄與那份清單之後再點頭
    │
    ├─ DECOMPOSE ─→ PLANNER 三句話原則拆成一張張工單
    │
@@ -239,7 +239,7 @@ fbflow_project_join
 它會建正本、建席位、寫設定，並**把這個 session 綁到該專案**——
 之後同一個 session 的其他工具立刻能用，不用重開連線。
 
-### 段 2：GRILL ME（需求釐清）
+### 段 2：GRILL ME（需求訪談）
 
 在目標專案開啟三個已載入 MCP 設定的工作階段，各自呼叫 `fbflow_register`。角色與簡稱分別填 PLANNER／P1、THINKER／T1、WORKER／W1。
 
@@ -250,26 +250,30 @@ python fbf.py engine tick --once --project <專案路徑>
 引擎會派 `grill` 棒給 PLANNER。它先讀專案文件，再依 Spec Kit 的
 `specify`、`clarify`、`checklist` 草擬規格、追問會影響結果的缺口、檢查需求是否清楚且可驗證。
 引擎列出目標專案根目錄現有的常用文件，由 PLANNER 依內建步驟完成訪談。
-最後 PLANNER **用自己的話複述**，問你是否同意。此時**禁止建工單**。
+最後 PLANNER **用自己的話複述**。此時**禁止建工單**。
+
+訪談是**多輪**的：PLANNER **一次問一組**（把現在能問的問題一次列出來、編號、每題附上
+它的建議答案），等你回答後再問下一輪；**查得到的事實它自己查**，不拿來問你。
+**訪談結束由 PLANNER 判斷**（沒有未決的問題了才收工）。
+
+訪談結束時它會**交出訪談紀錄**：問過哪些題、每題它的建議與**你的原話**、
+這一場涵蓋了哪些需求。紀錄會留在正本裡，你隨時可以看全文：
+
+```bash
+python fbf.py requirement interview --project <專案路徑> --id R-001
+```
+
+**沒有訪談紀錄的需求不能被確認**（引擎會擋下來）——「問過什麼」要在正本裡查得到，
+不能只存在被壓縮掉的對話裡。
 
 GRILL 階段還必須問清楚一件容易被忽略的事：**這需求要驗到哪一層**——
 邏輯（mock 可驗）／鏈路（上下游真的動，必須真打）／產出（真產出＋人工看）。
 PLANNER 把層級寫進 `fbflow_requirement_draft` 的 `validation_layers`，**隨需求凍結**；
 只宣告邏輯層卻寫了鏈路條款，引擎會直接擋下來重訪談（見 §4.14）。
 
-### 段 3：確認需求，然後看設計決策回報
+### 段 3：設計決策回報（訪談結束就接）
 
-需求草稿有版本號（PLANNER 每改一次草稿，版本 +1）。
-你按下「同意」＝**確認你看到的那一版**：
-
-```bash
-python fbf.py requirement confirm --project <專案路徑> \
-    --id R-001 --version 1 --confirmed-by <你的名>
-```
-
-版本對不上就拒絕，不讓你確認到舊版內容。
-
-確認之後、拆單之前，引擎會派一棒給 PLANNER，要它把
+訪談結束後、**不等你確認需求**，引擎就派一棒給 PLANNER，要它把
 **「自己想到、但你的提示詞裡沒提到的品味與設計決策」**交給你看，
 每一項還要附上**它考慮過但沒選的選項**。
 
@@ -280,7 +284,17 @@ python fbf.py requirement confirm --project <專案路徑> \
 沒有符合條件的，它會明講「沒有」——這一關不建工單、也不擋住任何人，
 清單會留在正本（journal）裡。
 
-### 段 4：生成工單、開始流水線
+### 段 4：你確認需求，然後生成工單、開始流水線
+
+需求草稿有版本號（PLANNER 每改一次草稿，版本 +1）。
+你按下「同意」＝**確認你看到的那一版**：
+
+```bash
+python fbf.py requirement confirm --project <專案路徑> \
+    --id R-001 --version 1 --confirmed-by <你的名>
+```
+
+版本對不上就拒絕，不讓你確認到舊版內容。
 
 需求確認之後 → 引擎派 `decompose` 棒給 PLANNER →
 三句話原則拆單 → PLANNER 呼叫 `fbflow_decompose_complete` 交件，引擎核對
@@ -321,7 +335,7 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 
 ## 3. 完整技能清單
 
-### 3.1 MCP 工具（18 個）
+### 3.1 MCP 工具（19 個）
 
 > **session 用 MCP 工具，不要用 CLI。** CLI 是人類控制面。
 
@@ -333,6 +347,7 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 | `fbflow_read` | 任何人 | `target_kind`, `target_id` | 讀正本快照：`work`／`issue`／`requirement`／`milestone`／`instruction` |
 | `fbflow_status` | 任何人 | — | 整體現況：待辦工單、席位、待人裁決、健康巡檢、收合紀錄與收合方式、已取代工單 |
 | `fbflow_requirement_draft` | PLANNER | `text`, `criterion`, `validation_layers` | **需求草稿**：儲存／更新待人確認的規格（帶版本號）＋宣告這需求要驗到哪一層 |
+| `fbflow_grill_notes_complete` | PLANNER | `task_id`, `interview` | **交出訪談紀錄**——問過哪些題、每題你的建議與使用者的原話、這一場涵蓋哪些需求；**訪談結束由 PLANNER 判斷**，交件後需求才可以被確認 |
 | `fbflow_decompose_complete` | PLANNER | `task_id` | **拆單完成交件**——引擎核對每一條已確認需求都有工單才放行 |
 | `fbflow_design_notes_complete` | PLANNER | `task_id`, `notes` | **交出設計決策回報**——把「你提示詞裡沒提到的品味與設計決策」清單交回來（引擎存進 journal；空白不收） |
 | `fbflow_work_create` | PLANNER | `title`, `requirement_id`, `content`, `validation_layers` | 建立一張工單（`backlog` 狀態）＋宣告本單驗哪幾層 |
@@ -601,7 +616,7 @@ backlog → design → acceptance_design → build → verify → adjudicate
 
 | 關卡 | 做什麼 | 交什麼 | 會被什麼擋 |
 |---|---|---|---|
-| **GRILL** | 讀專案文件；一次只問一題、每題附上自己的猜測；**用自己的話**複述任務／範圍／目標／預期產出；**問清楚這需求要驗到哪一層**（邏輯／鏈路／產出）；問你同不同意 | 需求草稿（`fbflow_requirement_draft`：文字＋完成條件＋`validation_layers`）＋問題（**不建工單**） | 未經人確認需求就建工單 → `requirement.unconfirmed`；鏈路字樣卻只宣告邏輯層 → `layer.conflict`；沒宣告層級 → `layer.missing` |
+| **GRILL** | 讀專案文件；**一輪問一組**（frontier）：把現在能問的問題一次列出來、編號、每題附你的建議答案，等你回答後再問下一輪；**事實自己查**、不要問人；**訪談結束由 PLANNER 判斷**（frontier 空了才收工）；**用自己的話**複述任務／範圍／目標／預期產出；**問清楚這需求要驗到哪一層**（邏輯／鏈路／產出）；問你同不同意 | 需求草稿（`fbflow_requirement_draft`：文字＋完成條件＋`validation_layers`）＋**訪談紀錄**（`fbflow_grill_notes_complete`：問過哪些題、每題你的建議與使用者的原話、這一場涵蓋哪些需求——**訪談結束才會有交件，沒有交件的需求不能被確認**） | 未經人確認需求就建工單 → `requirement.unconfirmed`；鏈路字樣卻只宣告邏輯層 → `layer.conflict`；沒宣告層級 → `layer.missing`；**沒有訪談紀錄就確認需求** → `grill.interview_missing`；訪談紀錄形狀不對 → `grill.shape_invalid` |
 | **設計決策回報** | 把**訪談過程與文件裡看到、但你提示詞裡沒提到的品味與設計決策**列出來，每項附上**考慮過但沒選的選項**與取捨；沒有就明講「沒有」，不為交差編造 | 設計決策清單（`fbflow_design_notes_complete`：清單原文，引擎存進 journal） | 沒有待拆單的需求 → 不派；拆單進行中 → 不插這一關；空白清單 → 不收（`ValueError`） |
 | **DECOMPOSE** | 三句話原則拆單；垂直切片；**一張工單＝一條端到端可驗收的路徑**；標題出現「而且」就拆；**逐張宣告本單驗哪幾層**，需求宣告但本單不驗的層要指明歸屬哪張單 | 新工單（`fbflow_work_create`）＋拆單完成交件（`fbflow_decompose_complete`） | 需求未確認 → `requirement.unconfirmed`；層級超出需求 → `layer.not_declared`；層沒歸屬 → `layer.ownership_missing`；需求沒工單負責 → `layer.uncovered` |
 | **acceptance_design** | 為這張單設計**可執行的驗收方式**：每條 check 指向一條已確認需求，寫明 `method`／`scope`／`threshold`／`evidence`／`required`／`execution_kind`／**`layer`**（驗哪一層）；**`evidence` 兩種形狀都收**：字串（要附什麼證據）或指紋物件 `{path, size, sha256}`（物件必須有 `path`）；挑選 THINKER 的哪一案（`selection`）；**靠外部閘門「接受」當證據的 check 必須再加一條對帳條款**；**需要真實資源才能驗的條款（信箱／SMTP 帳號／API 金鑰）宣告成 `execution_kind=manual` ＋ `manual_needs`／`manual_how`**（待人測，開發流程不判定） | `selection`, `checks` | 沒選案 → `selection.missing`；案號不存在 → `selection.unknown_solution`；沒檢查 → `checks.missing`；check 指向未確認需求 → `check.requirement_unknown`；門檻被放寬 → `check.threshold_lowered`；required 被降級 → `check.required_downgraded`；check 沒標層 → `check.layer_missing`；**鏈路層用 mock 取證 → `check.chain_mocked`**；**待人測條款沒說明要備什麼真實資源 → `check.manual_needs_missing`** |
@@ -1372,7 +1387,7 @@ OpenCode 的核心流程（派工、交件、回執、compact）可用。
 ```
 fbf.py                      人類控制面 CLI
 fbf_engine/
-  mcp_server.py             MCP 介面層（18 個工具）
+  mcp_server.py             MCP 介面層（19 個工具）
   compact.py                上下文收合：偵測「上一次 compact」＋提醒提示詞＋收合方式（只有 compact）
   hostact.py                宿主活動判型：在等模型／在跑工具／剛壓縮／真的沒動靜＋喚醒失敗十種成因
   project.py                專案加入：建正本／席位／設定檔 ＋ session→專案綁定
@@ -1497,6 +1512,7 @@ python -m unittest tests.test_package_hygiene -v
 | 12-24 | **辦公室的網址從 MCP 就答得出來**：辦公室是 `fbf.py office` 起的另一個行程，網址只有它知道 → session 從 MCP 看不到 → 人問「辦公室在哪」時 PLANNER 答不出來（規則正本裡也沒寫）。現在辦公室啟動時把位址登記到執行期狀態檔，`fbflow_status` 回 `office` 欄位（`running`／`url`），SKILL.md 也多一節教 session 怎麼回人；辦公室被強制中止 → 依 pid 存活判斷，不給人打不開的網址 | §6、SKILL〈人要看「辦公室」時〉 |
 | 12-24 | **安裝目錄守門加強：任何一份引擎副本都不准放專案正本**。原本只認「自己這份」的根目錄 → 同一份引擎的另一個副本（同步過去的路徑）就被當成普通專案目錄，於是留下 1 位元組的殘留 `fbf_engine.db`，並讓 MCP 伺服器把安裝目錄認成專案根（實測兩份副本各留一個） | §9 |
 | 12-29 | **「設計決策回報」關卡**：GRILL ME 之後、拆單之前多一關——PLANNER 要交出「**你提示詞裡沒提到的品味與設計決策**」＋每一項考慮過的其他選項（新增 `fbflow_design_notes_complete`）→ **MCP 工具 17 → 18**（DEC-061） | §2、§3.1、§4 |
+| 12-29 | **讓 GRILL ME 真的跑起來**：訪談要有交件（新增 `fbflow_grill_notes_complete`）→ **MCP 工具 18 → 19**；**需求沒有訪談紀錄就不能被確認**；訪談結束由 PLANNER 判斷、**引擎只守程序完整性**（判不了「夠不夠」）；訪談結束就接「設計決策回報」（DEC-062） | §2、§3.1、§4 |
 
 ---
 
