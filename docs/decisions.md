@@ -4803,7 +4803,7 @@ grill 提示詞第 3 步）——**這是 FBF 自己改窄的，不是原設計�
 | 第 9 輪 | 訪談結束由 PLANNER 決定、訪談結束就接設計決策回報、三段→四段、上下限措辭 | **1121 passed ＋ 16 subtests**（＋22 項） |
 | 第 10 輪 | 「需求反覆不被涵蓋」的重派上限（`GRILL_MAX_DISPATCHES = 3`） | **1127 passed ＋ 16 subtests**（＋6 項） |
 
-- 新增 `tests/test_grill_interview.py`（**88 項**）。
+- 新增 `tests/test_grill_interview.py`（**94 項**）。
 - 每輪都另外做**不走新測試的端到端煙霧測試**（真的跑引擎）：
   tick → 派 grill 棒 → 訪談交件（**帶未決項**也照收，journal 出現 `grill.unresolved_declared`）
   → **下一趟 tick 派 design_notes**（需求還沒被確認）→ design_notes 交件 → **還沒人確認 → 不派拆單**

@@ -346,14 +346,14 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 | `fbflow_request_seat_release` | 任何人 | `role`, `short_name`, `reason` | **請人釋放席位**：只敲門送請求，**不自己釋放**；人點頭後引擎才釋放並保留給你（席位是空的不用呼叫） |
 | `fbflow_read` | 任何人 | `target_kind`, `target_id` | 讀正本快照：`work`／`issue`／`requirement`／`milestone`／`instruction` |
 | `fbflow_status` | 任何人 | — | 整體現況：待辦工單、席位、待人裁決、健康巡檢、收合紀錄與收合方式、已取代工單 |
-| `fbflow_requirement_draft` | PLANNER | `text`, `criterion`, `validation_layers` | **需求草稿**：儲存／更新待人確認的規格（帶版本號）＋宣告這需求要驗到哪一層 |
+| `fbflow_requirement_draft` | PLANNER | `text`, `criterion`, `validation_layers`, `premortem` | **需求草稿**：儲存／更新待人確認的規格（帶版本號）＋宣告這需求要驗到哪一層＋**事前驗尸的三筆死因與對策**（沒倒推過就存不進去） |
 | `fbflow_grill_notes_complete` | PLANNER | `task_id`, `interview` | **交出訪談紀錄**——問過哪些題、每題你的建議與使用者的原話、這一場涵蓋哪些需求；**訪談結束由 PLANNER 判斷**，交件後需求才可以被確認 |
 | `fbflow_decompose_complete` | PLANNER | `task_id` | **拆單完成交件**——引擎核對每一條已確認需求都有工單才放行 |
 | `fbflow_design_notes_complete` | PLANNER | `task_id`, `notes` | **交出設計決策回報**——把「你提示詞裡沒提到的品味與設計決策」清單交回來（引擎存進 journal；空白不收） |
 | `fbflow_work_create` | PLANNER | `title`, `requirement_id`, `content`, `validation_layers` | 建立一張工單（`backlog` 狀態）＋宣告本單驗哪幾層 |
 | `fbflow_work_supersede` | PLANNER | `work_id`, `replacement_work_ids`, `reason`, `session_uuid` | 把已發出的工單標成**已取代**（需求變了 → 開新單） |
 | `fbflow_issue_create` | WORKER / THINKER | `work_id`, `trigger_kind`, `problem`, `location`, `tried`, `impact`, `question`, `completion_criteria` | 發起 ISSUE：目前工單無法往前，或需要 PLANNER 裁決 |
-| `fbflow_milestone_create` | PLANNER | `seq`, `name`, `outcome` | 建立里程碑（分段目標，防長流程偏移） |
+| `fbflow_milestone_create` | PLANNER | `seq`, `name`, `outcome`, `requirement_ids` | 建立里程碑（分段目標，防長流程偏移）；**必須宣告它交付哪條需求**（沒需求 → `milestone.no_requirement`） |
 | `fbflow_report_work` | 任何人 | `task_id`, `work_id`, `expected_version`, `payload`, `message_id`, `session_uuid` | **交件**（不改狀態；狀態由引擎判） |
 | `fbflow_report_issue` | 任何人 | `task_id`, `issue_id`, `expected_version`, `payload`, `message_id`, `session_uuid` | 交 ISSUE 的處理結果 |
 | `fbflow_report_milestone` | PLANNER | `task_id`, `milestone_id`, `expected_version`, `action`, `session_uuid` | 里程碑檢視：`continue`／`add_work`／`await_human` |
@@ -1153,7 +1153,7 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 | **交件內容與證據** | `outputs.missing`、`output.expected_path_missing`、`evidence.missing`、`evidence.hash_mismatch`、`cases_ran.zero`、`result.missing`、`result.status_invalid`、`result.evidence_missing`、`selfcheck.missing`、`done.missing`、`unfinished.invalid`、`handoff.missing` | 沒交產物／產物對不上／**宣稱驗過但一件案例都沒跑**／缺自檢／缺已完成事項／缺交接檔 |
 | **驗收誠信與總判** | `verify.self_conflict`、`verdict.pass`、`verdict.fail`、`verdict.partial` | **驗自己在本工單做的施工**；你說 close 但**程式算出的總判**不是 pass |
 | **結案與重工** | `action.invalid`、`action.missing`、`rework_type.invalid`、`rework_plan.missing`、`rework.limit_reached`、`revision.limit_reached`、`review.diagnosis_invalid`、`review.remedy_invalid`、`review.required`、`review.revise_not_allowed` | 動作不合法；**無限重工**；用無限修訂拖時間；診斷與處置不匹配 |
-| **回執** | `receipt.unverified`、`receipt.message_reused`、`receipt.message_id_missing`、`receipt.query_failed`、`receipt.message_fallback`、`context.query_failed` | 回執查不到；**同一個回執被兩次提交共用**；沒帶 message id；平台暫時查不到（**不用改交件，等下一輪**）；context 查不到 |
+| **回執** | `receipt.unverified`、`receipt.message_reused`、`receipt.message_id_missing`、`receipt.query_failed`、`receipt.message_fallback` | 回執查不到；**同一個回執被兩次提交共用**；沒帶 message id；平台暫時查不到（**不用改交件，等下一輪**） |
 | **流程一致性與上限** | `work.superseded`、`apply.rejected`、`issue.field_missing`、`issue.return_limit` | 已被取代的工單還在交件；套用被拒；ISSUE 連續未結案 |
 
 **退件分三類（2026-12-26 DEC-060）**——因為「表格填錯」不該讓整條工作流停下來等人：
@@ -1432,7 +1432,7 @@ tests/                      自動化測試
 ## 10. 測試
 
 ```bash
-# 全部測試（969 項，57 個檔）
+# 全部測試（1127 項，62 個檔）
 python -m unittest discover -s tests
 
 # Hygiene 守門（禁寫宿主名稱、絕對路徑、舊正本檔名）
@@ -1441,7 +1441,7 @@ python -m unittest tests.test_package_hygiene -v
 
 > 建議使用 Python 3.10 以上。引擎與測試使用標準函式庫。Windows PowerShell 的預設編碼若不是 UTF-8，請先執行 `$env:PYTHONUTF8 = '1'`，讓測試啟動的子程序也使用 UTF-8。
 >
-> 本版驗證結果：**969 項完整測試全過**；hygiene 守門 **8 項全過**。
+> 本版驗證結果：**1127 項完整測試全過**；hygiene 守門 **8 項全過**。
 
 ---
 
