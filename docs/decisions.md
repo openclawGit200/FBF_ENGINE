@@ -4715,3 +4715,69 @@ decompose 棒**進行中**才確認的需求 → 守衛「進行中不插關」�
 - **既有專案不會被要求補報歷史需求**：這是刻意的（PLANNER 拿不到當初的訪談記憶，
   硬報就會編造），但也代表「規則生效前就存在的需求」永遠不會有回報。
 
+### 七、追加查證（2026-12-29）：這一關的前提其實沒成立
+
+> 這一節只記**事實與證據**，不含解法（解法仍在使用者裁決中）。
+> 來源：live 正本唯讀查詢（NEXTFLOW-MVP，`mode=ro`）＋原始設計對照
+> （Matt Pocock 的 `grilling` skill 原文）。
+> **這是追加查證的結果，不是原設計的錯**——但它推翻了 DEC-061 一個隱含前提。
+
+#### A. live 正本裡從來沒有跑過 GRILL ME
+
+| 事實 | 證據 |
+|---|---|
+| `tasks` 中 stage='grill' → **0 列** | live 正本唯讀查詢 |
+| `submissions` 中 stage 含 grill → **0 筆** | 126 筆 submissions 的 stage 分佈全是工作流階段 |
+| `journal` 57 種 op 裡**沒有任何一筆含 grill** | 與需求相關的只有 7 筆 `requirement.confirm`，且 `detail` 是空字串 |
+| 流程**直接從「需求已確認」跳到 decompose** | `decompose.dispatch` 1 筆（2026-12-24 08:41:06）、`decompose.close` 1 筆（08:47:17）；`outbox` 綁 decompose task 有 1 筆、綁 grill task 有 **0** 筆 |
+
+那 7 條需求是**從使用者先前的裁示／規格書待確認清單轉錄**而來的，不是訪談一問一答問出來的：
+原文帶「（2026-12-24 裁示：…）」，且每一條都帶「本條仍為草稿，待使用者以 CLI 確認後才能開工單。」
+（標題裡的「Q-10」「Q-12」是 NEXTFLOW 專案自己的待確認清單編號，不是訪談題號。）
+
+#### B. 引擎沒有「訪談夠不夠」的可檢查概念
+
+- grill 棒「**沒有 payload 要交**」（`prompts.py` 第 628 行明寫）→ 訪談在正本裡**沒有任何痕跡**。
+- `requirements`／`tasks`／`journal`／`submissions`／`counters`／`handoffs`／`work_instructions`
+  七張表**沒有任何** question／asked／qa／turn／round／interview 相關欄位；
+  `counters` 也沒有任何相關 key。
+- 正本裡**沒有留下「問了哪些題」「使用者的回答」**：
+  `journal.detail` 含「答」**0 筆**；`requirements.text` 與 `success_criterion`
+  的問號數**全部為 0**（7 條皆然）。
+- （對照：`handoffs` 68 筆、跨單教訓 `work_instructions` 23 筆裡，含「訪談／grill」者也是 0 筆。）
+
+#### C. 既有測試的 4 處假設
+
+本次改動碰到的 **4 處既有測試**——`tests/test_milestone_not_empty.py`（第 76 行）、
+`tests/test_fbf_engine.py`（第 457、489 行）、`tests/test_workflow_e2e.py`（第 38 行）
+（就是呼叫 `complete_design_notes()` 的那 4 處）——都把整場訪談壓成「需求已確認」。
+→ **GRILL ME 在測試層也從未被真正驗證過**：測到的只有「派了 grill 棒」
+「提示詞帶 GRILL 字樣」「不建工單」這種層級。
+
+#### D. 「一次只問一題」不是 GRILL ME 的原始設計
+
+原始設計（Matt Pocock 的 `grilling` skill 原文，
+<https://github.com/mattpocock/skills/blob/main/skills/productivity/grilling/SKILL.md>）：
+
+| 原設計 | 原文 |
+|---|---|
+| **多輪**推進 | "Work the tree in **rounds**." |
+| **一輪問整個 frontier** | "Ask the whole frontier in one round: number each question and give your recommended answer." |
+| **結束條件是 frontier 空** | "The session is done when the frontier is empty: every branch of the design tree visited, every fact looked up, nothing left silently assumed." |
+| **事實自己查、不問人** | "Finding _facts_ is your job, never the user's." |
+
+FBF 引擎寫的是「**一次只問一題**」——`fbf_engine/prompts.py` 共 **4 處**：
+第 77 行（角色通則）、第 190 行（`STAGE_GRILL` 的 METHOD_NOTES）、
+第 599 行（grill 提示詞）、第 863 行（產能諮詢提示詞）；
+其中與 GRILL ME 直接相關的是前三處。
+→ **這是 FBF 自己把原設計改窄了，不是原設計如此。**
+
+#### E. 這一關的前提因此不成立
+
+- 「設計決策回報」的素材來源寫的是「剛剛 grill me 的過程」→
+  live 從未訪談 → 那一關在 live 上會**沒有素材可報**。
+- 而且引擎的 grill 守衛是「**沒有已確認需求 → 才派 grill**」
+  （`_grill_needed()`：`已確認需求數 == 0` 才回 True；需求一被確認，
+  `_dispatch_grill` 反而會把還開著的 grill task 收掉）
+  → **使用者自己先寫好需求再丟進引擎，GRILL ME 就完全不會發生**。
+
