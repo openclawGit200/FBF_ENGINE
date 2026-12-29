@@ -32,7 +32,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import (claude_command, compact, hostact, hostterm, opencode_command,  # noqa: E501
                paths, platform, project, project_state, prompts, receipts,
@@ -4013,21 +4013,23 @@ class Coordinator:
         附上考慮過的其他選項——那是訪談過程裡才看得到、需求草稿不會記的東西。
 
         **守衛（全部機器可查，不靠提示詞自覺）**：
-        - **沒有待拆單的需求 → 不派**（GRILL 還沒完成，或需求都已經有工單了）。
+        - **沒有「已確認卻還沒被回報過」的需求 → 不派**（GRILL 還沒完成，
+          或每一批都已經回報過了）。
         - 還有 open 的 decompose task → 不派（**別在進行中的流程中間插一關**）。
-        - **這批需求已經回報過 → 不再派**（見 `_design_notes_covered`：
-          判斷綁在需求集合上，不是整個專案一次）。
         - 還有 open 的 design_notes task → 不重派。
         - PLANNER 席位沒空閒 → 等下一輪。
         """
-        pending = self._undecomposed_requirements()
-        if not pending:
+        reported = self._reported_requirements()
+        pending = [rid for rid in self._undecomposed_requirements()
+                   if rid not in reported]
+        skipped = [rid for rid in self._skipped_requirements()
+                   if rid not in reported]
+        targets = pending + [rid for rid in skipped if rid not in pending]
+        if not targets:
             return
         if self.conn.execute(
                 store.SQL_TASK_COUNT_OPEN_BY_STAGE,
                 (workflow.STAGE_DECOMPOSE,)).fetchone()["n"]:
-            return
-        if self._design_notes_covered(pending):
             return
         if self.conn.execute(
                 store.SQL_TASK_COUNT_OPEN_BY_STAGE,
@@ -4047,7 +4049,7 @@ class Coordinator:
                                  assigned["session_id"], "PLANNER", task_id, text)
             store.journal(self.conn, "design_notes.dispatch", task_id,
                           session_id=assigned["session_id"],
-                          detail={"requirements": pending})
+                          detail={"requirements": targets})
         report["dispatched"].append({"design_notes": task_id, "task": task_id})
 
     def _dispatch_decompose(self, report: Dict[str, Any]) -> None:
@@ -4091,7 +4093,9 @@ class Coordinator:
             self._enqueue_outbox(self.conn, task_id, "dispatch",
                                  assigned["session_id"], "PLANNER", task_id, text)
             store.journal(self.conn, "decompose.dispatch", task_id,
-                          session_id=assigned["session_id"])
+                          session_id=assigned["session_id"],
+                          detail={"requirements": pending,
+                                  "confirmed": self._confirmed_requirement_ids()})
         report["dispatched"].append({"decompose": task_id, "task": task_id})
 
     def _undecomposed_requirements(self) -> List[str]:
@@ -4101,18 +4105,14 @@ class Coordinator:
             " (SELECT 1 FROM works w WHERE w.requirement_id=r.id"
             " AND COALESCE(w.superseded_by,'')='') ORDER BY r.id")]
 
-    def _design_notes_covered(self, pending: List[str]) -> bool:
-        """**這批需求**是不是已經回報過設計決策。
+    def _reported_requirements(self) -> Set[str]:
+        """**已經被回報過設計決策**的需求（journal 的 `design_notes.close`）。
 
-        判斷綁在**當前這批未拆單的需求**上，不是「整個專案做過一次」——
-        那樣會讓**既有專案**之後新增需求時卡死：這一關因為「已經有工單」
-        而永遠不會再被派，拆單又被閘住 → 需求永遠拆不了單。
-
-        完成的紀錄放在 journal（`design_notes.close` 的 `requirements` 清單）。
+        判斷綁在**需求**上，不是「整個專案做過一次」——那樣會讓**既有專案**
+        之後新增需求時卡死：這一關因為「已經有工單」而永遠不會再被派、
+        拆單又被閘住 → 需求永遠拆不了單。
         """
-        if not pending:
-            return False
-        want = set(pending)
+        reported: Set[str] = set()
         rows = self.conn.execute(
             "SELECT detail FROM journal WHERE op = 'design_notes.close'"
             " ORDER BY seq DESC").fetchall()
@@ -4121,10 +4121,56 @@ class Coordinator:
                 detail = json.loads(row["detail"] or "{}")
             except (TypeError, ValueError):
                 continue
-            covered = set(detail.get("requirements") or [])
-            if want.issubset(covered):
-                return True
-        return False
+            reported.update(detail.get("requirements") or [])
+        return reported
+
+    def _skipped_requirements(self) -> List[str]:
+        """**被跳過回報**的需求（decompose 進行中才確認的那幾條）。
+
+        那一棒不可能回報它（守衛明講「進行中不插關」），但它照樣被拆成工單
+        → 事後要補報，否則這一關的覆蓋有破口。記在 journal 的 `design_notes.skip`。
+        """
+        skipped: List[str] = []
+        rows = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'design_notes.skip'").fetchall()
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            for rid in detail.get("requirements") or []:
+                if rid not in skipped:
+                    skipped.append(rid)
+        return skipped
+
+    def _confirmed_requirement_ids(self) -> List[str]:
+        """所有已確認、且沒被取代的需求。"""
+        return [row["id"] for row in self.conn.execute(
+            "SELECT id FROM requirements WHERE confirmed_at IS NOT NULL"
+            " AND COALESCE(superseded_by,'')='' ORDER BY id")]
+
+    def _requirements_confirmed_after_dispatch(self, task_id: str) -> List[str]:
+        """**這一棒派工之後才被確認**的需求（＝進行中才來的那些）。
+
+        用**集合差異**判斷，不用時間戳——同一秒內確認的需求會被時間戳漏掉。
+        """
+        row = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'decompose.dispatch' AND target_id = ?"
+            " ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
+        if row is None:
+            return []
+        try:
+            known = set(json.loads(row["detail"] or "{}").get("confirmed") or [])
+        except (TypeError, ValueError):
+            known = set()
+        return [rid for rid in self._confirmed_requirement_ids()
+                if rid not in known]
+
+    def _design_notes_covered(self, pending: List[str]) -> bool:
+        """**這批需求**是不是已經回報過設計決策。"""
+        if not pending:
+            return False
+        return not (set(pending) - self._reported_requirements())
 
     def _design_notes_requirements_of(self, task_id: str) -> List[str]:
         """這一棒處理的是哪幾條需求（派工時記在 journal 的 `requirements`）。
@@ -4461,6 +4507,14 @@ class Coordinator:
             # 驗收 PASS 但上線即壞，8.5 小時白燒）。
             self._guard_layer_coverage()
             self._guard_milestones_have_works()
+            # **這一棒進行中才確認的需求**（2026-12-29 修正）：
+            # 守衛明講「進行中不插關」→ 那一關不會為它跑 → 它照樣被拆成工單，
+            # 卻沒有人回報過它的設計決策。記下來，事後補報（否則覆蓋有破口）。
+            skipped = self._requirements_confirmed_after_dispatch(task_id)
+            if skipped:
+                store.journal(self.conn, "design_notes.skip", task_id,
+                              session_id=session_id,
+                              detail={"requirements": skipped})
             store.mark_task_done(self.conn, task_id)
             store.journal(self.conn, "decompose.close", task_id, session_id=session_id)
 

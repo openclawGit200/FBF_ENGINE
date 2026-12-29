@@ -16,7 +16,8 @@
 3. 這一關完成 → 才派拆單（順序是規則的一部分）。
 4. 清單要**留在正本**（journal）——對話會被壓縮、會被關掉。
 5. **已經在跑的專案不受影響**，**而且不會卡死**：
-   「回報過沒有」的判斷綁在**當前這批未拆單的需求**上，不是整個專案一次。
+   「回報過沒有」的判斷綁在**需求**上，不是整個專案一次。
+6. **覆蓋不能有破口**：decompose 進行中才確認的需求，會被記下來事後補報。
 """
 from __future__ import annotations
 
@@ -215,6 +216,65 @@ class TestDesignNotesRunsAgainForNewBatches(DesignNotesHarness):
             "SELECT COUNT(*) AS n FROM tasks WHERE stage = ?",
             (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]
         self.assertEqual(n, 2, "新的一批需求 → 這一關要再跑一次")
+
+
+class TestDesignNotesCoversLateRequirements(DesignNotesHarness):
+    """**decompose 進行中才確認的需求** → 事後要補報（覆蓋不能有破口）。
+
+    那一棒不可能為它跑這一關（守衛明講「進行中不插關」），但它照樣被拆成工單
+    → 沒有人回報過它的設計決策 → 事後補報（`design_notes.skip` → 補一棒）。
+    """
+
+    def test_進行中來的需求會補報(self):
+        # 第一批：R-001 走完這一關 → 拆單棒派出來
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"], "清單")
+        self.coordinator.tick()
+        dt = self.decompose_task()
+        self.assertIsNotNone(dt)
+        # decompose 進行中：來了 R-002（已確認），PLANNER 照流程把它拆了
+        self._seed_requirement("R-002", confirmed=True)
+        # **R-001 也要被拆**：拆單那一棒的意義就是把這批需求拆成工單，
+        # 而 `complete_decompose` 的嚴格守衛要求「每條已確認需求都有工單」
+        # （這道守衛不動——放寬它會造成真死鎖）。
+        self.coordinator.create_work("第一張單", "R-001", "把東西做出來",
+                                     [{"name": "out.txt"}])
+        self.coordinator.create_work("第二張單", "R-002", "把東西做出來",
+                                     [{"name": "out2.txt"}], "")
+        self.coordinator.complete_decompose(dt["id"], dt["assigned_session"])
+        # 事後要補報 R-002
+        self.coordinator.tick()
+        nt = self.notes_task()
+        self.assertIsNotNone(nt, "進行中來的需求 → 事後要補報這一關")
+        row = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'design_notes.dispatch'"
+            " ORDER BY seq DESC LIMIT 1").fetchone()
+        self.assertIn("R-002", row["detail"], "補的那一棒要針對 R-002")
+
+    def test_補報完就不會再派(self):
+        """補報 → 記錄涵蓋 R-002 → 不再重複派。"""
+        self.coordinator.tick()
+        task = self.notes_task()
+        self.coordinator.complete_design_notes(task["id"], task["assigned_session"], "清單")
+        self.coordinator.tick()
+        dt = self.decompose_task()
+        self._seed_requirement("R-002", confirmed=True)
+        # R-001 也要被拆（`complete_decompose` 的嚴格守衛：每條已確認需求都有工單）
+        self.coordinator.create_work("第一張單", "R-001", "把東西做出來",
+                                     [{"name": "out.txt"}])
+        self.coordinator.create_work("第二張單", "R-002", "把東西做出來",
+                                     [{"name": "out2.txt"}], "")
+        self.coordinator.complete_decompose(dt["id"], dt["assigned_session"])
+        self.coordinator.tick()
+        nt = self.notes_task()
+        self.coordinator.complete_design_notes(nt["id"], nt["assigned_session"], "補報")
+        self.coordinator.tick()
+        self.coordinator.tick()
+        n = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE stage = ? AND status = 'open'",
+            (workflow.STAGE_DESIGN_NOTES,)).fetchone()["n"]
+        self.assertEqual(n, 0, "補報完 → 沒有開著的補報棒")
 
 
 if __name__ == "__main__":
