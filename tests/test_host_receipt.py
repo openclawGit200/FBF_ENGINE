@@ -26,7 +26,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import engine, hostterm, receipts, store  # noqa: E402
+from fbf_engine import engine, hostterm, store  # noqa: E402
 
 TERM = "term_test_thinker"
 TASK = "T-000002"

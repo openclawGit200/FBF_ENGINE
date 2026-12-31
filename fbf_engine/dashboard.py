@@ -219,6 +219,43 @@ def collect_improvements(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+#: **三類建議**（2026-12-31 完整規劃 7.4b）。
+#:
+#: 現況看板只呈現引擎改善 → 技能改善與新技能需求寫進了表卻**沒有人看得到**。
+#: 三類都呈現，每筆顯示編號、輪次、對象、狀態、提出時間。
+IMPROVEMENT_KINDS = (
+    ("engine_improvements", "引擎改善", "target"),
+    ("skill_improvements", "技能改善", "target"),
+    ("new_skill_requests", "新技能需求", "name"),
+)
+
+
+def collect_all_improvements(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """**三類建議**（引擎改善／技能改善／新技能需求）——全部呈現。
+
+    每筆顯示：編號、輪次（`review_id`）、對象、狀態、提出時間。
+    """
+    result: Dict[str, Any] = {}
+    for table, label, subject_column in IMPROVEMENT_KINDS:
+        try:
+            rows = conn.execute(
+                "SELECT id, review_id, %s AS subject, status, created_at FROM %s"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
+                " ORDER BY id DESC LIMIT 50" % (subject_column, table)).fetchall()
+        except sqlite3.DatabaseError:
+            rows = []
+        result[table] = {
+            "kind": label,
+            "items": [{
+                "id": int(row["id"]),
+                "review_id": row["review_id"] or "",
+                "target": row["subject"] or "",
+                "status": row["status"] or "",
+                "created_at": row["created_at"] or "",
+            } for row in rows],
+        }
+    return result
+
+
 def collect_rejections(conn: sqlite3.Connection, limit: int = 50) -> List[Dict[str, Any]]:
     """**退件 LOG**（每一次退件都留的那一筆）。
 
@@ -378,7 +415,17 @@ def collect_state(conn: sqlite3.Connection) -> Dict[str, Any]:
         "project_review": project_review,
         "project_codes": project_codes,
         "improvements": collect_improvements(conn),
+        # **三類建議**（2026-12-31 完整規劃 7.4b）：技能改善與新技能需求
+        # 原本寫進了表卻沒有人看得到 → 一併呈現。
+        "improvements_all": collect_all_improvements(conn),
         "rejections": collect_rejections(conn),
+        # **待人事項**（2025-12-31 完整規劃 5.3a）：看板加一個區塊，
+        # 比照既有等待事項的呈現方式，不改其他區塊。
+        "pending_human": workflow.pending_human_items(conn),
+        # **規則總帳的狀態警告**（2026-12-31 完整規劃 10.3c）：
+        # 豁免到期、退場兩表不一致、棘輪超出基準——**引擎不自動改狀態**，
+        # 警告不清除直到人用指令改狀態。
+        "rule_warnings": workflow.rule_status_warnings(conn),
     }
 
 
@@ -509,6 +556,7 @@ PAGE_HTML = """<!DOCTYPE html>
          border-radius: 5px; padding: 1px 6px; margin-left: 6px; }
   .tag.t-rej { border-color: var(--bad); color: var(--bad); }
   .tag.t-imp { border-color: var(--ok); color: var(--ok); }
+  .tag.t-wait { border-color: var(--warn); color: var(--warn); }
   .panel {
     background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
     padding: 14px 17px; margin-bottom: 14px;
@@ -541,6 +589,14 @@ PAGE_HTML = """<!DOCTYPE html>
     <h2>專案結案檢視 ＋ 引擎改善建議</h2>
     <div id="review"></div>
     <ul class="feed" id="improvements"></ul>
+  </section>
+  <section>
+    <h2>待人事項（待人測／手工準備票／等人裁決）</h2>
+    <ul class="feed" id="pending-human"></ul>
+  </section>
+  <section>
+    <h2>規則總帳警告（豁免到期／退場不一致／棘輪超出基準）</h2>
+    <ul class="feed" id="rule-warnings"></ul>
   </section>
   <section>
     <h2>退件紀錄（每一次退件都留 LOG）</h2>
@@ -698,6 +754,99 @@ PAGE_HTML = """<!DOCTYPE html>
       im.appendChild(li);
     });
 
+    // 待人事項（2025-12-31 完整規劃 5.3a）：三類逐筆列
+    var ph = document.getElementById('pending-human');
+    ph.innerHTML = '';
+    var pending = state.pending_human || {manual_checks: [], input_tickets: [], awaiting: [], unproven: []};
+    var phAny = false;
+    (pending.manual_checks || []).forEach(function (i) {
+      phAny = true;
+      var li = el('li');
+      li.appendChild(el('span', 'f-time', (i.created_at || '').slice(5, 16)));
+      li.appendChild(el('span', 'f-target', i.work_id || ''));
+      li.appendChild(el('span', 'f-field', i.check_id || ''));
+      li.appendChild(el('span', 'tag t-wait', '待人測'));
+      li.appendChild(el('span', 'f-detail', i.manual_needs || ''));
+      if (i.manual_how) li.appendChild(el('span', 'f-std', '怎麼測：' + i.manual_how));
+      if (i.input_ticket_id) {
+        li.appendChild(el('span', 'f-std', '票 ' + i.input_ticket_id +
+          '（' + (i.input_ticket_status || '未標狀態') + '）'));
+      }
+      ph.appendChild(li);
+    });
+    (pending.input_tickets || []).forEach(function (t) {
+      phAny = true;
+      var li = el('li');
+      li.appendChild(el('span', 'f-time', (t.opened_at || '').slice(5, 16)));
+      li.appendChild(el('span', 'f-target', t.ticket_id || ''));
+      li.appendChild(el('span', 'f-field', t.title || ''));
+      li.appendChild(el('span', 'tag t-wait', '手工準備票'));
+      li.appendChild(el('span', 'f-detail', t.question || ''));
+      li.appendChild(el('span', 'f-std', '被 ' + (t.referenced_by || 0) + ' 條條款引用'));
+      ph.appendChild(li);
+    });
+    (pending.awaiting || []).forEach(function (a) {
+      phAny = true;
+      var li = el('li');
+      li.appendChild(el('span', 'f-target', a.id || ''));
+      li.appendChild(el('span', 'f-field', a.title || ''));
+      li.appendChild(el('span', 'tag t-wait', '等人裁決'));
+      li.appendChild(el('span', 'f-detail', a.awaiting_reason || ''));
+      ph.appendChild(li);
+    });
+    // 第四類：未證明（2026-12-31 完整規劃 10.1c）——明說未證明卻結案的單。
+    (pending.unproven || []).forEach(function (u) {
+      phAny = true;
+      var li = el('li');
+      li.appendChild(el('span', 'f-time', (u.closed_at || '').slice(5, 16)));
+      li.appendChild(el('span', 'f-target', u.work_id || ''));
+      li.appendChild(el('span', 'f-field', u.load_bearing_fact || ''));
+      li.appendChild(el('span', 'tag t-wait', '未證明（等級 ' + (u.proof_level || '') + '）'));
+      li.appendChild(el('span', 'f-detail', u.unproven_reason || ''));
+      ph.appendChild(li);
+    });
+    if (!phAny) ph.appendChild(el('li', 'empty', '（目前沒有待人事項）'));
+
+    // 規則總帳警告（2026-12-31 完整規劃 10.3c）：
+    // 豁免到期、退場兩表不一致、棘輪超出基準——**引擎不自動改狀態**。
+    var rw = document.getElementById('rule-warnings');
+    rw.innerHTML = '';
+    var warnings = state.rule_warnings || {expired_waivers: [], retire_mismatch: [], ratchet_overrun: []};
+    var rwAny = false;
+    (warnings.expired_waivers || []).forEach(function (w) {
+      rwAny = true;
+      var li = el('li');
+      li.appendChild(el('span', 'f-target', 'R-' + w.id));
+      li.appendChild(el('span', 'tag t-wait', '豁免到期'));
+      li.appendChild(el('span', 'f-field', w.rule_text || ''));
+      li.appendChild(el('span', 'f-detail', '錯誤類別：' + (w.error_class || '')));
+      li.appendChild(el('span', 'f-std', '到期日 ' + (w.waiver_expires_at || '') +
+        '（批准人 ' + (w.approved_by || '未記') + '）'));
+      rw.appendChild(li);
+    });
+    (warnings.retire_mismatch || []).forEach(function (w) {
+      rwAny = true;
+      var li = el('li');
+      li.appendChild(el('span', 'f-target', 'R-' + w.id));
+      li.appendChild(el('span', 'tag t-rej', '退場不一致'));
+      li.appendChild(el('span', 'f-field', w.enforcer_ref || ''));
+      li.appendChild(el('span', 'f-detail', '總帳：' + (w.rule_status || '') +
+        '／靜態檢查表：' + (w.lint_status || '')));
+      rw.appendChild(li);
+    });
+    (warnings.ratchet_overrun || []).forEach(function (w) {
+      rwAny = true;
+      var li = el('li');
+      li.appendChild(el('span', 'f-target', 'R-' + w.id));
+      li.appendChild(el('span', 'tag t-rej', '棘輪超出基準'));
+      li.appendChild(el('span', 'f-field', w.rule_text || ''));
+      li.appendChild(el('span', 'f-detail', '錯誤類別：' + (w.error_class || '')));
+      li.appendChild(el('span', 'f-std', '違規 ' + (w.violations || 0) +
+        '／基準 ' + (w.baseline_count || 0)));
+      rw.appendChild(li);
+    });
+    if (!rwAny) rw.appendChild(el('li', 'empty', '（目前沒有規則總帳警告）'));
+
     // 退件紀錄
     var rj = document.getElementById('rejections');
     rj.innerHTML = '';
@@ -776,7 +925,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
     # -- routes ------------------------------------------------------
-    def do_GET(self) -> None:  # noqa: N802（名稱是 BaseHTTPRequestHandler 定的）
+    def do_GET(self) -> None:  # noqa: N802  # 理由：名稱是 BaseHTTPRequestHandler 定的
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             self._send(200, PAGE_HTML.encode("utf-8"),
@@ -785,7 +934,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/state":
             try:
                 self._json(self._snapshot())
-            except Exception as exc:  # noqa: BLE001——頁面要看到錯誤而不是空白
+            except Exception as exc:  # noqa: BLE001  # 理由：頁面要看到錯誤而不是空白
                 self._json({"ok": False, "error": str(exc)})
             return
         if path == "/api/stream":
@@ -806,7 +955,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 try:
                     state = self._snapshot()
                     fingerprint = json.dumps(state, ensure_ascii=False, sort_keys=True)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001  # 理由：這輪快照失敗就顯示錯誤指紋，不讓串流整個斷掉
                     fingerprint = json.dumps({"error": str(exc)}, ensure_ascii=False)
                 if fingerprint != last:
                     last = fingerprint

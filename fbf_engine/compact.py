@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 import time
@@ -210,7 +209,7 @@ def opencode_last_compact(endpoint: str, session_id: str,
         return None
     try:
         messages = receipts._session_messages(endpoint, session_id, binary)
-    except Exception:
+    except Exception:  # noqa: BLE001  # 理由：查不到就當查不到：平台查詢失敗不該拖垮偵測
         # **查不到就當查不到**——不要猜，也不要讓偵測失敗拖垮 tick。
         return None
     latest = ""
@@ -234,7 +233,7 @@ def opencode_has_messages(endpoint: str, session_id: str,
         return None
     try:
         messages = receipts._session_messages(endpoint, session_id, binary)
-    except Exception:
+    except Exception:  # noqa: BLE001  # 理由：查不到就當查不到：偵測失敗不該拖垮 tick
         return None
     return bool(messages)
 

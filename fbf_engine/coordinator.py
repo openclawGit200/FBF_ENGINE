@@ -13,11 +13,9 @@
 """
 from __future__ import annotations
 
-import os
 import signal
 import sqlite3
 import threading
-import time
 from typing import Any, Dict, Optional
 
 from . import engine, store
@@ -113,7 +111,7 @@ class Resident:
                 # 熄火反而要人重來一次。
                 self.last_report = {"ok": False,
                                     "error": "專案正本讀不到（磁碟可能未掛載，下一輪再試）：%s" % exc}
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # 理由：正本讀不到就記錯誤：下一輪再試，不讓協調器死掉
                 self.last_report = {"ok": False, "error": str(exc)}
             self._stop.wait(self.interval)
 

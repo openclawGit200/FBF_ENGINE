@@ -19,7 +19,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import mcp_server, office, store  # noqa: E402
+from fbf_engine import mcp_server, office  # noqa: E402
 from tests.test_fbf_engine import Harness  # noqa: E402
 
 

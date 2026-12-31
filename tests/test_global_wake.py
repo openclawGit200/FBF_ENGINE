@@ -164,13 +164,13 @@ class TestGlobalWakeTrigger(GlobalWakeHarness):
         self.make_work()
         self.quiet_all()
         self.touch("ses_worker", 1)          # 剛剛才有動作
-        report = self.wake()
+        self.wake()
         self.assertEqual(self.rows(), [])
 
     def test_no_wake_without_baseline(self):
         """沒有任何活動基準 → 不知道它閒置多久 → 不猜、不喚醒。"""
         self.make_work()
-        report = self.wake()
+        self.wake()
         self.assertEqual(self.rows(), [])
 
     def test_no_wake_when_everything_waits_for_human(self):

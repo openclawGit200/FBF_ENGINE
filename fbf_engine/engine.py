@@ -24,19 +24,21 @@ MCP 只是它的介面（規格第 6 節）。
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import (claude_command, compact, hostact, hostterm, opencode_command,  # noqa: E501
-               paths, platform, project, project_state, prompts, receipts,
-               store, workflow)
+from . import (claude_command, compact, evidence_pack, hostact, hostterm,  # noqa: E501
+               opencode_command, paths, platform, project, project_state, prompts,
+               receipts, store, workflow)
 
 #: outbox 狀態。詞彙沿用既有 INFORM 通道（v1 專案的 `workflow_outbox` 表），
 #: 讓兩套系統對同一件事的描述一致：
@@ -172,6 +174,17 @@ def _dict_list(value: Any) -> List[Dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)]
 
 
+def _string_list(value: Any) -> List[str]:
+    """把證據引用整理成「字串清單」（模型交來的形狀不可信）。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
 def start_new_project(conn: sqlite3.Connection, actor: str = "human",
                       reason: str = "") -> Dict[str, Any]:
     """**專案已結案、又有了新工作 → 開一個新專案（發新的專案代碼）。**
@@ -290,6 +303,16 @@ MAX_STAGE_FORMAT_ROUNDS = 6
 #: **「被涵蓋過就歸零」**：需求一旦被 `covers` 涵蓋（訪談紀錄寫進去了），
 #: 它就不再是待訪談的 → 計數歸零，不會被舊的失敗次數拖累。
 GRILL_MAX_DISPATCHES = 3
+
+#: **設計決策回報棒的重派上限**（規劃 §2.4a）。
+#:
+#: 為什麼要上限：這一關**硬擋拆單**（`_design_notes_covered`）→
+#: 規劃者不交件 → 拆單永遠不派 → 而且沒有任何訊號浮到人面前。
+#: 訪談棒已有完整防線（重派上限 3 次＋卡住進狀態），這一關比照辦理。
+#:
+#: **「被回報過就歸零」**：計數自上次被回報（`design_notes.close`）之後起算，
+#: 回報了就歸零 → 不會被舊的失敗次數拖累。
+DESIGN_NOTES_MAX_DISPATCHES = 3
 
 #: 「設計決策回報」關卡在 GRILL ME 之後、拆單之前；**完成才派拆單**——
 #: 順序是使用者指定的規則，不是順便。
@@ -564,7 +587,7 @@ def owner_session_for(conn: sqlite3.Connection, kind: str, target_id: str,
     column = "work_id" if kind == "work" else "issue_id"
     if role:
         row = conn.execute(
-            "SELECT assigned_session FROM tasks WHERE %s = ? AND assigned_role = ?"
+            "SELECT assigned_session FROM tasks WHERE %s = ? AND assigned_role = ?"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
             " ORDER BY created_at DESC, id DESC LIMIT 1" % column,
             (target_id, role)).fetchone()
         if row is not None and (row["assigned_session"] or ""):
@@ -574,6 +597,478 @@ def owner_session_for(conn: sqlite3.Connection, kind: str, target_id: str,
         store.SQL_TASK_LAST_ASSIGNED_BY_COLUMN % column,
         (target_id, stage)).fetchone()
     return (row["assigned_session"] or "") if row else ""
+
+
+# ---------------------------------------------------------------- 10.5 形式驗證
+
+#: **重跑指令的白名單**（10.5b 寫死；逐字比對，不在白名單不准跑）。
+VERIFICATION_RUN_COMMANDS = workflow.VERIFICATION_RUN_COMMANDS
+
+#: **能失敗示範的四欄**（10.5b 寫死；缺任何一欄＝沒有示範）。
+VERIFICATION_DEMO_FIELDS = workflow.VERIFICATION_DEMO_FIELDS
+
+#: **重跑的逾時秒數**（10.5c 寫死：120 秒）。
+VERIFICATION_RUN_TIMEOUT = 120
+
+
+def _function_source_hash(source: str, function_name: str) -> str:
+    """**某個函式的原始碼片段的雜湊**（空字串＝找不到或解析失敗）。
+
+    **雜湊算法寫死**（10.5c）：用 `ast` 找出函式的定義節點，
+    取該函式的原始碼片段，統一換行符號後算 SHA-256 十六進位字串。
+
+    **取「整行」而不是 `ast.get_source_segment`**：那個 API 只算到**最後一個
+    token** 的結尾——行尾的註解不是 token，會被整段截掉，
+    「只在最後一行加註解」這種改動就偵測不到（錨點會有盲點）。
+    """
+    if not source:
+        return ""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ""
+    lines = source.splitlines()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node.name == function_name:
+            start = node.lineno
+            for decorator in node.decorator_list:
+                start = min(start, decorator.lineno)
+            end = node.end_lineno or start
+            text = "\n".join(lines[start - 1:end])
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return ""
+
+
+def verification_covered_hashes(project_root: str,
+                                covered_files: Any) -> Dict[str, str]:
+    """**涵蓋範圍裡每個函式的原始碼雜湊**（鍵是「路徑:函式名」）。
+
+    **不准用整個檔案的雜湊**（`engine.py` 八千多行，改任何地方都讓檢查過期，
+    錨點就失去意義）；**也不准用修改時間**（不可靠）。
+
+    函式不存在、檔案不存在、解析失敗 → **該鍵的值填空字串**。
+    """
+    hashes: Dict[str, str] = {}
+    if isinstance(covered_files, str):
+        try:
+            covered_files = json.loads(covered_files or "[]")
+        except ValueError:
+            covered_files = []
+    if not isinstance(covered_files, list):
+        return hashes
+    for item in covered_files:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        if not path:
+            continue
+        source = ""
+        if project_root:
+            try:
+                with open(os.path.join(project_root, path),
+                          "r", encoding="utf-8") as handle:
+                    source = handle.read()
+            except OSError:
+                source = ""
+        functions = item.get("functions") or []
+        if not isinstance(functions, list):
+            continue
+        for name in functions:
+            hashes["%s:%s" % (path, name)] = _function_source_hash(source, str(name))
+    return hashes
+
+
+def refresh_verification_staleness(conn: sqlite3.Connection,
+                                   project_root: str) -> List[int]:
+    """**偵測過期**：涵蓋的函式原始碼變了 → 這一列改成 `stale`。
+
+    **只偵測 `status='active'` 的列**——`retired` 的不偵測、不復活；
+    `stale` 的本來就過期，不用再算。
+
+    呼叫時機（10.5c 寫死三處）：每趟 `tick` 開頭（派工之前）、
+    任何引用檢查的交件驗證之前。**看板組裝之前不跑**
+    （看板只讀狀態，不要在看板裡算雜湊）。
+    """
+    changed: List[int] = []
+    rows = conn.execute(
+        "SELECT id, covered_files, covered_hashes FROM verification_checks"
+        " WHERE status = 'active' ORDER BY id").fetchall()
+    for row in rows:
+        try:
+            covered = json.loads(row["covered_files"] or "[]")
+            stored = json.loads(row["covered_hashes"] or "{}")
+        except ValueError:
+            covered, stored = [], {}
+        if not isinstance(stored, dict):
+            stored = {}
+        current = verification_covered_hashes(project_root, covered)
+        differing = [key for key, value in current.items()
+                     if not value or stored.get(key) != value]
+        # **存的鍵比現在多**（涵蓋範圍被改小）→ 也是不同。
+        extra = [key for key in stored if key not in current]
+        if not differing and not extra:
+            continue
+        conn.execute("UPDATE verification_checks SET status = 'stale' WHERE id = ?",
+                     (row["id"],))
+        store.journal(conn, "verification.stale", str(row["id"]), actor="engine",
+                      detail={"check_id": int(row["id"]),
+                              "changed_functions": sorted(differing + extra)})
+        changed.append(int(row["id"]))
+    return changed
+
+
+def _verification_script_path(project_root: str, argv: List[str]) -> str:
+    """**檢查程式放哪**（相對路徑先看專案裡有沒有，沒有就看引擎附的那一份）。
+
+    指令形狀寫死是相對路徑（`tools/verify_work_state_machine.py`），
+    但被檢查的專案未必是引擎自己的專案 → 專案裡沒有就用引擎帶的那份
+    （**檢查的是引擎的程式碼**，本來就該用引擎那份）。
+    """
+    engine_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for token in argv:
+        if not token.endswith(".py"):
+            continue
+        candidate = os.path.join(project_root, token)
+        if os.path.isfile(candidate):
+            return candidate
+        fallback = os.path.join(engine_root, token)
+        if os.path.isfile(fallback):
+            return fallback
+        return candidate
+    return ""
+
+
+def _current_commit(project_root: str) -> str:
+    """**目前的版本庫提交編號**（跑不了就留空——這欄只是給人看的錨點）。"""
+    try:
+        result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project_root,
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0:
+        return ""
+    return (result.stdout or "").strip()
+
+
+def _set_check_result(conn: sqlite3.Connection, check_id: int, result: str,
+                      status: str) -> None:
+    """**把重跑結果落表**（只動結果欄，不動性質文字與涵蓋範圍）。"""
+    conn.execute(
+        "UPDATE verification_checks SET last_result = ?, status = ?,"
+        " last_run_at = ? WHERE id = ?",
+        (result, status, store.now(), check_id))
+
+
+def run_verification_check(conn: sqlite3.Connection, project_root: str,
+                           check_id: int) -> Dict[str, Any]:
+    """**重跑一條檢查並落表**（10.5c）。
+
+    **先逐字比對 `run_command` 是否在白名單內**，不在就拒絕執行。
+    **不准用 shell 拼指令**——拆成參數陣列直接執行，
+    工作目錄是專案根目錄，逾時 120 秒。
+
+    **依序跑兩次**：先正常模式，再 `--can-fail-demo` 模式。
+
+    **落表規則（寫死）**：
+    - 正常模式結束碼為零 **且** 示範模式結束碼非零 **且** 印出反例
+      → `status='active'`、`last_result='pass'`、更新雜湊、寫提交編號、
+      記下示範四欄。
+    - 正常模式非零 → `last_result='fail'`、`status='stale'`。
+    - 執行本身出錯（逾時、指令不存在）→ `last_result='error'`、`status='stale'`。
+
+    **重跑不准順手改 `property_text` 或 `covered_files`。**
+    """
+    row = conn.execute("SELECT * FROM verification_checks WHERE id = ?",
+                       (check_id,)).fetchone()
+    if row is None:
+        return {"ok": False, "code": "verification.not_found",
+                "message": "沒有這一條驗證檢查：%s" % check_id}
+    if row["status"] == "retired":
+        return {"ok": False, "code": "verification.retired",
+                "message": "這一條檢查已退場，不准再跑（要恢復就種一列新的）。"}
+    command = (row["run_command"] or "").strip()
+    if command not in VERIFICATION_RUN_COMMANDS:
+        return {"ok": False, "code": "verification.command_not_allowed",
+                "message": "重跑指令不在白名單內，不准執行：%s" % command}
+
+    argv = command.split()
+    demo_command = command.replace("--check", "--can-fail-demo", 1)
+    demo_argv = demo_command.split()
+    script = _verification_script_path(project_root, argv)
+    demo_script = _verification_script_path(project_root, demo_argv)
+    normal_argv = [argv[0], script] + argv[2:] if script else argv
+    demo_argv = [demo_argv[0], demo_script] + demo_argv[2:] if demo_script else demo_argv
+
+    try:
+        normal = subprocess.run(normal_argv, cwd=project_root, capture_output=True,
+                                 text=True, timeout=VERIFICATION_RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _set_check_result(conn, check_id, "error", "stale")
+        return {"ok": False, "code": "verification.timeout",
+                "message": "重跑逾時（%d 秒）。" % VERIFICATION_RUN_TIMEOUT}
+    except (OSError, ValueError) as exc:
+        _set_check_result(conn, check_id, "error", "stale")
+        return {"ok": False, "code": "verification.exec_failed",
+                "message": "重跑失敗：%s" % exc}
+
+    try:
+        demo = subprocess.run(demo_argv, cwd=project_root, capture_output=True,
+                              text=True, timeout=VERIFICATION_RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _set_check_result(conn, check_id, "error", "stale")
+        return {"ok": False, "code": "verification.timeout",
+                "message": "能失敗示範逾時（%d 秒）。" % VERIFICATION_RUN_TIMEOUT}
+    except (OSError, ValueError) as exc:
+        _set_check_result(conn, check_id, "error", "stale")
+        return {"ok": False, "code": "verification.exec_failed",
+                "message": "能失敗示範執行失敗：%s" % exc}
+
+    demo_output = demo.stdout or ""
+    counterexamples = [line for line in demo_output.splitlines()
+                       if line.startswith("COUNTEREXAMPLE:")]
+    variant = ""
+    for line in demo_output.splitlines():
+        if line.startswith("VARIANT: "):
+            variant = line[len("VARIANT: "):].strip()
+            break
+
+    if normal.returncode == 0 and demo.returncode != 0 and counterexamples:
+        covered = json.loads(row["covered_files"] or "[]")
+        hashes = verification_covered_hashes(project_root, covered)
+        demo_payload = {
+            "variant": variant or "（檢查程式沒說明故意弄壞了什麼）",
+            "counterexample": "\n".join(counterexamples),
+            "command": demo_command,
+            "observed_exit": int(demo.returncode),
+        }
+        conn.execute(
+            "UPDATE verification_checks SET status = 'active', last_result = 'pass',"
+            " covered_hashes = ?, synced_commit = ?, can_fail_demo = ?,"
+            " last_run_at = ? WHERE id = ?",
+            (json.dumps(hashes, ensure_ascii=False),
+             _current_commit(project_root),
+             json.dumps(demo_payload, ensure_ascii=False),
+             store.now(), check_id))
+        store.journal(conn, "verification.rerun", str(check_id), actor="engine",
+                      detail={"check_id": int(check_id), "result": "pass"})
+        return {"ok": True, "check_id": int(check_id), "result": "pass",
+                "status": "active", "can_fail_demo": demo_payload,
+                "output": (normal.stdout or "")[-2000:]}
+
+    if normal.returncode != 0:
+        _set_check_result(conn, check_id, "fail", "stale")
+        store.journal(conn, "verification.rerun", str(check_id), actor="engine",
+                      detail={"check_id": int(check_id), "result": "fail",
+                              "exit": int(normal.returncode)})
+        return {"ok": False, "code": "verification.failed",
+                "message": "檢查沒通過（結束碼 %d）。" % normal.returncode,
+                "output": ((normal.stdout or "") + (normal.stderr or ""))[-2000:]}
+
+    # **正常模式過了，但示範沒抓到反例** → 這條檢查還沒證明抓得到壞程式，
+    # 不能算通過（同步只能由「重跑通過」產生）。
+    _set_check_result(conn, check_id, "fail", "stale")
+    store.journal(conn, "verification.rerun", str(check_id), actor="engine",
+                  detail={"check_id": int(check_id), "result": "fail",
+                          "reason": "can-fail-demo-did-not-catch"})
+    return {"ok": False, "code": "verification.demo_not_caught",
+            "message": "正常模式通過，但能失敗示範沒抓到反例 → 這條檢查還沒證明"
+                       "抓得到壞掉的程式，不能算通過。",
+            "output": demo_output[-2000:]}
+
+
+def ensure_verification_checks(conn: sqlite3.Connection,
+                               project_root: str) -> List[int]:
+    """**第一次在這個專案裡種下三條檢查**（10.5b）。
+
+    **只在同時含 `fbf_engine/workflow.py` 與 `fbf_engine/engine.py` 的專案裡種**——
+    不要在別人的專案裡塞引擎自己的檢查。
+
+    **已存在同 `property_text` 的列不重複種。**
+    **種下時 `status='stale'`、`covered_hashes` 算好填入、`last_result` 留空**
+    ——種下不等於通過，跑過才算。
+    """
+    if not project_root:
+        return []
+    for path in workflow.VERIFICATION_COVERED_FILES:
+        if not os.path.isfile(os.path.join(project_root, path)):
+            return []
+    covered = [{"path": path,
+                "functions": list(workflow.VERIFICATION_WHITELIST[path])}
+               for path in workflow.VERIFICATION_COVERED_FILES]
+    hashes = verification_covered_hashes(project_root, covered)
+    created: List[int] = []
+    for property_text, name in workflow.VERIFICATION_SEED_PROPERTIES:
+        row = conn.execute(
+            "SELECT id FROM verification_checks WHERE property_text = ?",
+            (property_text,)).fetchone()
+        if row is not None:
+            continue
+        command = "python3 tools/verify_work_state_machine.py --check %s" % name
+        conn.execute(
+            "INSERT INTO verification_checks(property_text, covered_files,"
+            " covered_hashes, scope_limit, run_command, synced_commit,"
+            " can_fail_demo, status, last_run_at, last_result, created_at)"
+            " VALUES (?,?,?,?,?,NULL,NULL,'stale',NULL,NULL,?)",
+            (property_text,
+             json.dumps(covered, ensure_ascii=False),
+             json.dumps(hashes, ensure_ascii=False),
+             workflow.VERIFICATION_SCOPE_LIMIT,
+             command, store.now()))
+        created.append(int(conn.execute("SELECT last_insert_rowid()").fetchone()[0]))
+    return created
+
+
+# ---------------------------------------------------------------- 只追加決策紀錄（10.6）
+
+def _log_rows_mention(rows: List[Dict[str, Any]], work_id: str = "",
+                      keyword: str = "") -> bool:
+    """**這一項在紀錄裡提過了嗎**（近似判定：工單編號 ＋ 決定關鍵字）。
+
+    規格 10.6c：`logged` 是**近似判定**——清單上要註明「已記判定為近似，逐項確認」。
+    """
+    for row in rows:
+        if work_id and str(row.get("work_id") or "") == work_id:
+            return True
+        text = "%s %s" % (row.get("decision") or "", row.get("reason") or "")
+        if work_id and work_id in text:
+            return True
+        if keyword and keyword in text:
+            return True
+    return False
+
+
+def build_log_reconciliation(conn: sqlite3.Connection,
+                             project_code: str) -> List[Dict[str, Any]]:
+    """**結案對帳清單**（2026-12-31 完整規劃 10.6c）。
+
+    逐項編號 `K1`、`K2`……**順序固定**（五類）：
+    1. 本輪每張被取代或取消的工單。
+    2. 本輪每次裁決退回重工。
+    3. 本輪每筆門檻修訂核准。
+    4. 本輪退件缺口前五名（附缺口代碼與次數）。
+    5. 本輪選案不是最佳案的工單。
+
+    每項是 `{key, title, detail, logged}`；`logged` 是布林（**近似判定**）。
+    **查不到的不要編。**
+    """
+    # **分輪切法照規格 6.1**：`project_code` 等於本輪代碼的列算本輪；
+    # 沒輪次欄位的表（handoffs／threshold_approvals）用時間區間切
+    # （本輪 `project_codes.created_at` 起算）。
+    row = conn.execute("SELECT created_at FROM project_codes WHERE code = ?",
+                       (project_code,)).fetchone()
+    since = (row["created_at"] if row is not None else "") or ""
+    if not since:
+        marker = workflow.current_execution_marker(conn)
+        since = marker.split("@", 1)[1] if "@" in marker else ""
+    rows = workflow.execution_log_rows(conn, project_code)
+    items: List[Dict[str, Any]] = []
+
+    def add(title: str, detail: str, keyword: str = "", work_id: str = "") -> None:
+        items.append({
+            "key": "K%d" % (len(items) + 1),
+            "title": title,
+            "detail": detail,
+            "logged": _log_rows_mention(rows, work_id, keyword),
+        })
+
+    # ① 本輪每張被取代或取消的工單
+    for row in conn.execute(
+            "SELECT id, title, superseded_by, supersede_reason, updated_at FROM works"
+            " WHERE (project_code = ? OR updated_at >= ?)"
+            " AND COALESCE(superseded_by,'') <> ''"
+            " ORDER BY id", (project_code, since)).fetchall():
+        replaced = str(row["superseded_by"] or "")
+        cancelled = replaced.strip() in ("", "[]")
+        add("工單 %s %s" % (row["id"], "被取消" if cancelled else "被取代"),
+            "取代者：%s；理由：%s；時間：%s"
+            % ("（無＝取消）" if cancelled else replaced,
+               row["supersede_reason"] or "未寫", row["updated_at"] or ""),
+            keyword="取代", work_id=row["id"])
+
+    # ② 本輪每次裁決退回重工（查 handoffs 與工單重工計數）
+    rework_ids: List[str] = []
+    for row in conn.execute(
+            "SELECT work_id, from_state, to_state, created_at FROM handoffs"
+            " WHERE created_at >= ? AND to_state IN (?,?,?) ORDER BY id",
+            (since, workflow.REWORK_DESIGN, workflow.REWORK_ACCEPTANCE_DESIGN,
+             workflow.REWORK_BUILD)).fetchall():
+        rework_ids.append(str(row["work_id"]))
+        add("工單 %s 裁決退回重工" % row["work_id"],
+            "從 %s 退到 %s；時間：%s"
+            % (row["from_state"] or "-", row["to_state"] or "-",
+               row["created_at"] or ""),
+            keyword="重工", work_id=str(row["work_id"]))
+    for row in conn.execute(
+            "SELECT id, title, rework_count, updated_at FROM works"
+            " WHERE (project_code = ? OR updated_at >= ?) AND rework_count > 0"
+            " ORDER BY id", (project_code, since)).fetchall():
+        if str(row["id"]) in rework_ids:
+            continue
+        add("工單 %s 裁決退回重工" % row["id"],
+            "重工計數 %d；時間：%s" % (int(row["rework_count"] or 0),
+                                      row["updated_at"] or ""),
+            keyword="重工", work_id=str(row["id"]))
+
+    # ③ 本輪每筆門檻修訂核准
+    for row in conn.execute(
+            "SELECT id, work_id, check_id, reason, approved_by, created_at"
+            " FROM threshold_approvals WHERE created_at >= ?"
+            " ORDER BY created_at, id", (since,)).fetchall():
+        add("門檻修訂核准 %s" % row["id"],
+            "工單 %s；check %s；核准人：%s；理由：%s；時間：%s"
+            % (row["work_id"], row["check_id"], row["approved_by"] or "-",
+               row["reason"] or "-", row["created_at"] or ""),
+            keyword=str(row["check_id"]), work_id=str(row["work_id"]))
+
+    # ④ 本輪退件缺口前五名（附缺口代碼與次數）
+    counts: Dict[str, int] = {}
+    for row in conn.execute(
+            "SELECT gaps FROM rejection_log"
+            " WHERE project_code = ? OR ((project_code IS NULL OR project_code = '')"
+            " AND created_at >= ?) ORDER BY id", (project_code, since)).fetchall():
+        try:
+            gaps = json.loads(row["gaps"] or "[]")
+        except (TypeError, ValueError):
+            gaps = []
+        for code in gaps if isinstance(gaps, list) else []:
+            key = str(code)
+            counts[key] = counts.get(key, 0) + 1
+    for code, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]:
+        add("退件缺口 %s" % code, "本輪退件 %d 次" % count, keyword=code)
+
+    # ⑤ 本輪選案不是最佳案的工單
+    for row in conn.execute(
+            "SELECT id, title, selection, updated_at FROM works"
+            " WHERE (project_code = ? OR updated_at >= ?)"
+            " AND COALESCE(selection,'') <> '' ORDER BY id",
+            (project_code, since)).fetchall():
+        try:
+            selection = json.loads(row["selection"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(selection, dict):
+            continue
+        chosen = str(selection.get("solution_id") or "")
+        if not chosen:
+            continue
+        solutions = workflow.current_solutions(conn, str(row["id"]))
+        index = workflow.solution_selectors(solutions).get(chosen)
+        if index is None:
+            continue
+        priority = str(solutions[index].get("priority") or "")
+        if priority == "best":
+            continue
+        best = [s for s in solutions if str(s.get("priority") or "") == "best"]
+        add("工單 %s 選案不是最佳案" % row["id"],
+            "選了 %s（優先序：%s）；最佳案：%s；理由：%s；時間：%s"
+            % (chosen, priority or "未標",
+               (best[0].get("id") if best else "（沒有 best 案）"),
+               str(selection.get("reason") or "未寫"), row["updated_at"] or ""),
+            keyword="選案", work_id=str(row["id"]))
+
+    return items
 
 
 class Coordinator:
@@ -1044,13 +1539,12 @@ class Coordinator:
         target = req.get("ask_target") or ""
         texts: List[str] = []
         if channel == "host_terminal":
-            for item in hostterm.user_messages(target):
-                texts.append(str(item.get("text") or ""))
+            texts.extend(str(item.get("text") or "") for item in hostterm.user_messages(target))
         elif channel == "opencode_native":
             try:
                 texts.extend(receipts.user_texts(
                     receipts.session_messages(self.endpoint, target, self.binary)))
-            except Exception:
+            except Exception:  # noqa: BLE001  # 理由：讀不到對話就當沒有訊息：單筆失敗不拖垮這一趟
                 texts = []
         for raw in reversed(texts):
             line = raw.strip()
@@ -1119,7 +1613,7 @@ class Coordinator:
                         self._apply_seat_release(req, True, reply, report)
                     elif verdict == "denied":
                         self._apply_seat_release(req, False, reply, report)
-            except Exception as exc:          # 單筆失敗不拖垮這一趟
+            except Exception as exc:  # noqa: BLE001  # 理由：單筆失敗不拖垮這一趟
                 report["errors"].append("%s: %s" % (req.get("id"), exc))
 
     def _current_milestone(self) -> Optional[Dict[str, Any]]:
@@ -1230,7 +1724,7 @@ class Coordinator:
         """
         try:
             sessions = platform.scan_host_sessions(cli="")
-        except Exception:
+        except Exception:  # noqa: BLE001  # 理由：掃不到主機 session 就當沒有：不能因此中斷 tick
             return
         if not sessions:
             return
@@ -1623,13 +2117,7 @@ class Coordinator:
                              report: Dict[str, Any]) -> None:
         """**這張單被歸屬鎖住 → 等原席位，不派人**（要讓人看得懂它為什麼不動）。"""
         owner = self._owner_session(kind, target_id, stage)
-        label = "工單" if kind != "issue" else "ISSUE"
         role = self._role_of_stage(kind, stage)
-        message = ("%s %s 在 %s 仍歸屬席位 %s（同一個角色上一棒是它做的）：等它空閒再派，"
-                   "不派給其他席位 —— 換人重做等於整包重做（DEC-032），"
-                   "而且原席位還在跑這張單的活時派給別人＝同一張單兩個人同時做"
-                   "（DEC-050）。"
-                   % (label, target_id, stage, owner or "?"))
         self._journal_owner_lock(kind, target_id, stage, owner, "owner_busy")
         report.setdefault("deferred_dispatch", []).append(
             {"kind": kind, "target": target_id, "state": stage,
@@ -1782,7 +2270,8 @@ class Coordinator:
                     role: str = "", skill: str = "", depends_on: Optional[List[str]] = None,
                     contract_on: Optional[Dict[str, str]] = None,
                     validation_layers: Optional[List[str]] = None,
-                    layer_ownership: Optional[Dict[str, str]] = None) -> str:
+                    layer_ownership: Optional[Dict[str, str]] = None,
+                    work_kind: str = "") -> str:
         """建立工單（狀態 `backlog`）。
 
         `skill`＝**搭配的專案 SKILL**（spec：PLANNER 填寫工作名稱、內容、解法、
@@ -1837,10 +2326,10 @@ class Coordinator:
             work_id = store.next_id(self.conn, "works", "W", 3)
             dependencies = [] if depends_on is None else depends_on
             if not isinstance(dependencies, list):
-                raise ValueError("depends_on 必須是工單 ID 陣列")
+                raise TypeError("depends_on 必須是工單 ID 陣列")
             for predecessor in dependencies:
                 if not isinstance(predecessor, str):
-                    raise ValueError("前置工單 ID 必須是字串")
+                    raise TypeError("前置工單 ID 必須是字串")
                 row = self.conn.execute(
                     "SELECT w.superseded_by, m.seq FROM works w LEFT JOIN milestones m"
                     " ON m.id=w.milestone_id WHERE w.id=?", (predecessor,)).fetchone()
@@ -1885,17 +2374,29 @@ class Coordinator:
                 start_new_project(self.conn, actor="engine",
                                   reason="專案已結案 → 開新專案")
             code = project.current_code(self.conn)
+            # **工單種類**（2026-12-31 完整規劃 7.5a）：
+            # feature（新功能）／bugfix（修錯誤）／refactor（重構）。
+            # `bugfix` 的工單**結案前必須先清除錯誤示例**（見 7.5b 的守衛）。
+            # 不填預設 feature；填其他值直接拒絕（不猜）。
+            kind = (work_kind or "feature").strip() or "feature"
+            if kind not in workflow.WORK_KINDS:
+                raise ValueError("work_kind 只能是 %s（收到 %r）"
+                                 % ("／".join(workflow.WORK_KINDS), kind))
             self.conn.execute(
                 "INSERT INTO works(id, title, requirement_id, milestone_id, state, version,"
                 " assigned_role, content, expected_outputs, skill, project_code, depends_on,"
-                " contract_on, validation_layers, layer_ownership, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?)",
+                " contract_on, validation_layers, layer_ownership, work_kind, risk_flags,"
+                " created_at, updated_at)"
+                " VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (work_id, title, requirement_id, milestone_id or None, workflow.BACKLOG,
                  role or None, content, json.dumps(expected_outputs or [], ensure_ascii=False),
                  skill or None, code, json.dumps(list(dict.fromkeys(dependencies))),
                  json.dumps(contract_deps, ensure_ascii=False),
                  json.dumps(work_layers, ensure_ascii=False),
                  json.dumps(ownership, ensure_ascii=False),
+                 kind,
+                 json.dumps(workflow.compute_risk_flags(expected_outputs, []),
+                            ensure_ascii=False),
                  store.now(), store.now()))
             store.journal(self.conn, "work.create", work_id,
                           detail={"requirement_id": requirement_id,
@@ -1918,6 +2419,106 @@ class Coordinator:
         # 否則上一個局面的 3 輪會連坐這個局面 → 新的停擺永遠喚不醒。
         self._reset_global_wake_budget()
         return work_id
+
+    def update_backlog_work(self, work_id: str, fields: Dict[str, Any],
+                            reason: str, session_id: str = "") -> Dict[str, Any]:
+        """**原地修改待辦工單**（規劃 §4.5a）。
+
+        **為什麼准改**：已發出的工單不改內容是刻意裁決（2026-11-25），
+        但**待辦**狀態的工單還沒派工、沒交件、沒證據 → 改它不違反那個裁決的理由。
+
+        **准改的欄位只有四個**：`title`、`content`、`expected_outputs`、
+        `validation_layers`。其他欄位出現在參數裡 → 退件
+        `work.update_field_forbidden`。
+
+        **前置條件全部成立才准改**：工單狀態是待辦、沒有開著的派工
+        （`tasks` 表查不到 `status='open'` 且指向本單的列）、未被取代。
+        任一不成立 → 退件 `work.update_not_backlog`。
+
+        **`validation_layers` 改動仍走既有層守衛**（`_guard_validation_layers`），
+        不複製一份判準。
+
+        **理由必填**（退件 `work.update_reason_missing`）；改完 `version` 加一，
+        `journal` 記 `work.updated`（含改前改後與理由）。
+        """
+        allowed = ("title", "content", "expected_outputs", "validation_layers")
+        work_id = str(work_id or "").strip()
+        reason = str(reason or "").strip()
+        if not work_id:
+            raise ValueError("work_id 不能空白")
+        if not reason:
+            raise ValueError("%s：修改工單必須說明為什麼改——"
+                             "理由會寫進 journal（改前改後＋理由），"
+                             "事後查得到是誰改的、為什麼改。"
+                             % workflow.GAP_WORK_UPDATE_REASON_MISSING)
+        changes = dict(fields or {})
+        forbidden = sorted(k for k in changes if k not in allowed)
+        if forbidden:
+            raise ValueError("%s：只能改 %s 這幾欄（收到 %s）——"
+                             "已發出的工單本來就不該偷改內容，"
+                             "要改範圍就照需求變了開新單。"
+                             % (workflow.GAP_WORK_UPDATE_FIELD_FORBIDDEN,
+                                "／".join(allowed), "、".join(forbidden)))
+        with store.tx(self.conn):
+            work = store.fetch_work(self.conn, work_id)
+            if work is None:
+                raise ValueError("找不到工單 %s" % work_id)
+            if work["state"] != workflow.BACKLOG or work["superseded_by"]:
+                raise ValueError("%s：只有**待辦**工單能原地改"
+                                 "（這張是 %s%s）——已派工或已結案的工單"
+                                 "改內容＝偷偷改規格。"
+                                 % (workflow.GAP_WORK_UPDATE_NOT_BACKLOG,
+                                    work["state"],
+                                    "、已被取代" if work["superseded_by"] else ""))
+            open_task = self.conn.execute(
+                "SELECT id FROM tasks WHERE work_id = ? AND status = 'open' LIMIT 1",
+                (work_id,)).fetchone()
+            if open_task:
+                raise ValueError("%s：這張工單已經有開著的派工（%s）——"
+                                 "已發出去的工單不准原地改。"
+                                 % (workflow.GAP_WORK_UPDATE_NOT_BACKLOG,
+                                    open_task["id"]))
+            before = {
+                "title": work["title"],
+                "content": work["content"],
+                "expected_outputs": work["expected_outputs"],
+                "validation_layers": work["validation_layers"],
+            }
+            after = dict(before)
+            if "title" in changes:
+                after["title"] = str(changes["title"] or "")
+            if "content" in changes:
+                after["content"] = str(changes["content"] or "")
+            if "expected_outputs" in changes:
+                outputs = changes["expected_outputs"]
+                if not isinstance(outputs, list):
+                    raise ValueError("expected_outputs 必須是陣列")
+                after["expected_outputs"] = json.dumps(outputs, ensure_ascii=False)
+            if "validation_layers" in changes:
+                requirement = self.conn.execute(
+                    store.SQL_REQUIREMENT_BY_ID, (work["requirement_id"],)).fetchone()
+                try:
+                    ownership = json.loads(work["layer_ownership"] or "{}")
+                except (TypeError, ValueError):
+                    ownership = {}
+                # **既有層守衛**（不要複製一份判準）。
+                layers, ownership = self._guard_validation_layers(
+                    requirement, changes["validation_layers"], ownership)
+                after["validation_layers"] = json.dumps(layers, ensure_ascii=False)
+                after["layer_ownership"] = json.dumps(ownership, ensure_ascii=False)
+            self.conn.execute(
+                "UPDATE works SET title = ?, content = ?, expected_outputs = ?,"
+                " validation_layers = ?, layer_ownership = ?, version = version + 1,"
+                " updated_at = ? WHERE id = ?",
+                (after["title"], after["content"], after["expected_outputs"],
+                 after["validation_layers"], after.get("layer_ownership",
+                                                      work["layer_ownership"]),
+                 store.now(), work_id))
+            store.journal(self.conn, "work.updated", work_id, session_id=session_id,
+                          detail={"before": before, "after": after, "reason": reason})
+        row = store.fetch_work(self.conn, work_id)
+        return {"work_id": work_id, "version": int(row["version"]) if row else 1,
+                "before": before, "after": after, "reason": reason}
 
     def _guard_validation_layers(self, requirement: Any,
                                  validation_layers: Optional[List[str]],
@@ -1968,7 +2569,7 @@ class Coordinator:
 
         ownership: Dict[str, str] = {}
         if not isinstance(layer_ownership or {}, dict):
-            raise ValueError("layer_ownership 必須是「層 → 工單 ID」的物件")
+            raise TypeError("layer_ownership 必須是「層 → 工單 ID」的物件")
         for layer, owner in (layer_ownership or {}).items():
             if layer not in required_layers:
                 raise ValueError(
@@ -2053,7 +2654,9 @@ class Coordinator:
         return cancelled
 
     def supersede_work(self, work_id: str, replacement_work_ids: List[str],
-                       reason: str, session_id: str = "") -> Dict[str, Any]:
+                       reason: str, session_id: str = "",
+                       contract_dependents_ack: Optional[List[Any]] = None,
+                       layer_reassign: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         """**把一張已發出的工單標成「已被取代」**——需求變了或做法要改。
 
         **已發出的工單不改內容、不改狀態**（使用者裁決 2026-11-25：
@@ -2069,6 +2672,27 @@ class Coordinator:
 
         **版本號不動**：bump 會讓還在施工的角色收到看不懂的
         `TASK-STALE`；交件路徑另有專門的「已被取代」訊息。
+
+        **4.3a 純取消**：`replacement_work_ids` **可以給空陣列** →
+        語意是「這張單不需要了，直接取消」。理由必填
+        （缺口代碼 `work.cancel_reason_missing`）→ 理由寫進正本
+        （`supersede_reason`）。**其餘效果同取代**：取消開著的派工、
+        不再派工、交件被擋。
+        → 為什麼要這一條：取代強制至少一張取代者，不需要的單只能開假單；
+        假單會進流水線、走十狀態、污染覆蓋檢查。
+
+        **4.4a 契約依賴**：取代／取消前掃全部未結案工單的 `contract_on`
+        → 找到指向本單的 → **不直接擋**，但要求交件帶
+        `contract_dependents_ack`（逐一列出下游編號並附處理說明）→
+        缺列或缺說明 → 退件 `work.contract_dependent_unacked`。
+        理由：契約依賴本來就允許先行施工，硬擋會破壞契約先行的用途；
+        但**不准靜默漂移**（下游照舊契約施工、引擎不警告）。
+
+        **4.4b 層歸屬**：取代／取消前掃全部未結案工單的 `layer_ownership`
+        → 找到指向本單的 → 取代者要嘛宣告驗同一層，要嘛用
+        `layer_reassign` 指新的歸屬工單 → 都不滿足 → 退件
+        `work.layer_owner_missing`。取代完成後**立刻重跑層覆蓋檢查**
+        → 不過 → 整筆取代退回（`layer.uncovered`）。
         """
         work_id = str(work_id or "").strip()
         reason = str(reason or "").strip()
@@ -2077,9 +2701,13 @@ class Coordinator:
         if not work_id:
             raise ValueError("work_id 不能空白")
         if not reason:
+            if not replacements:
+                # **4.3a 純取消也要理由**——取消是裁決，不是消失。
+                raise ValueError(
+                    "%s：純取消（不指定取代者）必須說明為什麼取消——"
+                    "理由會寫進正本（supersede_reason），事後查得到。"
+                    % workflow.GAP_WORK_CANCEL_REASON_MISSING)
             raise ValueError("必須說明為什麼被取代（需求變了／做法變了）")
-        if not replacements:
-            raise ValueError("必須指定取代它的新工單（replacement_work_ids）")
 
         with store.tx(self.conn):
             work = store.fetch_work(self.conn, work_id)
@@ -2107,6 +2735,15 @@ class Coordinator:
                 if row["superseded_by"]:
                     raise ValueError("取代者 %s 本身已被取代——取代鏈只留一層" % rid)
 
+            # **4.4a 契約依賴的下游**（規劃 §4.4a）→ 必須被明示承認。
+            contract_dependents = self._contract_dependents_of(work_id)
+            ack_rows = self._check_contract_dependents_ack(
+                contract_dependents, contract_dependents_ack)
+            # **4.4b 層歸屬**（規劃 §4.4b）→ 取代／取消後要有人接手。
+            layer_owners = self._layer_owners_of(work_id)
+            reassigned = self._check_layer_reassign(layer_owners, replacements,
+                                                     layer_reassign)
+
             cancelled = store.cancel_tasks_of_work(self.conn, work_id)
             self.conn.execute(
                 "UPDATE works SET superseded_by = ?, supersede_reason = ?,"
@@ -2115,9 +2752,173 @@ class Coordinator:
                  store.now(), work_id))
             store.journal(self.conn, "work.supersede", work_id, session_id=session_id,
                           detail={"replaced_by": replacements, "reason": reason,
-                                  "cancelled_tasks": cancelled})
+                                  "cancelled_tasks": cancelled,
+                                  # **純取消**：取代者是空的 → 語意是「取消」。
+                                  "cancelled": not replacements,
+                                  # **4.4a 承認紀錄寫進取代紀錄**。
+                                  "contract_dependents_ack": ack_rows,
+                                  # **4.4b 層歸屬的新接手者**。
+                                  "layer_reassign": reassigned})
+            # **10.6b：工單被取代／取消 → 自動記一列**
+            # （查不到階段的岔路 → `stage` 留空，場合寫在 `decision` 裡）。
+            workflow.log_auto_decision(
+                self.conn, {"id": work_id}, "",
+                "工單被取消" if not replacements else "工單被取代",
+                "取代者：%s；理由：%s"
+                % ("、".join(replacements) if replacements else "（無＝取消）", reason))
+            # **層歸屬轉移**（規劃 §4.4b）：原本把某一層歸屬給本單的那些工單
+            # → 改指新的接手者（取代者宣告的那一層，或 `layer_reassign` 指的那張）。
+            # 不轉移 → 取代完那一層就沒有歸屬方 → 責任真空。
+            if reassigned:
+                for row in self.conn.execute(
+                        "SELECT id, layer_ownership FROM works"
+                        " WHERE state <> ? AND COALESCE(superseded_by,'') = ''"
+                        " AND COALESCE(layer_ownership,'{}') <> '{}'",
+                        (workflow.CLOSED,)).fetchall():
+                    try:
+                        ownership = json.loads(row["layer_ownership"] or "{}")
+                    except (TypeError, ValueError):
+                        continue
+                    changed = False
+                    for layer, owner in list(ownership.items()):
+                        if owner == work_id and layer in reassigned:
+                            ownership[layer] = reassigned[layer]
+                            changed = True
+                    if changed:
+                        self.conn.execute(
+                            "UPDATE works SET layer_ownership = ?, updated_at = ?"
+                            " WHERE id = ?",
+                            (json.dumps(ownership, ensure_ascii=False),
+                             store.now(), row["id"]))
+            # **取代／取消完成後立刻重跑層覆蓋檢查**（規劃 §4.4b）
+            # → 沒有歸屬＝責任真空 → 整筆取代退回（交易會回滾）。
+            try:
+                self._guard_layer_coverage()
+            except ValueError as exc:
+                raise ValueError("%s：%s"
+                                 % (workflow.GAP_LAYER_UNCOVERED, exc)) from exc
         return {"work_id": work_id, "superseded_by": replacements, "reason": reason,
-                "cancelled_tasks": cancelled}
+                "cancelled_tasks": cancelled,
+                "cancelled": not replacements,
+                "contract_dependents_ack": ack_rows,
+                "layer_reassign": reassigned}
+
+    def _contract_dependents_of(self, work_id: str) -> List[str]:
+        """**契約依賴這張單的下游工單**（未結案、未被取代）。
+
+        契約先行（DUMMY）本來就允許下游先開工 → 取代時**不擋**，
+        但要找出來讓交件者明示承認（規劃 §4.4a）。
+        """
+        out: List[str] = []
+        for row in self.conn.execute(
+                "SELECT id, contract_on FROM works"
+                " WHERE state <> ? AND COALESCE(superseded_by,'') = ''"
+                " AND COALESCE(contract_on,'{}') <> '{}'",
+                (workflow.CLOSED,)).fetchall():
+            try:
+                contract = json.loads(row["contract_on"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if work_id in (contract or {}):
+                out.append(row["id"])
+        return out
+
+    def _check_contract_dependents_ack(self, dependents: List[str],
+                                       ack: Optional[List[Any]]) -> List[Dict[str, str]]:
+        """**契約依賴必須被明示承認**（規劃 §4.4a）。
+
+        `ack` ＝ 每筆 `{"work_id": ..., "note": "處理說明"}`；
+        少了編號或少了說明 → 退件並指名漏了哪幾張。
+        """
+        if not dependents:
+            return []
+        given: Dict[str, str] = {}
+        for item in (ack or []):
+            if isinstance(item, dict):
+                wid = str(item.get("work_id") or "").strip()
+                note = str(item.get("note") or "").strip()
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                wid = str(item[0]).strip()
+                note = str(item[1]).strip()
+            else:
+                continue
+            if wid:
+                given[wid] = note
+        missing = [d for d in dependents if d not in given]
+        no_note = [d for d in dependents if d in given and not given[d]]
+        if missing or no_note:
+            raise ValueError(
+                "%s：這些工單的契約依賴指向本單（取代／取消它們的前置）：%s——"
+                "契約依賴可以先行施工，但**不准靜默漂移**："
+                "交件帶 contract_dependents_ack（每筆 {work_id, note}，"
+                "note 寫清楚下游怎麼處理）逐一承認。"
+                % (workflow.GAP_WORK_CONTRACT_DEPENDENT_UNACKED,
+                   "、".join(missing + no_note)))
+        return [{"work_id": d, "note": given[d]} for d in dependents]
+
+    def _layer_owners_of(self, work_id: str) -> List[Tuple[str, str]]:
+        """**層歸屬指向這張單的地方** → 逐筆 `(層名, 歸屬方工單 id)`。"""
+        out: List[Tuple[str, str]] = []
+        for row in self.conn.execute(
+                "SELECT id, layer_ownership FROM works"
+                " WHERE state <> ? AND COALESCE(superseded_by,'') = ''",
+                (workflow.CLOSED,)).fetchall():
+            try:
+                ownership = json.loads(row["layer_ownership"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            for layer, owner in (ownership or {}).items():
+                if owner == work_id:
+                    out.append((layer, row["id"]))
+        return out
+
+    def _check_layer_reassign(self, owners: List[Tuple[str, str]],
+                              replacements: List[str],
+                              layer_reassign: Optional[Dict[str, str]]
+                              ) -> Dict[str, str]:
+        """**層歸屬要有人接手**（規劃 §4.4b）。
+
+        接手的方式兩種：取代者自己宣告驗那一層、或 `layer_reassign`
+        指一張**存在、未結案、宣告了那一層**的新歸屬工單。
+        """
+        result: Dict[str, str] = {}
+        for layer, _owner_work in owners:
+            for rid in replacements:
+                layers = self._work_layers_of(rid)
+                if layer in layers:
+                    result[layer] = rid
+                    break
+            if layer in result:
+                continue
+            new_owner = str((layer_reassign or {}).get(layer) or "").strip()
+            if not new_owner:
+                continue
+            row = store.fetch_work(self.conn, new_owner)
+            if row is None or row["state"] == workflow.CLOSED or row["superseded_by"]:
+                continue
+            if layer in self._work_layers_of(new_owner):
+                result[layer] = new_owner
+        missing = [layer for layer, _ in owners if layer not in result]
+        if missing:
+            raise ValueError(
+                "%s：層 %s 的歸屬指向本單——取代／取消它之前要有人接手："
+                "要嘛取代者宣告驗這一層，要嘛用 layer_reassign 指一張"
+                "存在、未結案、宣告了這一層的新歸屬工單。"
+                % (workflow.GAP_WORK_LAYER_OWNER_MISSING,
+                   workflow.layer_names(missing)))
+        return result
+
+    def _work_layers_of(self, work_id: str) -> List[str]:
+        """一張工單宣告驗哪幾層。"""
+        row = self.conn.execute(
+            "SELECT validation_layers FROM works WHERE id = ?", (work_id,)).fetchone()
+        if row is None:
+            return []
+        try:
+            return workflow.normalize_layers(
+                json.loads(row["validation_layers"] or "[]"))
+        except (TypeError, ValueError):
+            return []
 
     def create_issue(self, work_id: str, initiator_session: str, initiator_role: str,
                       trigger_kind: str, problem: str, location: str, tried: str,
@@ -2356,12 +3157,14 @@ class Coordinator:
             is_work = kind == "work"
             self.conn.execute(
                 "INSERT INTO submissions(id, task_id, work_id, issue_id, expected_version,"
-                " session_id, stage, payload, message_id, status, gaps, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " session_id, stage, payload, message_id, status, gaps, project_code,"
+                " created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (submission_id, task_id, target_id if is_work else None,
                  None if is_work else target_id, int(expected_version), session_id,
                  stage, json.dumps(payload or {}, ensure_ascii=False), message_id,
-                 SUB_PENDING, "[]", store.now(), store.now()))
+                 SUB_PENDING, "[]", project.current_code(self.conn),
+                 store.now(), store.now()))
             detail: Dict[str, Any] = {"task_id": task_id, "stage": stage}
             if is_work:
                 detail["expected_version"] = expected_version
@@ -2405,6 +3208,11 @@ class Coordinator:
         # 這樣 host 裡的 Claude Code / OpenCode session 都能當執行平台用。
         self._enroll_host_sessions()
 
+        # **形式驗證錨點**（10.5b／10.5c）：**每趟 tick 開頭、派工之前**——
+        # 先種下（第一次進這個專案時），再偵測過期（程式改了 → 檢查自動失效）。
+        ensure_verification_checks(self.conn, self.root)
+        refresh_verification_staleness(self.conn, self.root)
+
         # 0-0) **席位釋放請求**：session 敲門 → 引擎問人 → 人回覆 → 引擎才動席位。
         #      放在 auto-enroll 之後：核准時引擎會**直接綁給請求人**，
         #      不留空位（留空會被下一拍的自動認領搶走）。
@@ -2438,7 +3246,7 @@ class Coordinator:
                 with store.tx(self.conn):
                     self._mark_submission(row["id"], SUB_STALE, ["work.version_mismatch"])
                 report["stale"].append(row["id"])
-            except Exception as exc:  # 單筆失敗不拖垮整趟
+            except Exception as exc:  # noqa: BLE001  # 理由：單筆失敗不拖垮整趟
                 report["errors"].append("%s: %s" % (row["id"], exc))
             # **中途續租約**：一趟 tick 可能包含大量平台 I/O（回執查核、送達查核），
             # 時間可能超過租約 TTL（30 秒）。不續約 → 另一個行程接手 →
@@ -2521,6 +3329,11 @@ class Coordinator:
         # 3b) **專案結案檢視**（與里程碑無關）：
         #     所有單據都結案了 → 通知 PLANNER 對照產出與任務目標 → 判定結案。
         self._maybe_review_project(report)
+
+        # 3b-1) **結案總清**（2026-12-31 完整規劃 7.5c）：
+        #       結案判定通過 → 先派總清棒（清除錯誤示例）→ 總清完成才派復盤棒。
+        #       沒有修錯誤工單也沒有殘留 → 不派（不要空轉）。
+        self._maybe_dispatch_error_cleanup(report)
 
         # 3b-2) **結案後的改善詢問**（2026-11-26 使用者裁決）：
         #       專案判定結案 → 主動問一次要不要產生改善意見或新 SKILL。
@@ -2734,8 +3547,17 @@ class Coordinator:
             return
 
         payload = json.loads(submission["payload"] or "{}")
+        # **交件者自報風險 → 忽略並記一筆**（2026-12-31 完整規劃 10.1a）：
+        # 自報風險等於**讓被檢查的人決定要不要被檢查** → 標記一律以引擎計算為準。
+        # **不退件**（防弱模型填錯格式整批卡住），只在日誌記一筆。
+        if work["state"] == workflow.ADJUDICATE and payload.get("risk_flags") is not None:
+            store.journal(self.conn, "work.risk_ignored", work["id"], actor="adjudicate",
+                          detail={"risk_flags": payload.get("risk_flags")})
         gaps, data = workflow.check_stage(self.conn, work, work["state"], payload,
                                           self.root, submission["session_id"])
+
+        # **9.3 閘門 2：驗收時**——引擎自己重跑白名單指令並比對。
+        gaps = list(gaps) + self._lint_verify_gaps(work, payload)
 
         if gaps:
             # **逐欄位解說**：哪個欄位不標準、為什麼、標準是什麼、範例。
@@ -2744,7 +3566,15 @@ class Coordinator:
             details = (workflow.explain_form(work["state"], payload)
                        + workflow.explain_threshold_revision(self.conn, work, payload)
                        + workflow.explain_check_fields(work, payload)
-                       + workflow.explain_result_fields(payload))
+                       + workflow.explain_result_fields(payload)
+                       # **引用守衛的逐條說明**（10.5d）：指名哪個編號、
+                       # 為什麼不行、怎麼補。
+                       + workflow.explain_verification(self.conn, payload, self.root)
+                       # **強制升級**（10.3b）：逐條指名同型錯誤第幾次出現、
+                       # 現有強制方式是什麼、升級缺哪一欄。
+                       + workflow.explain_rule_enforcement(self.conn, work, payload)
+                       # **靜態檢查**（9.3）：缺什麼欄位、哪一行的豁免沒理由。
+                       + workflow.explain_lint_gaps(self.root, payload))
             self._mark_submission(submission["id"], SUB_REJECTED, gaps, details)
             store.record_decision(self.conn, scan_id, "rejected", target_id=work["id"],
                                   from_state=work["state"], submission_id=submission["id"],
@@ -2791,13 +3621,37 @@ class Coordinator:
             updates["state"] = target
         if target == workflow.CLOSED:
             updates["verdict"] = workflow.compute_verdict(self.conn, work["id"])
+        # **承重事實與確定性階梯**（2026-12-31 完整規劃 10.1a／10.1b）：
+        # 裁決交件要落表——承重事實、證明等級與依據、**風險標記取聯集**
+        # （建單預判的標記不准被這一次洗掉）。
+        if work["state"] == workflow.ADJUDICATE:
+            updates["risk_flags"] = json.dumps(
+                workflow.merge_risk_flags(
+                    workflow.stored_risk_flags(work),
+                    workflow.compute_risk_flags(
+                        work.get("expected_outputs"),
+                        payload.get("changed_files"),
+                        payload.get("changed_symbols"))),
+                ensure_ascii=False)
+            if data.get("action") == "close":
+                updates["load_bearing_fact"] = data.get("load_bearing_fact") or None
+                updates["proof_level"] = data.get("proof_level")
+                updates["proof_evidence"] = json.dumps(
+                    data.get("proof_evidence") or [], ensure_ascii=False)
+                updates["unproven"] = 1 if data.get("unproven") else 0
+        # **強制升級落表建列**（2026-12-31 完整規劃 10.3b）：
+        # 裁決交件附了升級 → **引擎在總帳建一列**（`status='active'`）。
+        # 形狀已由守衛驗過（欄位齊、強度比現有最高更強），這裡只負責落表。
+        if work["state"] == workflow.ADJUDICATE and data.get("action") == "close":
+            for upgrade in (data.get("enforcement_upgrades") or []):
+                self._record_rule_upgrade(upgrade, work, submission["session_id"])
         # 樂觀鎖：**更新 0 筆 = 這一筆提交過期了**（有人在守衛跑的同時改過版本）。
         # 之前沒檢查 rowcount → 競爭時仍照樣 mark applied、建下一棒、寫回執
         # → 兩個來源的更新疊在一起，狀態機被推歪。ISSUE 路徑本來有檢查，這裡補上。
         if updates:
             assignments = ", ".join("%s = ?" % k for k in updates)
             cursor = self.conn.execute(
-                "UPDATE works SET %s, version = version + 1, updated_at = ?"
+                "UPDATE works SET %s, version = version + 1, updated_at = ?"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
                 " WHERE id = ? AND version = ?" % assignments,
                 tuple(updates.values()) + (store.now(), work["id"], int(work["version"])))
         else:
@@ -2826,6 +3680,16 @@ class Coordinator:
         store.journal(self.conn, "work.advance", work["id"], session_id=submission["session_id"],
                       detail={"from": work["state"], "to": target})
 
+        # **明說未證明就結案**（2026-12-31 完整規劃 10.1b／10.1c）：
+        # 理由寫進日誌 → 待人類清單才列得出「未證明理由與待證條件」。
+        # **解除只能走人的指令**（`fbf.py work confirm-proof`），這裡只記不撤。
+        if updates.get("unproven"):
+            store.journal(self.conn, workflow.JOURNAL_UNPROVEN, work["id"],
+                          actor="adjudicate",
+                          detail={"unproven_reason": data.get("unproven_reason") or "",
+                                  "proof_level": data.get("proof_level"),
+                                  "load_bearing_fact": data.get("load_bearing_fact") or ""})
+
         report["applied"].append({"submission": submission["id"], "work": work["id"],
                                   "from": work["state"], "to": target})
 
@@ -2845,6 +3709,365 @@ class Coordinator:
         # **有進展 → 局面變了 → 全域喚醒預算歸零**（2026-12-17）。
         # 沒有這條：一次停擺燒完 3 輪 → 之後所有新的停擺都喚不醒。
         self._reset_global_wake_budget()
+
+    # ------------------------------------------------------------ 9.2b／9.3 靜態檢查
+
+    def _lint_language(self) -> str:
+        """**這個專案是哪一門語言**（9.2b 的偵測規則寫死在 workflow）。"""
+        return workflow.lint_language_of(self.root)
+
+    def _lint_obligation(self) -> bool:
+        """**這個專案有沒有靜態檢查義務**（＝根目錄有沒有對應的設定檔）。"""
+        return workflow.project_lint_obligation(self.root)
+
+    def _run_lint_check(self) -> Optional[Dict[str, Any]]:
+        """**跑白名單指令**（9.3 閘門 2／3）。
+
+        **只跑白名單裡的固定指令**——**不執行交件帶來的 `command` 字串**
+        （那是任意命令執行）。
+
+        回傳 `{"count", "violations", "tool", "command"}`；
+        **指令不存在／輸出看不懂 → 回 None**（**不擋**：環境沒有這個工具，
+        不是代理的錯——只記日誌）。
+        """
+        language = self._lint_language()
+        command = workflow.lint_check_command_of(language)
+        if not command or not self.root:
+            return None
+        try:
+            proc = subprocess.run(command, cwd=self.root, capture_output=True,
+                                  text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        try:
+            data = json.loads(proc.stdout or "[]")
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, list):
+            return None
+        violations: List[Dict[str, Any]] = []
+        for item in data:
+            violations.extend(self._normalize_lint_violations(item))
+        return {"count": len(violations), "violations": violations,
+                "tool": workflow.lint_tool_of(language),
+                "command": " ".join(command)}
+
+    @staticmethod
+    def _normalize_lint_violations(item: Any) -> List[Dict[str, Any]]:
+        """**把工具的輸出整理成同一種形狀**（ruff 與 eslint 的 JSON 不一樣）。
+
+        形狀：`{"file", "line", "code", "message"}`。
+        """
+        data = item if isinstance(item, dict) else {}
+        # **eslint**：`{"filePath": ..., "messages": [{line, ruleId, message}]}`
+        messages = data.get("messages")
+        if isinstance(messages, list):
+            out = []
+            for message in messages:
+                one = message if isinstance(message, dict) else {}
+                out.append({"file": str(data.get("filePath") or ""),
+                            "line": int(one.get("line") or 0),
+                            "code": str(one.get("ruleId") or ""),
+                            "message": str(one.get("message") or "")})
+            return out
+        # **ruff**：`{"code", "message", "filename", "location": {"row"}}`
+        location = data.get("location") if isinstance(data.get("location"), dict) else {}
+        return [{"file": str(data.get("filename") or ""),
+                 "line": int(location.get("row") or 0),
+                 "code": str(data.get("code") or ""),
+                 "message": str(data.get("message") or "")}]
+
+    def _lint_verify_gaps(self, work: Dict[str, Any],
+                          payload: Dict[str, Any]) -> List[str]:
+        """**9.3 閘門 2：驗收時**——引擎自己重跑並比對。
+
+        - 驗收交件**沒有** `lint_result` → `lint.result_missing`。
+        - 重跑結果與**施工交件的宣稱**或**驗收交件的宣稱**不一致 →
+          `lint.result_mismatch`（防宣稱造假）。
+        - 指令不存在 → **不擋**（只記日誌）。
+
+        **只在有靜態檢查義務的專案啟動**；`add_work` 類動作不受影響。
+        """
+        if work["state"] != workflow.VERIFY:
+            return []
+        if not self._lint_obligation():
+            return []
+        gaps: List[str] = []
+        # **形狀與違規數**（跟施工交件同一份規則：沒填＝沒跑過；還有違規不收）。
+        gaps.extend(workflow.lint_result_gaps(payload))
+        result = workflow.lint_result_value(payload)
+        report = self._run_lint_check()
+        if report is None:
+            store.journal(self.conn, "lint.tool_unavailable", work["id"],
+                          detail={"stage": work["state"],
+                                  "note": "環境沒有這個檢查工具，不是代理的錯"})
+            return sorted(set(gaps))
+        claimed = result.get("violations") if result else None
+        for label, value in (("施工交件", self._build_lint_claim(work["id"])),
+                             ("驗收交件", claimed)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                continue
+            if int(value) != int(report["count"]):
+                store.journal(self.conn, "lint.result_mismatch", work["id"],
+                              detail={"source": label, "claimed": int(value),
+                                      "rerun": int(report["count"]),
+                                      "command": report["command"]})
+                gaps.append(workflow.GAP_LINT_RESULT_MISMATCH)
+                break
+        return sorted(set(gaps))
+
+    def _build_lint_claim(self, work_id: str) -> Optional[int]:
+        """**施工交件宣稱的違規數**（閘門 2 比對用）。
+
+        取這張單**最近一筆已套用的施工交件**裡的 `lint_result.violations`；
+        沒有就回 None（不拿它比對）。
+        """
+        row = self.conn.execute(
+            "SELECT payload FROM submissions WHERE work_id = ?"
+            " AND stage IN (?, ?) AND status = ?"
+            " ORDER BY created_at DESC LIMIT 1",
+            (work_id, workflow.BUILD, workflow.REWORK_BUILD, SUB_APPLIED)).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            return None
+        value = workflow.lint_result_value(payload).get("violations")
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return int(value)
+
+    def _previous_project_codes(self, code: str, count: int = 2) -> List[str]:
+        """**這一輪之前的前幾輪代碼**（由新到舊；沒有就空清單）。"""
+        row = self.conn.execute(
+            "SELECT seq FROM project_codes WHERE code = ?", (code,)).fetchone()
+        if row is None:
+            return []
+        rows = self.conn.execute(
+            "SELECT code FROM project_codes WHERE seq < ? ORDER BY seq DESC LIMIT ?",
+            (int(row["seq"]), int(count))).fetchall()
+        return [str(item["code"]) for item in rows]
+
+    def _lint_report_of(self, code: str) -> Dict[str, Any]:
+        """**某一輪的靜態檢查報告**（settings `lint_report:<代碼>`；沒有就空）。"""
+        try:
+            raw = store.get_setting(self.conn, "lint_report:%s" % code, "")
+        except sqlite3.DatabaseError:
+            return {}
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _refresh_lint_report(self) -> Dict[str, Any]:
+        """**全庫跑一次檢查**（9.3 閘門 3）→ 結果落進設定（證據包 E20 讀它）。
+
+        順便記**豁免總數、本輪新增豁免數、規則數**（9.3 的濫用警告要靠它）。
+        """
+        code = project.current_code(self.conn)
+        language = self._lint_language()
+        check = self._run_lint_check()
+        waivers = workflow.lint_scan_waivers(self.root)
+        previous = self._lint_report_of(
+            (self._previous_project_codes(code, 1) or [""])[0])
+        known = set(str(item.get("key") or "") for item in
+                    (previous.get("waiver_items") or []))
+        new_waivers = [item for item in waivers
+                       if str(item.get("key") or "") not in known]
+        try:
+            rules = int(self.conn.execute(
+                "SELECT COUNT(*) AS n FROM lint_rules WHERE status = 'active'"
+            ).fetchone()["n"])
+        except sqlite3.DatabaseError:
+            rules = 0
+        report = {
+            "language": language,
+            "tool": workflow.lint_tool_of(language),
+            "checked": check is not None,
+            "violations": (check or {}).get("violations") or [],
+            "violation_count": int((check or {}).get("count") or 0),
+            "waiver_total": len(waivers),
+            "waiver_new": len(new_waivers),
+            "waiver_items": waivers,
+            "waiver_new_items": new_waivers,
+            "rules": rules,
+            "at": store.now(),
+            "epoch": time.time(),
+        }
+        with store.tx(self.conn):
+            store.set_setting(self.conn, "lint_report:%s" % code,
+                              json.dumps(report, ensure_ascii=False))
+        return report
+
+    def _lint_blocking_violations(self) -> int:
+        """**還有幾筆靜態檢查違規擋著復盤棒**（9.3 閘門 3）。
+
+        沒有違規 → 0（放行）。有違規 → **重跑一次**（代理可能剛清掉）
+        → 回傳現在的違規筆數。
+
+        **重跑有節流**（一分鐘一次）——tick 會一直跑，沒有節流會每趟都拉一次工具。
+        """
+        if not self._lint_obligation():
+            return 0
+        code = project.current_code(self.conn)
+        report = self._lint_report_of(code)
+        count = int(report.get("violation_count") or 0)
+        if count <= 0:
+            return 0
+        last = float(report.get("epoch") or 0)
+        if time.time() - last < 60:
+            return count
+        fresh = self._refresh_lint_report()
+        return int(fresh.get("violation_count") or 0)
+
+    def _register_existing_lint_rules(self, language: str) -> int:
+        """**把既有規則登記進 `lint_rules`**（9.2b）——**冪等**。
+
+        同一條規則重複登記不產生重複列；**不動專案自己的設定檔**。
+        """
+        code = project.current_code(self.conn)
+        tool = workflow.lint_tool_of(language)
+        rows = workflow.lint_existing_rules(self.root, language)
+        added = 0
+        pending: List[Tuple[str, str]] = []
+        for rule_code, fix in rows:
+            exists = self.conn.execute(
+                "SELECT id FROM lint_rules WHERE project_code IS ?"
+                " AND rule_code = ? AND tool = ?",
+                (code, rule_code, tool)).fetchone()
+            if exists is None:
+                pending.append((rule_code, fix))
+        if not pending:
+            return 0
+        with store.tx(self.conn):
+            for rule_code, fix in pending:
+                self.conn.execute(
+                    "INSERT INTO lint_rules(id, project_code, rule_code, tool,"
+                    " error_message_fix, status, created_at)"
+                    " VALUES (?,?,?,?,?, 'active', ?)",
+                    (store.next_id(self.conn, "lint_rules", "LNT", 3), code,
+                     rule_code, tool, fix, store.now()))
+                added += 1
+        if added:
+            store.journal(self.conn, "lint_rules.registered", code,
+                          detail={"tool": tool, "added": added,
+                                  "rules": [rule for rule, _ in rows]})
+        return added
+
+    def _lint_setup_needed(self) -> bool:
+        """**這個專案要不要先建靜態檢查基礎**（9.2b）。
+
+        三個條件全成立才要：
+        1. 專案語言**有工具**（其他語言不建工具）；
+        2. **專案根目錄沒有對應的設定檔**。
+        """
+        language = self._lint_language()
+        if language == workflow.LANG_OTHER:
+            return False
+        config = workflow.lint_config_file_of(language)
+        if not config:
+            return False
+        return not os.path.isfile(os.path.join(self.root, config))
+
+    def _lint_setup_ready(self) -> bool:
+        """**施工單現在能不能派**（9.2b）：靜態檢查基礎建好了沒有。
+
+        - **其他語言**（9.2b 不建工具）→ 永遠可以派。
+        - **有對應的設定檔** → 可以派（既有設定檔不動它，只登記規則）。
+        - **沒有設定檔、而且這個專案適用建基礎** → **不可以派**（要先建基礎）。
+        """
+        if not self._lint_setup_needed():
+            return True
+        return False
+
+    def _ensure_lint_setup(self, report: Optional[Dict[str, Any]] = None) -> bool:
+        """**9.2b：派第一張施工單之前，先看有沒有靜態檢查基礎**。
+
+        回傳 True＝可以派施工單；False＝**暫緩派施工單**（已派一棒建基礎）。
+
+        - **不是引擎自己開的專案** → 這裡的事不管（§9.2 的適用範圍）。
+        - **已有設定檔的專案**：不派建基礎棒，**只把既有規則登記進表**。
+        - **沒有設定檔**：先派一棒建基礎（WORKER），設定檔建好才派施工單。
+        - **其他語言**：不建工具（9.2b）→ 沒有義務，也不派建基礎棒。
+        """
+        # 1) 建好了 → 把建基礎棒收掉（引擎看檔案判定完成）。
+        self._close_finished_lint_setup()
+        # 2) 有沒有施工單等著要派？沒有 → 不用管這件事。
+        pending = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM works w WHERE w.state = ?"
+            " AND w.awaiting_human = 0 AND COALESCE(w.superseded_by, '') = ''"
+            " AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.work_id = w.id"
+            " AND t.status = 'open')", (workflow.BUILD,)).fetchone()["n"]
+        if not pending:
+            return True
+        language = self._lint_language()
+        if language == workflow.LANG_OTHER:
+            # 其他語言不建工具 → 登記表留一列 `tool='none'` 並註明（9.2b）。
+            self._register_existing_lint_rules(language)
+            return True
+        if not self._lint_setup_needed():
+            # **已有設定檔：不動它，只登記既有規則。**
+            self._register_existing_lint_rules(language)
+            return True
+        # 3) 沒有設定檔 → 先派一棒建基礎（**不重複派**）。
+        self._dispatch_lint_setup(report, language)
+        return False
+
+    def _close_finished_lint_setup(self) -> None:
+        """**建基礎棒完成 → 收掉它**（引擎看對應設定檔有沒有出現）。"""
+        rows = self.conn.execute(
+            store.SQL_TASK_IDS_OPEN_BY_STAGE,
+            (workflow.STAGE_LINT_SETUP,)).fetchall()
+        if not rows:
+            return
+        language = self._lint_language()
+        config = workflow.lint_config_file_of(language)
+        if not config:
+            return
+        if not os.path.isfile(os.path.join(self.root, config)):
+            return
+        with store.tx(self.conn):
+            for row in rows:
+                store.mark_task_done(self.conn, row["id"])
+                store.journal(self.conn, "lint_setup.done", row["id"],
+                              detail={"config": config, "language": language})
+        self._register_existing_lint_rules(language)
+
+    def _dispatch_lint_setup(self, report: Dict[str, Any],
+                             language: str) -> Optional[str]:
+        """**派一棒「建靜態檢查基礎」**（9.2b）——派給 WORKER。"""
+        if self.conn.execute(
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
+                (workflow.STAGE_LINT_SETUP,)).fetchone()["n"]:
+            return None            # 已經有一棒開著 → **不重複派**
+        assigned = self._pick_free_session("WORKER")
+        if assigned is None:
+            return None
+        tool = workflow.lint_tool_of(language)
+        config = workflow.lint_config_file_of(language)
+        rules = workflow.lint_initial_rules_of(language)
+        with store.tx(self.conn):
+            task_id = store.next_id(self.conn, "tasks", "T", 6)
+            self.conn.execute(
+                store.SQL_TASK_INSERT_WORK_ONLY,
+                (task_id, None, workflow.STAGE_LINT_SETUP,
+                 assigned["session_id"], "WORKER", store.now(), store.now()))
+            text = prompts.render_lint_setup_prompt(
+                task_id, self.root, language, tool, config, rules)
+            self._enqueue_outbox(self.conn, task_id, "dispatch",
+                                 assigned["session_id"], "WORKER", task_id, text)
+            store.journal(self.conn, "lint_setup.dispatch", task_id,
+                          session_id=assigned["session_id"],
+                          detail={"language": language, "tool": tool,
+                                  "config": config, "rules": rules})
+        if report is not None:
+            report.setdefault("dispatched", []).append(
+                {"lint_setup": task_id, "task": task_id})
+        return task_id
 
     # ------------------------------------------------------------ ISSUE 套用
 
@@ -2928,7 +4151,7 @@ class Coordinator:
 
         assignments = ", ".join("%s = ?" % k for k in updates)
         cursor = self.conn.execute(
-            "UPDATE issues SET %s, version = version + 1, updated_at = ?"
+            "UPDATE issues SET %s, version = version + 1, updated_at = ?"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
             " WHERE id = ? AND version = ?" % assignments,
             tuple(updates.values()) + (store.now(), issue["id"], int(issue["version"])))
         if cursor.rowcount != 1:
@@ -2969,10 +4192,8 @@ class Coordinator:
         gaps: List[str] = []
         state = issue["state"]
         if state == workflow.ISSUE_RAISED:
-            for field in ("trigger_kind", "problem", "location", "tried", "impact",
-                          "question", "completion_criteria"):
-                if not str(payload.get(field) or "").strip():
-                    gaps.append(workflow.GAP_ISSUE_FIELD_MISSING)
+            gaps.extend(workflow.GAP_ISSUE_FIELD_MISSING for field in ("trigger_kind", "problem", "location", "tried", "impact",
+                          "question", "completion_criteria") if not str(payload.get(field) or "").strip())
         elif state == workflow.ISSUE_DESIGNING:
             gaps.extend(workflow.issue_solution_gaps(payload))
         elif state == workflow.ISSUE_HANDLING:
@@ -3149,8 +4370,7 @@ class Coordinator:
         if method_notes:
             lines.append("")
             lines.append("## 方法（怎麼做這件事）")
-            for item in method_notes:
-                lines.append("- %s" % item)
+            lines.extend("- %s" % item for item in method_notes)
         lines += [
             "",
             "## 怎麼交",
@@ -3294,7 +4514,7 @@ class Coordinator:
         try:
             result = verify(self.endpoint, submission["session_id"], message_id,
                              task["id"], dispatched_at, submitted_at, self.binary)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # 理由：回執查詢失敗要把原例外寫出來（不能只寫『查詢失敗』）
             # **把例外寫出來**（2026-12-04 live 實測）：舊版只寫「回執查詢失敗」
             # → 「程式壞了」跟「平台查不到」長得一樣 → 流程靜靜卡住，
             # 日誌裡只有 `unverified`，看不出真正原因是程式炸了。
@@ -3419,16 +4639,13 @@ class Coordinator:
         seat = self.conn.execute(
             "SELECT role, short_name FROM roles WHERE session_id = ?",
             (row["session_id"],)).fetchone()
-        fields: List[str] = []
-        for item in details:
-            if isinstance(item, dict) and item.get("field"):
-                fields.append(str(item["field"]))
+        fields: List[str] = [str(item["field"]) for item in details if isinstance(item, dict) and item.get("field")]
         reason = "；".join(workflow.GAP_HINTS.get(gap, gap) for gap in gaps)
         self.conn.execute(
             "INSERT INTO rejection_log(target_kind, target_id, submission_id, stage,"
             " session_id, role, short_name, gaps, fields, reason, payload,"
-            " target_snapshot, details, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " target_snapshot, details, project_code, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (target_kind, target_id, submission_id, row["stage"] or "",
              row["session_id"] or "",
              (seat["role"] if seat else ""),
@@ -3438,6 +4655,7 @@ class Coordinator:
              reason, row["payload"] or "{}",
              json.dumps(snapshot, ensure_ascii=False, default=str),
              json.dumps(details, ensure_ascii=False, default=str),
+             project.current_code(self.conn),
              store.now()))
 
     def _clear_awaiting(self, work_id: str) -> None:
@@ -3863,6 +5081,14 @@ class Coordinator:
         role = (workflow.WORK_STATES.get(state) or {}).get("role")
         if not role:
             return None
+        # **9.2b：靜態檢查基礎還沒建好 → 不派施工單**（先派建基礎棒）。
+        # 派施工單的兩條路（`_apply_work_submission` 直接建下一棒、
+        # `_dispatch_pending` 補派）**都走這裡** → 不會漏。
+        if state == workflow.BUILD:
+            if not self._lint_setup_ready():
+                return None
+            # **已有設定檔的專案：不動設定檔，只把既有規則登記進表**（冪等）。
+            self._register_existing_lint_rules(self._lint_language())
         work = workflow.load_work(conn, work_id)
         if work is None:
             return None
@@ -3939,9 +5165,36 @@ class Coordinator:
         status = self.session_engine_status(assigned["session_id"])
         if status.get("stale"):
             engine_hint = status.get("hint") or ""
+        extra = note or self._pending_rejection_note(conn, "work", work_id)
+        # **本專案既有的錯誤型態清單**（2026-12-31 完整規劃 10.3b 的裁決提示詞）：
+        # 修錯誤的工單在裁決棒要**逐字沿用**既有的型態寫法——
+        # 清單直接帶在提示詞裡，代理就不會自己改寫型態躲計數。
+        if (state == workflow.ADJUDICATE
+                and str(work.get("work_kind") or "") == workflow.WORK_KIND_BUGFIX):
+            patterns_text = prompts.render_error_patterns(self.conn)
+            if patterns_text:
+                extra = ("%s\n\n%s" % (extra, patterns_text)) if extra else patterns_text
+        # **驗證段落**（10.5e）：只插在施工、驗收、裁決三棒；
+        # **沒有任何檢查列時整段不出現**（不要印空段落）。
+        if state in workflow.VERIFICATION_GUARD_STAGES:
+            checks = conn.execute(
+                "SELECT id, property_text, status, last_result"
+                " FROM verification_checks ORDER BY id").fetchall()
+            verification_text = prompts.render_verification_prompt(
+                [dict(row) for row in checks])
+            if verification_text:
+                extra = ("%s\n\n%s" % (extra, verification_text)) if extra else verification_text
+        # **10.6e：設計、施工、裁決三棒各加一句「岔路要記列」的固定句**
+        # （規格逐字照抄；其他段落不要動）。
+        if state in (workflow.DESIGN, workflow.BUILD, workflow.ADJUDICATE):
+            extra = (("%s\n\n%s" % (extra, prompts.LOG_DECISION_REMINDER))
+                     if extra else prompts.LOG_DECISION_REMINDER)
+        # **9.1c：施工棒加一句固定句**（規格逐字照抄；其他棒不加）。
+        if state == workflow.BUILD:
+            extra = (("%s\n\n%s" % (extra, prompts.LINT_RULE_REMINDER))
+                     if extra else prompts.LINT_RULE_REMINDER)
         text = platform.build_dispatch_text(
-            {"id": task_id, "stage": state}, work, contract, role,
-            note or self._pending_rejection_note(conn, "work", work_id),
+            {"id": task_id, "stage": state}, work, contract, role, extra,
             skill=work.get("skill") or "",
             output_dir=output_dir,
             method_notes=prompts.method_note(state),
@@ -4246,17 +5499,14 @@ class Coordinator:
         - 還有 open 的 design_notes task → 不重派。
         - PLANNER 席位沒空閒 → 等下一輪。
         """
-        reported = self._reported_requirements()
-        pending = [rid for rid in self._undecomposed_requirements()
-                   if rid not in reported]
-        skipped = [rid for rid in self._skipped_requirements()
-                   if rid not in reported]
-        # **有訪談紀錄的需求**（2026-12-29 使用者指示：訪談結束就接這一關，
-        # 不等人確認需求）。已回報過的要扣掉（否則會一直重派）。
-        interviewed = [rid for rid in self._interviewed_requirements()
-                       if rid not in reported]
-        targets = pending + [rid for rid in skipped if rid not in pending]
-        targets += [rid for rid in interviewed if rid not in targets]
+        targets = self._design_notes_candidates()
+        skipped = [rid for rid in self._skipped_requirements() if rid in set(targets)]
+        # **派太多次就不再派**（規劃 §2.4a）：這一關硬擋拆單 →
+        # 規劃者不交件就永遠卡住 → 必須有上限＋讓人看得見。
+        stalled = self._design_notes_stalled_ids(targets)
+        for rid in stalled:
+            self._note_design_notes_stalled(rid)
+        targets = [rid for rid in targets if rid not in set(stalled)]
         if not targets:
             return
         if self.conn.execute(
@@ -4278,7 +5528,10 @@ class Coordinator:
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
             text = prompts.render_design_notes_prompt(
                 task_id, self.root, targets,
-                [rid for rid in targets if rid in skipped])
+                [rid for rid in targets if rid in skipped],
+                stalled=[{"requirement_id": rid,
+                          "dispatches": self._design_notes_dispatch_count(rid)}
+                         for rid in stalled])
             self._enqueue_outbox(self.conn, task_id, "dispatch",
                                  assigned["session_id"], "PLANNER", task_id, text)
             store.journal(self.conn, "design_notes.dispatch", task_id,
@@ -4308,8 +5561,19 @@ class Coordinator:
         #
         # 判斷綁在**這批需求**上（`_design_notes_covered`）→ 既有專案之後
         # 新增需求時，這一關會被派；完成才放行拆單（不會卡死在閘裡）。
+        #
+        # **卡住就放行**（規劃 §2.4c）：硬擋加無暴露是最壞組合 →
+        # 達上限的需求放行拆單，但**帶警告**（停滯變成可見的風險）。
+        stalled: List[Dict[str, Any]] = []
         if not self._design_notes_covered(pending):
-            return
+            reported = self._reported_requirements()
+            uncovered = [rid for rid in pending if rid not in reported]
+            stalled_ids = set(self._design_notes_stalled_ids(uncovered))
+            if not set(uncovered) <= stalled_ids:
+                return          # 還有「沒回報又沒卡住」的 → 照舊硬擋
+            stalled = [{"requirement_id": rid,
+                        "dispatches": self._design_notes_dispatch_count(rid)}
+                       for rid in uncovered]
         if self.conn.execute(
                 store.SQL_TASK_COUNT_OPEN_BY_STAGE,
                 (workflow.STAGE_DECOMPOSE,)).fetchone()["n"]:
@@ -4323,13 +5587,26 @@ class Coordinator:
                 store.SQL_TASK_INSERT_WORK_ONLY,
                 (task_id, None, workflow.STAGE_DECOMPOSE,
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
-            text = prompts.render_decompose_prompt(task_id, self.root)
+            text = prompts.render_decompose_prompt(task_id, self.root,
+                                                    stalled_design_notes=stalled)
             self._enqueue_outbox(self.conn, task_id, "dispatch",
                                  assigned["session_id"], "PLANNER", task_id, text)
             store.journal(self.conn, "decompose.dispatch", task_id,
                           session_id=assigned["session_id"],
                           detail={"requirements": pending,
                                   "confirmed": self._confirmed_requirement_ids()})
+            if stalled:
+                # **放行留痕**（規劃 §2.4c）：拆單是在「設計決策回報卡住」的
+                # 前提下發出去的 → 事後查得到是誰、哪幾條需求放行的。
+                store.journal(self.conn, "design_notes.bypassed", task_id,
+                              session_id=assigned["session_id"],
+                              detail={"requirements":
+                                      [item["requirement_id"] for item in stalled],
+                                      "dispatches":
+                                      {item["requirement_id"]: item["dispatches"]
+                                       for item in stalled},
+                                      "note": "設計決策回報卡住（達上限）→ "
+                                              "放行拆單並帶警告。"})
         report["dispatched"].append({"decompose": task_id, "task": task_id})
 
     def _undecomposed_requirements(self) -> List[str]:
@@ -4419,6 +5696,113 @@ class Coordinator:
         if not pending:
             return False
         return not (set(pending) - self._reported_requirements())
+
+    def _design_notes_dispatch_count(self, requirement_id: str) -> int:
+        """這一條需求**被派過幾次設計決策回報棒**（**自上次被回報之後**）。
+
+        **被回報過就歸零**（比照訪談棒）：需求一旦有 `design_notes.close`
+        的紀錄，它就不再需要回報 → 舊的失敗次數不該拖累它。
+
+        **依據**：journal 的 `design_notes.dispatch`（detail 帶 `requirements`）
+        與 `design_notes.close`（detail 帶 `requirements`）。
+        """
+        base = self._design_notes_reported_seq(requirement_id)
+        rows = self.conn.execute(
+            "SELECT seq, detail FROM journal WHERE op = 'design_notes.dispatch'"
+            " AND seq > ?", (base,)).fetchall()
+        count = 0
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if requirement_id in (detail.get("requirements") or []):
+                count += 1
+        return count
+
+    def _design_notes_reported_seq(self, requirement_id: str) -> int:
+        """這一條需求**最近一次被回報**的 journal seq（沒有 → 0）。"""
+        best = 0
+        rows = self.conn.execute(
+            "SELECT seq, detail FROM journal WHERE op = 'design_notes.close'"
+        ).fetchall()
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if requirement_id in (detail.get("requirements") or []):
+                best = max(best, int(row["seq"]))
+        return best
+
+    def _design_notes_stalled_ids(self, candidates: Optional[List[str]] = None) -> List[str]:
+        """**卡在設計決策回報的需求**（派太多次、一直沒被回報）。
+
+        `candidates` ＝ 要檢查的需求清單；沒給就用「還沒回報過的需求」。
+        """
+        if candidates is None:
+            candidates = self._design_notes_candidates()
+        out: List[str] = []
+        for rid in candidates:
+            if rid in out:
+                continue
+            if self._design_notes_dispatch_count(rid) >= DESIGN_NOTES_MAX_DISPATCHES:
+                out.append(rid)
+        return out
+
+    def design_notes_stalled_requirements(self) -> List[Dict[str, Any]]:
+        """**卡在設計決策回報的需求**（規劃 §2.4b）→ 讓人看得到。
+
+        **人的出口**：`fbf.py design-notes complete --id <需求 ID>
+        --file <檔>` 手動補上回報 → 那條需求就不再卡住。
+        """
+        out: List[Dict[str, Any]] = [{"requirement_id": rid,
+                        "dispatches": self._design_notes_dispatch_count(rid),
+                        "reason": "design_notes.stalled",
+                        "hint": "用 `fbf.py design-notes complete --id %s"
+                                " --file <檔>` 手動補設計決策回報" % rid} for rid in self._design_notes_stalled_ids()]
+        return out
+
+    def _note_design_notes_stalled(self, requirement_id: str) -> None:
+        """**卡住了 → 留痕一次**（journal `design_notes.stalled`）。
+
+        **只留一次**：同一條需求不會每趟 tick 都寫一筆。
+        """
+        dispatches = self._design_notes_dispatch_count(requirement_id)
+        if dispatches < DESIGN_NOTES_MAX_DISPATCHES:
+            return
+        rows = self.conn.execute(
+            "SELECT detail FROM journal WHERE op = 'design_notes.stalled'"
+            " AND target_id = ?", (requirement_id,)).fetchall()
+        if rows:
+            return
+        with store.tx(self.conn):
+            store.journal(self.conn, "design_notes.stalled", requirement_id,
+                          detail={"requirement_id": requirement_id,
+                                  "dispatches": dispatches,
+                                  "limit": DESIGN_NOTES_MAX_DISPATCHES,
+                                  "note": "這一條需求被派了 %d 次設計決策回報棒都沒被回報"
+                                          " → 不再派了（避免無限迴圈）；"
+                                          "拆單會帶警告放行，人可手動補回報。"
+                                          % dispatches})
+
+    def _design_notes_candidates(self) -> List[str]:
+        """**還沒回報過設計決策的需求**（三個來源，依序）。
+
+        - pending：已確認、還沒拆成工單。
+        - skipped：decompose 進行中才確認的（事後補報）。
+        - interviewed：有訪談紀錄的（訪談結束就接這一關，不等人確認需求）。
+        """
+        reported = self._reported_requirements()
+        pending = [rid for rid in self._undecomposed_requirements()
+                   if rid not in reported]
+        skipped = [rid for rid in self._skipped_requirements()
+                   if rid not in reported]
+        interviewed = [rid for rid in self._interviewed_requirements()
+                       if rid not in reported]
+        targets = pending + [rid for rid in skipped if rid not in pending]
+        targets += [rid for rid in interviewed if rid not in targets]
+        return targets
 
     def _design_notes_requirements_of(self, task_id: str) -> List[str]:
         """這一棒處理的是哪幾條需求（派工時記在 journal 的 `requirements`）。
@@ -4733,6 +6117,34 @@ class Coordinator:
             store.journal(self.conn, "design_notes.close", task_id,
                           session_id=session_id,
                           detail={"notes": notes, "requirements": requirements})
+
+    def record_design_notes(self, requirement_ids: List[str], notes: str,
+                            session_id: str = "") -> Dict[str, Any]:
+        """**人手动補設計決策回報**（規劃 §2.4b 的人類出口）。
+
+        這一關卡住時（派滿 `DESIGN_NOTES_MAX_DISPATCHES` 次都沒回報）→
+        引擎不再重派 → 人可以自己把那份清單寫下來補上。
+        **寫進 journal 的 `design_notes.close`** → 「回報過沒有」的判斷
+        （`_reported_requirements`）就認它 → 那條需求不再卡住。
+
+        **只追加**（跟 `complete_design_notes` 同一種紀錄形狀），
+        補上之後計數歸零（`_design_notes_dispatch_count` 自上次回報起算）。
+        """
+        ids = [str(x).strip() for x in (requirement_ids or []) if str(x).strip()]
+        if not ids:
+            raise ValueError("要指定需求編號（--id）")
+        if not (notes or "").strip():
+            raise ValueError("要交出清單（真的沒有，也要明講「沒有」）")
+        with store.tx(self.conn):
+            for rid in ids:
+                if not self.conn.execute(
+                        "SELECT 1 FROM requirements WHERE id = ?", (rid,)).fetchone():
+                    raise ValueError("找不到需求 %s" % rid)
+            store.journal(self.conn, "design_notes.close", ids[0],
+                          session_id=session_id, actor="human",
+                          detail={"notes": notes, "requirements": ids,
+                                  "note": "人手动補設計決策回報"})
+        return {"ok": True, "requirements": ids}
 
     def complete_grill_notes(self, task_id: str, session_id: str,
                              interview: Any) -> None:
@@ -5090,15 +6502,13 @@ class Coordinator:
 
         回傳每個問題一筆：code／kind／id／message／age_minutes。
         """
-        problems: List[Dict[str, Any]] = []
 
         def _age(ts: Optional[str]) -> float:
             return _age_minutes(ts)
 
         # 1) 派不出去：沒有席位
-        for item in self.unassigned_targets():
-            problems.append({"code": "no_seat", "kind": item["kind"], "id": item["id"],
-                             "message": item["message"], "age_minutes": 0})
+        problems: List[Dict[str, Any]] = [{"code": "no_seat", "kind": item["kind"], "id": item["id"],
+                             "message": item["message"], "age_minutes": 0} for item in self.unassigned_targets()]
 
         # 2) 有開著的 task，但派工送不到（session 不在角色表 → 換過人或死掉了）
         rows = self.conn.execute(
@@ -5409,12 +6819,9 @@ class Coordinator:
         判準：前置工單還沒結案 → 這張單現在誰都接不到
         （與 `_dispatch_pending` 的 depends_on 判斷同義）。
         """
-        blocked: List[str] = []
-        for row in self.conn.execute(
+        blocked: List[str] = [str(row["id"]) for row in self.conn.execute(
                 store.SQL_WORK_LIVE_IDS,
-                (workflow.CLOSED,)).fetchall():
-            if self._waiting_predecessors(row["id"], row["depends_on"]):
-                blocked.append(str(row["id"]))
+                (workflow.CLOSED,)).fetchall() if self._waiting_predecessors(row["id"], row["depends_on"])]
         return blocked
 
     def _idle_roles(self) -> List[str]:
@@ -5512,7 +6919,7 @@ class Coordinator:
             # 與 `project_review.reopen`（引擎重開的）都不算。
             actions = ["project_review.%s" % a for a in workflow.PR_REVIEW_ACTIONS]
             row = self.conn.execute(
-                "SELECT MAX(ts) AS t FROM journal WHERE op IN (%s) AND target_id = ?"
+                "SELECT MAX(ts) AS t FROM journal WHERE op IN (%s) AND target_id = ?"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
                 % ",".join("?" * len(actions)), actions + [target_id]).fetchone()
         else:
             row = self.conn.execute(
@@ -5548,7 +6955,7 @@ class Coordinator:
                   "project_review": "project_review_id",
                   "post_close": "post_close_id"}[kind]
         rows = self.conn.execute(
-            "SELECT j.ts AS ts FROM journal j JOIN tasks t ON t.id = j.target_id"
+            "SELECT j.ts AS ts FROM journal j JOIN tasks t ON t.id = j.target_id"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
             " WHERE j.op = 'task.stalled' AND t.%s = ?" % column,
             (target_id,)).fetchall()
         last = self._last_report_ts(kind, target_id)
@@ -5802,6 +7209,9 @@ class Coordinator:
 
     def _dispatch_pending(self, report: Dict[str, Any]) -> None:
         """派發目前里程碑中尚無開啟任務的工單。"""
+        # **9.2b：派第一張施工單之前，先看有沒有靜態檢查基礎。**
+        # 沒有 → 先派「建靜態檢查基礎」棒，**暫緩派施工單**。
+        lint_ready = self._ensure_lint_setup(report)
         rows = self.conn.execute(
             "SELECT * FROM works w WHERE state <> ? AND awaiting_human = 0"
             " AND COALESCE(w.superseded_by, '') = ''"
@@ -5845,7 +7255,20 @@ class Coordinator:
                         self._note_milestone_gate(work, current, report)
                         continue  # 還沒輪到這一段
                 backlog = work["state"] == workflow.BACKLOG
+                # **派工前的最後一道過濾**（10.5b）：用 `dispatchable` 判定
+                # 「這張單現在可不可以派」——查詢形狀不改，這裡是第二道防線。
+                open_tasks = self.conn.execute(
+                    "SELECT COUNT(*) AS n FROM tasks WHERE work_id = ?"
+                    " AND status = 'open'", (work["id"],)).fetchone()["n"]
+                if not workflow.dispatchable(work["state"],
+                                             work.get("superseded_by") or "",
+                                             int(open_tasks)):
+                    continue
                 stage = workflow.DESIGN if backlog else work["state"]
+                if stage == workflow.BUILD and not lint_ready:
+                    # **9.2b：靜態檢查基礎還沒建好 → 暫緩派施工單。**
+                    # （建基礎棒已經派了；設定檔出現後引擎會收掉它再派施工單。）
+                    continue
                 task_id = self._create_task_for_state(work["id"], stage, self.conn, bump=backlog)
             if task_id:
                 report["dispatched"].append({"work": work["id"], "task": task_id})
@@ -5936,7 +7359,7 @@ class Coordinator:
         if cached is None:
             try:
                 cached = platform.scan_host_sessions()
-            except Exception:
+            except Exception:  # noqa: BLE001  # 理由：掃不到就當沒有快取
                 cached = []
             self._host_sessions_cache = cached
         return cached
@@ -6137,7 +7560,7 @@ class Coordinator:
             stage_title = (workflow.WORK_STATES.get(row["stage"]) or {}).get("title") or row["stage"]
 
             count += 1
-            anchor = "WU%s" % hashlib.sha1(
+            anchor = "WU%s" % hashlib.sha1(  # noqa: S324  # 理由：只用來比對內容（指紋／去重），不是安全用途
                 ("%s:%d" % (task_id, count)).encode("utf-8")).hexdigest()[:12]
             # **這一輪的 message_id 也由引擎發**（agent 照抄就不會撞車——
             # 實測 2026-11-25：agent 自己編的 id 重複 → 被 receipt.message_reused 退件）。
@@ -6495,7 +7918,7 @@ class Coordinator:
             self._counter_set("global_wake_at", int(now))
             for seat in targets:
                 session_id = seat["session_id"] or ""
-                anchor = "GW%s" % hashlib.sha1(
+                anchor = "GW%s" % hashlib.sha1(  # noqa: S324  # 理由：只用來比對內容（指紋／去重），不是安全用途
                     ("%s:%s" % (session_id, anchor_base)).encode("utf-8")).hexdigest()[:12]
                 self._enqueue_outbox(self.conn, anchor, "global_wake", session_id,
                                      seat["role"] or "", session_id,
@@ -6584,7 +8007,7 @@ class Coordinator:
             if not has_history:
                 continue
 
-            anchor = "CP%s" % hashlib.sha1(
+            anchor = "CP%s" % hashlib.sha1(  # noqa: S324  # 理由：只用來比對內容（指紋／去重），不是安全用途
                 ("%s:%d" % (session_id, int(now))).encode("utf-8")).hexdigest()[:12]
             mode = compact.mode_of(self.conn)
             command, note = compact.command_for(seat["agent"] or "", mode)
@@ -7070,6 +8493,11 @@ class Coordinator:
             lines.append("  原因：%s" % (item.get("reason") or "-"))
         if not summary["rejections"]:
             lines.append("（沒有退件紀錄——沒有可復盤的東西）")
+        # **10.6c／10.6d／10.6e：結案判定棒的紀錄段落**
+        # （對帳清單逐項帶入＋本輪紀錄全文＋跨模型審查要求＋只追加提醒）。
+        lines += ["", prompts.render_execution_log_prompt(
+            build_log_reconciliation(self.conn, summary["project_code"]),
+            workflow.execution_log_rows(self.conn, summary["project_code"]))]
         lines += [
             "",
             "**引用退件時請寫「退件 #N」，並照抄它的階段**——"
@@ -7090,7 +8518,7 @@ class Coordinator:
             "",
             "交件方式：用 MCP 工具回報（不是 CLI）。",
             "  fbflow_report_project_review(task_id, expected_version, action, reason,"
-            " new_works, improvements)",
+            " new_works, improvements, log_reconciliation)",
             "  task_id 用上面那個；expected_version 也用上面那個。",
             "",
             "讀取：",
@@ -7099,10 +8527,176 @@ class Coordinator:
         ]
         return "\n".join(lines)
 
+    # ------------------------------------------------- 只追加決策紀錄（10.6）
+
+    def _log_reconciliation_items(self) -> List[Dict[str, Any]]:
+        """**這一輪的對帳清單**（派提示詞與驗交件共用同一份）。"""
+        return build_log_reconciliation(self.conn, project.current_code(self.conn))
+
+    def _project_output_paths(self) -> List[str]:
+        """**這個專案所有工單的產物路徑**（專案層級決定的證據指標候選）。"""
+        paths: List[str] = []
+        for row in self.conn.execute(
+                "SELECT id FROM works ORDER BY id").fetchall():
+            paths.extend(workflow.log_candidate_paths(self.conn, str(row["id"])))
+        return paths
+
+    def _check_log_reconciliation(self, reconciliation: Any) -> Dict[str, Any]:
+        """**驗證結案對帳欄位**（規格 10.6c）。
+
+        回傳 `{"ok": bool, "code": ..., "message": ..., "details": ...}`；
+        `ok` 為真時，`backfills` 是**要補記的列**（驗過了，還沒落表）。
+        """
+        items = self._log_reconciliation_items()
+        expected = [str(item["key"]) for item in items]
+        if not isinstance(reconciliation, list):
+            return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                    "message": ("log_reconciliation 必須是陣列，逐項對應清單的每一個 key"
+                                "（%s）" % ("、".join(expected) or "（本輪沒有項目）")),
+                    "details": {"expected": expected}}
+        given: Dict[str, Dict[str, Any]] = {}
+        for entry in reconciliation:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("key") or "")
+            if key:
+                given[key] = entry
+        missing = [key for key in expected if key not in given]
+        if missing:
+            return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                    "message": ("log_reconciliation 漏了 %s——清單上每一個 key 都要對應一筆"
+                                "（logged／backfilled／not_a_decision）" % "、".join(missing)),
+                    "details": {"missing": missing, "expected": expected}}
+        marker = workflow.current_execution_marker(self.conn)
+        code = project.current_code(self.conn)
+        backfills: List[Dict[str, Any]] = []
+        for item in items:
+            key = str(item["key"])
+            entry = given[key]
+            status = str(entry.get("status") or "")
+            if status not in workflow.LOG_RECONCILIATION_STATUSES:
+                return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                        "message": ("%s 的 status 不合法（%s）——只能三選一："
+                                    "logged／backfilled／not_a_decision"
+                                    % (key, status or "（空）")),
+                        "details": {"key": key, "status": status}}
+            if status == "logged":
+                log_id = entry.get("log_id")
+                try:
+                    log_id_int = int(log_id)
+                except (TypeError, ValueError):
+                    log_id_int = 0
+                row = self.conn.execute(
+                    "SELECT id, run_marker FROM execution_log WHERE id = ?",
+                    (log_id_int,)).fetchone()
+                if row is None:
+                    return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                            "message": ("%s 的 status 是 logged，但 log_id=%s 沒有那一列"
+                                        % (key, log_id)),
+                            "details": {"key": key, "log_id": log_id}}
+                if str(row["run_marker"] or "") != marker \
+                        and not str(row["run_marker"] or "").startswith(code + "@"):
+                    return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                            "message": ("%s 的 log_id=%s 屬於別的輪次，不是本輪的紀錄"
+                                        % (key, log_id_int)),
+                            "details": {"key": key, "log_id": log_id_int}}
+                superseded = self.conn.execute(
+                    "SELECT id FROM execution_log WHERE supersedes_id = ? LIMIT 1",
+                    (log_id_int,)).fetchone()
+                if superseded is not None:
+                    return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                            "message": ("%s 的 log_id=%s 已被取代——只能指向未被取代的列"
+                                        % (key, log_id_int)),
+                            "details": {"key": key, "log_id": log_id_int}}
+                continue
+            if status == "not_a_decision":
+                if not str(entry.get("reason") or "").strip():
+                    return {"ok": False,
+                            "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                            "message": ("%s 的 status 是 not_a_decision，但沒寫 reason"
+                                        "（要說明為什麼這一項不是岔路決定）" % key),
+                            "details": {"key": key}}
+                continue
+            # status == "backfilled"
+            backfill = entry.get("backfill")
+            if not isinstance(backfill, dict):
+                return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                        "message": ("%s 的 status 是 backfilled，但沒有 backfill 物件"
+                                    "（{stage, work_id, decision, reason, evidence_ref}）"
+                                    % key),
+                        "details": {"key": key}}
+            decision = str(backfill.get("decision") or "").strip()
+            reason = str(backfill.get("reason") or "").strip()
+            evidence_ref = str(backfill.get("evidence_ref") or "").strip()
+            if not decision:
+                return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                        "message": ("%s 的 backfill 缺 decision（補記也要寫明決定了什麼）"
+                                    % key),
+                        "details": {"key": key}}
+            if not evidence_ref:
+                # **補記也是一列決定**——證據照常驗，**不准因為是補記就放寬**。
+                return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                        "message": ("%s 的 backfill 缺 evidence_ref——"
+                                    "證據指標照 10.6b 驗，不准因為是補記就放寬" % key),
+                        "details": {"key": key}}
+            if workflow.LOG_RECONCILIATION_REASON_MARK not in reason:
+                return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                        "message": ("%s 的 backfill.reason 必須註明「%s」並附上原決定時間"
+                                    % (key, workflow.LOG_RECONCILIATION_REASON_MARK)),
+                        "details": {"key": key}}
+            if not re.search(r"\d{4}-\d{2}-\d{2}", reason):
+                return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                        "message": ("%s 的 backfill.reason 沒寫原決定時間"
+                                    "（要寫那個決定的日期時間）" % key),
+                        "details": {"key": key}}
+            payload = {
+                "stage": workflow.LOG_STAGE_RECONCILIATION,
+                "decision": decision, "reason": reason,
+                "evidence_ref": evidence_ref,
+                "work_id": str(backfill.get("work_id") or "").strip() or None,
+                "outcome": workflow.LOG_RECONCILIATION_OUTCOME,
+                "run_marker": marker,
+            }
+            problems = workflow.execution_log_gaps(
+                self.conn, workflow.execution_log_project_root(self.conn), payload)
+            if problems:
+                return {"ok": False, "code": workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                        "message": ("%s 的 backfill 證據解不開（%s）——補記不准放寬"
+                                    % (key, "、".join(problems))),
+                        "details": {"key": key, "gaps": problems}}
+            backfills.append(payload)
+        return {"ok": True, "backfills": backfills}
+
+    def _check_log_review(self) -> Dict[str, Any]:
+        """**本輪最新的審查列必須是 pass**（規格 10.6d）。
+
+        沒有審查列、或最新一列是 `attention` → 整批退回。
+        """
+        rows = [row for row in workflow.execution_log_rows(
+            self.conn, project.current_code(self.conn))
+            if str(row.get("stage") or "") == workflow.LOG_STAGE_REVIEW]
+        if not rows:
+            return {"ok": False, "code": workflow.GAP_LOG_REVIEW_MISSING,
+                    "message": ("本輪還沒有跨模型審查列——結案前要先找**另一個模型**審本輪紀錄，"
+                                "用 fbflow_execution_log_review 寫一列"
+                                "（decision='跨模型審查：<模型名>'、"
+                                "reason 寫需注意段落或恰好「無需注意」、"
+                                "outcome 只能是 pass／attention）。")}
+        latest = rows[-1]
+        if str(latest.get("outcome") or "") != workflow.LOG_REVIEW_PASS:
+            return {"ok": False, "code": workflow.GAP_LOG_REVIEW_MISSING,
+                    "message": ("本輪最新一列審查（#%s）的 outcome 是 %s，不是 pass——"
+                                "先處理審查指出的段落，再補一列新的 pass 審查列"
+                                "（不要改舊的審查列）。"
+                                % (latest.get("id"), latest.get("outcome") or "空")),
+                    "details": {"log_id": latest.get("id")}}
+        return {"ok": True}
+
     def apply_project_review(self, task_id: str, expected_version: int,
                              session_id: str, action: str, reason: str = "",
                              new_works: Optional[List[Dict[str, Any]]] = None,
-                             improvements: Optional[List[Dict[str, Any]]] = None
+                             improvements: Optional[List[Dict[str, Any]]] = None,
+                             log_reconciliation: Optional[List[Dict[str, Any]]] = None
                              ) -> Dict[str, Any]:
         """套用專案結案檢視結果（**PLANNER 判定 + 引擎復盤同一棒**）。
 
@@ -7120,6 +8714,11 @@ class Coordinator:
         - `await_human`：停等人裁決。
 
         **改善建議**（復盤產出）→ 存進 `engine_improvements` 表。
+
+        **10.6c／10.6d 的結案要求**：動作是 `complete` 時，交件要帶
+        `log_reconciliation`（逐項對帳）＋本輪要有**未被取代的跨模型審查列**
+        且最新一列是 `pass`。兩項都過才套用結案判定——**不准先結案再補對帳**。
+        動作不是 `complete`（補工單、等人裁決）**不要求**審查列，不擋其他出路。
         """
         if action not in workflow.PR_REVIEW_ACTIONS:
             return {"ok": False, "code": "action.invalid",
@@ -7153,6 +8752,22 @@ class Coordinator:
                         "message": "版本不符（正本是 %d，你送的是 %d）"
                                    % (int(row["version"]), int(expected_version)),
                         "current_version": int(row["version"])}
+
+            # **10.6c／10.6d 的結案要求**（驗不過就不套用結案判定）。
+            # 動作不是 `complete` → 不要求審查列，不擋其他出路。
+            pending_backfills: List[Dict[str, Any]] = []
+            if action == workflow.PR_COMPLETE:
+                check = self._check_log_reconciliation(log_reconciliation)
+                if not check["ok"]:
+                    return {"ok": False, "code": check["code"],
+                            "message": check["message"],
+                            "details": check.get("details") or {}}
+                review = self._check_log_review()
+                if not review["ok"]:
+                    return {"ok": False, "code": review["code"],
+                            "message": review["message"],
+                            "details": review.get("details") or {}}
+                pending_backfills = list(check.get("backfills") or [])
 
             # **復盤產出**：引擎改善建議（存新表，網頁顯示、CLI 可讀）。
             saved_improvements = []
@@ -7221,8 +8836,9 @@ class Coordinator:
                             list(item.get("expected_outputs") or []),
                             str(item.get("milestone_id") or ""), depends_on=item.get("depends_on"),
                             validation_layers=layers,
-                            layer_ownership=item.get("layer_ownership"))
-                    except ValueError as exc:
+                            layer_ownership=item.get("layer_ownership"),
+                            work_kind=str(item.get("work_kind") or ""))
+                    except (ValueError, TypeError) as exc:
                         return {"ok": False, "code": "work.create_failed",
                                 "message": str(exc)}
                     created_works.append(work_id)
@@ -7244,6 +8860,22 @@ class Coordinator:
                                   detail={"reason": reason,
                                           "improvements": saved_improvements,
                                           "new_works": created_works})
+            # **10.6c：漏記的岔路在這裡補記**（驗過了才寫）。
+            # `stage` 由引擎改寫成 `reconciliation`、`outcome` 寫 `backfilled`。
+            for payload in pending_backfills:
+                workflow.append_execution_log(
+                    self.conn, workflow.LOG_STAGE_RECONCILIATION,
+                    str(payload.get("decision") or ""),
+                    reason=str(payload.get("reason") or ""),
+                    evidence_ref=str(payload.get("evidence_ref") or ""),
+                    work_id=payload.get("work_id"),
+                    outcome=workflow.LOG_RECONCILIATION_OUTCOME)
+            # **10.6b：專案結案判定自動記一列**（專案層級的決定 → work_id 留空）。
+            workflow.log_auto_decision(
+                self.conn, {"id": ""}, workflow.STAGE_PROJECT_REVIEW,
+                "專案結案判定：%s" % action,
+                reason or "（未寫理由）",
+                extra_paths=self._project_output_paths())
             if action == workflow.PR_COMPLETE:
                 self._save_closure_stats(project.review_id(self.conn))
             store.journal(self.conn, "project_review.%s" % action, project.review_id(self.conn),
@@ -7309,6 +8941,15 @@ class Coordinator:
                 store.SQL_TASK_COUNT_OPEN_BY_STAGE,
                 (workflow.STAGE_POST_CLOSE,)).fetchone()["n"]:
             return None
+        # **總清棒要先完成**（2026-12-31 完整規劃 7.5c）：
+        # 本輪有修錯誤工單或證據包 E19 殘留大於 0 → 總清棒先跑，
+        # 沒跑完不准派復盤棒（順序反了：復盤會在殘留還在時就定案）。
+        if self._error_cleanup_pending():
+            return None
+        # **9.3 閘門 3**：全庫還有靜態檢查違規 → **不准進復盤棒**。
+        # （先清或逐處豁免附理由；清掉之後下一趟 tick 就放行。）
+        if self._lint_blocking_violations():
+            return None
         # **專案必須真的結案了**——還在審視或停等人裁決時不問。
         review = self.conn.execute(
             store.SQL_PROJECT_REVIEW_STATE_BY_ID,
@@ -7344,19 +8985,27 @@ class Coordinator:
         if assigned is None:
             return None
         with store.tx(self.conn):
+            # **證據包先算好**（2026-12-31 完整規劃 6.2b）：
+            # 結案後那一棒派工前，引擎先從資料庫把證據算出來 →
+            # 存進 `post_close_reviews.evidence_pack`，提示詞帶摘要表。
+            # **沒有證據的建議守衛會退回**（6.3a）→ 建議不能憑印象。
+            code = project.current_code(self.conn)
+            pack = evidence_pack.build_evidence_pack(self.conn, code)
+            pack_text = json.dumps(pack, ensure_ascii=False)
             if row is None:
                 self.conn.execute(
                     "INSERT INTO post_close_reviews(id, state, version, answers,"
-                    " created_at, updated_at) VALUES (?,?,1,'{}',?,?)",
+                    " evidence_pack, created_at, updated_at) VALUES (?,?,1,'{}',?,?,?)",
                     (project.post_close_id(self.conn), workflow.PCR_ASKED,
-                     store.now(), store.now()))
+                     pack_text, store.now(), store.now()))
                 version = 1
             else:
                 version = int(row["version"]) + 1
                 self.conn.execute(
                     "UPDATE post_close_reviews SET state = ?, version = ?,"
-                    " updated_at = ? WHERE id = ?",
-                    (workflow.PCR_ASKED, version, store.now(), project.post_close_id(self.conn)))
+                    " evidence_pack = ?, updated_at = ? WHERE id = ?",
+                    (workflow.PCR_ASKED, version, pack_text,
+                     store.now(), project.post_close_id(self.conn)))
             task_id = store.next_id(self.conn, "tasks", "T", 6)
             self.conn.execute(
                 "INSERT INTO tasks(id, work_id, issue_id, milestone_id, project_review_id,"
@@ -7365,7 +9014,7 @@ class Coordinator:
                 " VALUES (?,NULL,NULL,NULL,NULL,?,?,?,?, 'open', ?, ?)",
                 (task_id, project.post_close_id(self.conn), workflow.STAGE_POST_CLOSE,
                  assigned["session_id"], "PLANNER", store.now(), store.now()))
-            text = self._post_close_prompt(version, task_id)
+            text = self._post_close_prompt(version, task_id, pack)
             self._enqueue_outbox(self.conn, task_id, "dispatch",
                                  assigned["session_id"], "PLANNER", project.post_close_id(self.conn), text)
             store.journal(self.conn, "post_close.ask", project.post_close_id(self.conn),
@@ -7376,34 +9025,73 @@ class Coordinator:
                 {"review": project.post_close_id(self.conn), "task": task_id})
         return task_id
 
-    def _post_close_prompt(self, version: int, task_id: str) -> str:
-        """**結案後的詢問提示詞**——要 PLANNER 去問 USER 三個問題。
+    def _post_close_prompt(self, version: int, task_id: str,
+                           pack: Optional[Dict[str, Any]] = None) -> str:
+        """**結案後的詢問提示詞**——要 PLANNER 去問 USER。
 
         **寫成「去問 USER」而不是「去做」**：這是給人的決定，不是引擎能替人做的。
+
+        **結構（2026-12-31 完整規劃 7.2a）**：證據表 → 歷輪未處理 → 逐項問 →
+        三類產出格式 → 宣告不要。**不是三個是非題**——要逐項提出候選建議，
+        每條引用證據編號，讓使用者逐項同意、否決或修改。
         """
+        code = project.current_code(self.conn)
+        # **工單清單只列本輪**（2026-12-31 完整規劃 6.2b），
+        # 超過 20 張要註明總數與截斷——**不准靜默截斷**。
         works = self.conn.execute(
-            "SELECT id, title, skill FROM works ORDER BY id").fetchall()
+            "SELECT id, title, skill FROM works WHERE project_code = ? ORDER BY id",
+            (code,)).fetchall()
         skills = sorted({(row["skill"] or "") for row in works if row["skill"]})
         lines = [
-            "【FBF ENGINE 結案後改善詢問】",
+            "【FBF ENGINE 結案後復盤】",
             "task_id: %s" % task_id,
             "expected_version: %s" % version,
             "",
-            "專案已結案。**現在請你去問 USER 三個問題**（一次問完）：",
+            "專案已結案。**現在請你去問 USER**——把下面的證據呈現給 USER，"
+            "**逐項**提出候選建議。",
             "",
-            "1. 要不要產生 **MCP 改善意見**（這次流程中，引擎哪裡該改）？",
-            "2. 要不要產生 **搭配 SKILL 的改善意見**（這個專案 SKILL 哪裡該改）？",
-            "3. 要不要**從這次工作分析出新的 SKILL**（這次的工作型態值得獨立成一個 SKILL）？",
-            "",
-            "**三個都可以不要**——USER 說不要就完全不要，不要為了交差而硬做。",
-            "",
-            "本次專案工單：",
+            "三種產出：**MCP 改善意見**（這次流程中，引擎哪裡該改）、"
+            "**SKILL 的改善意見**（這個專案 SKILL 哪裡該改）、"
+            "**新的 SKILL**（這次的工作型態值得獨立成一個 SKILL）。",
+            "**三種都可以不要**——USER 說不要就完全不要，不要為了交差而硬做。",
+        ]
+
+        # 1. 證據包摘要表
+        lines += ["", "## 一、本輪證據（引擎已從資料庫算好）", ""]
+        if pack:
+            lines.append(evidence_pack.pack_summary(pack))
+            open_items = []
+            for item in pack.get("items", []):
+                if item.get("id") == "E16":
+                    open_items = (item.get("value") or {}).get("open_items") or []
+            if open_items:
+                lines += ["", "## 二、歷輪未處理的建議（不要重複提）", ""]
+                for row in open_items:
+                    lines.append("  - %s｜%s｜%s｜提出於 %s" % (
+                        row.get("id", ""), row.get("kind", ""),
+                        row.get("target", ""), row.get("created_at", "")))
+            else:
+                lines += ["", "## 二、歷輪未處理的建議", "", "（沒有）"]
+            lines += ["", "## 三、怎麼問", "",
+                      "1. **先把上面的證據發現呈現給 USER**（有數字、有分母、有近似標記）。",
+                      "2. **逐項提出候選建議**——一次一項，不要一次丟一整包。",
+                      "3. 每條候選**必須寫明引用哪個證據編號**（例如 E1、E9）。",
+                      "4. USER **逐項**同意、否決或修改。**否決的也要記錄**（見下面格式）。",
+                      "5. USER 沒提到的類別，如果要宣告「不要」，要在交件的 `declined` 裡明講。"]
+        else:
+            lines += ["", "（本輪沒有證據資料）"]
+
+        lines += [
+            "", "## 本輪工單（%d 張）" % len(works),
         ]
         for row in works[:20]:
             lines.append("  - %s %s" % (row["id"], row["title"]))
+        if len(works) > 20:
+            lines.append("  （共 %d 張，只列前 20 張）" % len(works))
         if skills:
             lines.append("")
             lines.append("本次用到的專案 SKILL：%s" % "、".join(skills))
+
         lines += [
             "",
             "## USER 回答後要回的東西",
@@ -7411,13 +9099,23 @@ class Coordinator:
             "用 MCP 工具回報（不是 CLI）：",
             "  fbflow_report_post_close(task_id, expected_version, answers, session_uuid)",
             "",
-            "`answers` 是物件，三個 key 都可以有：",
-            "  mcp_improvements     陣列，每筆 {target, suggestion, reason}",
-            "  skill_improvements   陣列，每筆 {skill, target, suggestion, reason}",
-            "  new_skill            物件 {name, purpose, source}",
+            "`answers` 是物件：",
+            "  mcp_improvements     陣列，每筆 {target, suggestion, reason, evidence_refs, user_words}",
+            "  skill_improvements   陣列，每筆 {skill, target, suggestion, reason, evidence_refs, user_words}",
+            "  new_skill            陣列，每筆 {name, purpose, source, evidence_refs, user_words}",
+            "  rejected             陣列，每筆 {target, suggestion, reason, evidence_refs}（USER 否決的）",
+            "  declined             陣列，元素是 mcp_improvements／skill_improvements／new_skill",
             "",
-            "USER 說不要的那一項**就不要給**（省略那個 key 即可）。"
-            "全部不要就交 `{}`。",
+            "`evidence_refs` 是**證據編號陣列**（至少一筆，例如 [\"E1\"]）。",
+            "**沒有引用編號的建議交不進去**——這是為了讓建議不是憑印象。",
+            "若這條建議是 USER 直接提出、沒有對應證據，`evidence_refs` 填 [\"user\"]，"
+            "並且 `user_words` 要有 USER 的原話。",
+            "",
+            "`user_words` 填** USER 對這條的原話**（例如「同意」）。",
+            "**不要把建議全文貼進去冒充原話**——事後查得出哪句是人說的。",
+            "",
+            "**三類都可以沒有**——但必須是 USER 明確說不要，"
+            "並在 `declined` 裡宣告那一類。**沒問過的不算「不要」。**",
             "",
             "**新 SKILL 不在這裡生成**——它要用 Claude Code 的 skill 建立工具做。",
             "你只要把**需求**交上來（name／purpose／source），生成是另一個工具鏈的事。",
@@ -7465,7 +9163,25 @@ class Coordinator:
         # **只認已知的 key**——多送的不理會，避免塞垃圾進表。
         picked = {k: answers.get(k) for k in workflow.PCR_ANSWERS
                   if answers.get(k)}
+        # **證據引用守衛**（2026-12-31 完整規劃 6.3a）：
+        # 每條建議都要引用本輪證據包裡存在的編號。
+        # **使用者原話直接提出的**可免引用，但要填 ["user"] 且有 `user_words`。
+        evidence_ids = self._post_close_evidence_ids()
+        gaps = workflow.check_post_close_answers(answers, evidence_ids)
+        if gaps:
+            details = workflow.explain_post_close_gaps(answers, evidence_ids)
+            return {"ok": False, "code": gaps[0], "gaps": gaps,
+                    "details": details,
+                    "message": workflow.GAP_HINTS.get(gaps[0], gaps[0])}
+        # **空答案區分**（2026-12-31 完整規劃 7.3b）：使用者明確不要哪幾類。
+        declined = [str(x).strip() for x in (answers.get("declined") or [])
+                    if str(x).strip()]
+        rejected = _dict_list(answers.get("rejected"))
         with store.tx(self.conn):
+            # **輪次代碼統一**（2026-12-31 完整規劃 7.1a）：
+            # 三張建議表的 `review_id` 都用**專案代碼**（跟結案判定棒一致），
+            # 不再用詢問代碼 → 兩批編號可以直接聚合。既有舊資料不回填。
+            code = project.current_code(self.conn)
             saved_engine: List[int] = []
             for item in _dict_list(picked.get(workflow.PCR_MCP)):
                 suggestion = str(item.get("suggestion") or "").strip()
@@ -7473,9 +9189,13 @@ class Coordinator:
                     continue
                 cur = self.conn.execute(
                     "INSERT INTO engine_improvements(review_id, target, suggestion, reason,"
-                    " status, created_at) VALUES (?,?,?,?, 'open', ?)",
-                    (project.post_close_id(self.conn), str(item.get("target") or ""), suggestion,
-                     str(item.get("reason") or ""), store.now()))
+                    " status, evidence_refs, user_words, created_at)"
+                    " VALUES (?,?,?,?, 'open', ?, ?, ?)",
+                    (code, str(item.get("target") or ""), suggestion,
+                     str(item.get("reason") or ""),
+                     json.dumps(_string_list(item.get("evidence_refs")),
+                                ensure_ascii=False),
+                     str(item.get("user_words") or ""), store.now()))
                 saved_engine.append(int(cur.lastrowid))
             saved_skill: List[int] = []
             for item in _dict_list(picked.get(workflow.PCR_SKILL)):
@@ -7484,28 +9204,60 @@ class Coordinator:
                     continue
                 cur = self.conn.execute(
                     "INSERT INTO skill_improvements(review_id, skill, target, suggestion,"
-                    " reason, status, created_at) VALUES (?,?,?,?,?, 'open', ?)",
-                    (project.post_close_id(self.conn), str(item.get("skill") or ""),
+                    " reason, status, evidence_refs, user_words, created_at)"
+                    " VALUES (?,?,?,?,?, 'open', ?, ?, ?)",
+                    (code, str(item.get("skill") or ""),
                      str(item.get("target") or ""), suggestion,
-                     str(item.get("reason") or ""), store.now()))
+                     str(item.get("reason") or ""),
+                     json.dumps(_string_list(item.get("evidence_refs")),
+                                ensure_ascii=False),
+                     str(item.get("user_words") or ""), store.now()))
                 saved_skill.append(int(cur.lastrowid))
             saved_new: List[int] = []
             new_skill = picked.get(workflow.PCR_NEW_SKILL)
             if isinstance(new_skill, dict):
-                name = str(new_skill.get("name") or "").strip()
-                if name:
-                    cur = self.conn.execute(
-                        "INSERT INTO new_skill_requests(review_id, name, purpose, source,"
-                        " status, created_at) VALUES (?,?,?,?, 'open', ?)",
-                        (project.post_close_id(self.conn), name,
-                         str(new_skill.get("purpose") or ""),
-                         str(new_skill.get("source") or ""), store.now()))
-                    saved_new.append(int(cur.lastrowid))
+                new_skill = [new_skill]
+            for item in (new_skill if isinstance(new_skill, list) else []):
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                cur = self.conn.execute(
+                    "INSERT INTO new_skill_requests(review_id, name, purpose, source,"
+                    " status, evidence_refs, user_words, created_at)"
+                    " VALUES (?,?,?,?, 'open', ?, ?, ?)",
+                    (code, name,
+                     str(item.get("purpose") or ""),
+                     str(item.get("source") or ""),
+                     json.dumps(_string_list(item.get("evidence_refs")),
+                                ensure_ascii=False),
+                     str(item.get("user_words") or ""), store.now()))
+                saved_new.append(int(cur.lastrowid))
+
+            # **否決紀錄也留痕**（2026-12-31 完整規劃 7.3a）：
+            # 否決過的記下來，防下一輪重提。
+            saved_rejected: List[int] = []
+            for item in rejected:
+                suggestion = str(item.get("suggestion") or "").strip()
+                if not suggestion:
+                    continue
+                cur = self.conn.execute(
+                    "INSERT INTO engine_improvements(review_id, target, suggestion, reason,"
+                    " status, evidence_refs, user_words, created_at)"
+                    " VALUES (?,?,?,?, 'rejected', ?, '', ?)",
+                    (code, str(item.get("target") or ""), suggestion,
+                     str(item.get("reason") or ""),
+                     json.dumps(_string_list(item.get("evidence_refs")),
+                                ensure_ascii=False),
+                     store.now()))
+                saved_rejected.append(int(cur.lastrowid))
 
             self.conn.execute(
-                "UPDATE post_close_reviews SET state = ?, answers = ?,"
+                "UPDATE post_close_reviews SET state = ?, answers = ?, declined = ?,"
                 " updated_at = ? WHERE id = ?",
                 (workflow.PCR_ANSWERED, json.dumps(picked, ensure_ascii=False),
+                 json.dumps(declined, ensure_ascii=False),
                  store.now(), project.post_close_id(self.conn)))
             store.mark_task_done(self.conn, task_id)
             store.record_decision(self.conn, uuid.uuid4().hex[:12], "post_close.answered",
@@ -7514,15 +9266,564 @@ class Coordinator:
             store.journal(self.conn, "post_close.answered", project.post_close_id(self.conn),
                           session_id=session_id,
                           detail={"engine": saved_engine, "skill": saved_skill,
-                                  "new_skill": saved_new})
+                                  "new_skill": saved_new, "rejected": saved_rejected,
+                                  "declined": declined})
         return {"ok": True, "data": {"review_id": project.post_close_id(self.conn),
                                      "state": workflow.PCR_ANSWERED,
                                      "answers": sorted(picked.keys()),
+                                     "declined": declined,
                                      "engine_improvements": saved_engine,
                                      "skill_improvements": saved_skill,
-                                     "new_skill_requests": saved_new}}
+                                     "new_skill_requests": saved_new,
+                                     "rejected": saved_rejected}}
+
+    def _post_close_evidence_ids(self) -> List[str]:
+        """這一輪證據包裡**存在的編號**（6.3a 的引用守衛靠它比對）。"""
+        row = self.conn.execute(
+            store.SQL_POST_CLOSE_REVIEW_BY_ID,
+            (project.post_close_id(self.conn),)).fetchone()
+        raw = row["evidence_pack"] if row is not None else ""
+        if not raw:
+            return []
+        try:
+            pack = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(pack, dict):
+            return []
+        return [str(item.get("id")) for item in (pack.get("items") or [])
+                if isinstance(item, dict) and item.get("id")]
 
     # ------------------------------------------------------------ 里程碑
+
+    def report_error_cleanup(self, session_id: str, work_id: str,
+                             pattern: str, search_terms: List[str],
+                             search_scope: str, found_count: int,
+                             cleaned_count: int, kept_count: int,
+                             judgments: List[Dict[str, Any]],
+                             rule_candidate_id: Optional[int],
+                             rule_location: str,
+                             comment_removed_count: int = 0,
+                             comment_before: Optional[int] = None,
+                             comment_after: Optional[int] = None,
+                             residual_count: int = 0) -> Dict[str, Any]:
+        """**交清除紀錄**（2026-12-31 完整規劃 7.5b）。
+
+        這是「修完錯誤立即刪掉錯誤示例」的**留痕**。
+        完整度守衛（見 `workflow.check_cleanup_record`）在**交件時**就跑，
+        不完整的整批退回——事後才發現漏判就來不及了。
+
+        **`work_id` 必填**（結案總清棒另走 `fbflow_error_cleanup_complete`）。
+        """
+        record = {
+            "work_id": work_id,
+            "project_code": project.current_code(self.conn),
+            "pattern": pattern,
+            "search_terms": list(search_terms or []),
+            "search_scope": search_scope,
+            "found_count": int(found_count),
+            "cleaned_count": int(cleaned_count),
+            "kept_count": int(kept_count),
+            "judgments": list(judgments or []),
+            "rule_candidate_id": rule_candidate_id,
+            "rule_location": rule_location,
+            "comment_removed_count": int(comment_removed_count),
+            "comment_before": comment_before,
+            "comment_after": comment_after,
+            "residual_count": int(residual_count),
+        }
+        gaps = workflow.check_cleanup_record(record)
+        if gaps:
+            return {"ok": False, "code": gaps[0], "gaps": gaps,
+                    "details": workflow.explain_cleanup_gaps(record),
+                    "message": workflow.GAP_HINTS.get(gaps[0], gaps[0])}
+        with store.tx(self.conn):
+            cur = self.conn.execute(
+                "INSERT INTO error_cleanups(work_id, project_code, pattern,"
+                " search_terms, search_scope, found_count, cleaned_count,"
+                " kept_count, judgments, rule_candidate_id, rule_location,"
+                " comment_removed_count, comment_before, comment_after,"
+                " residual_count, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (record["work_id"], record["project_code"], record["pattern"],
+                 json.dumps(record["search_terms"], ensure_ascii=False),
+                 record["search_scope"], record["found_count"],
+                 record["cleaned_count"], record["kept_count"],
+                 json.dumps(record["judgments"], ensure_ascii=False),
+                 record["rule_candidate_id"], record["rule_location"] or None,
+                 record["comment_removed_count"], record["comment_before"],
+                 record["comment_after"], record["residual_count"],
+                 store.now()))
+            cleanup_id = int(cur.lastrowid)
+            store.journal(self.conn, "error_cleanup.report", record["work_id"] or "",
+                          session_id=session_id,
+                          detail={"cleanup_id": cleanup_id,
+                                  "pattern": record["pattern"],
+                                  "found": record["found_count"],
+                                  "cleaned": record["cleaned_count"],
+                                  "kept": record["kept_count"],
+                                  "residual": record["residual_count"]})
+        return {"ok": True, "data": {"cleanup_id": cleanup_id,
+                                     "work_id": record["work_id"],
+                                     "pattern": record["pattern"]}}
+
+    def _error_cleanup_pending(self) -> bool:
+        """**本輪需不需要總清、而且還沒清完**（7.5c 的派工順序閘）。
+
+        需要總清＝本輪有修錯誤工單**或**證據包 E19 殘留大於 0。
+        還沒清完＝總清棒開著，或**還沒派**（派工要等 WORKER 席位空著）。
+
+        **人的出口**：人宣告跳過本輪總清 → 不再擋流程（理由記日誌）。
+        沒有這個出口，WORKER 席位一直被占著就會**永遠卡在這裡**。
+        """
+        code = project.current_code(self.conn)
+        if store.get_setting(self.conn, "error_cleanup_skipped:%s" % code, ""):
+            return False
+        bugfix = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM works WHERE project_code = ? AND work_kind = ?",
+            (code, workflow.WORK_KIND_BUGFIX)).fetchone()["n"]
+        residual = 0
+        try:
+            pack = evidence_pack.build_evidence_pack(self.conn, code)
+        except Exception:  # noqa: BLE001  # 理由：證據包壞了不擋流程
+            pack = {"items": []}
+        for item in pack.get("items", []):
+            if item.get("id") == "E19":
+                residual = int((item.get("value") or {}).get("residual") or 0)
+        if not bugfix and residual <= 0:
+            return False
+        # 開著的總清棒 → 還沒清完。
+        if self.conn.execute(
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
+                (workflow.STAGE_ERROR_CLEANUP,)).fetchone()["n"]:
+            return True
+        # **已經派過而且交完了** → 清完了。
+        if store.get_setting(self.conn, "error_cleanup_done:%s" % code, ""):
+            return False
+        # 還沒派（要等 WORKER 席位空著）→ 算沒清完。
+        return True
+
+    def skip_error_cleanup(self, reason: str) -> Dict[str, Any]:
+        """**人宣告跳過本輪總清**（7.5c 的人類出口）。
+
+        人可以跑指令跳過（理由記日誌）。跳過之後：
+        復盤棒照派——但日誌留得下「本輪總清被跳過」這件事。
+        """
+        reason = (reason or "").strip()
+        if not reason:
+            return {"ok": False, "code": "usage",
+                    "message": "跳過總清必須給理由（--reason）"}
+        code = project.current_code(self.conn)
+        with store.tx(self.conn):
+            store.set_setting(self.conn, "error_cleanup_skipped:%s" % code, reason)
+            store.journal(self.conn, "error_cleanup.skipped", code, actor="human",
+                          detail={"reason": reason})
+        return {"ok": True, "project_code": code, "reason": reason}
+
+    def _maybe_dispatch_error_cleanup(self, report: Dict[str, Any]) -> Optional[str]:
+        """**結案總清棒**（2026-12-31 完整規劃 7.5c）。
+
+        **觸發寫死**：結案判定通過後、結案後復盤棒之前，
+        若本輪有修錯誤工單**或**證據包 E19 殘留大於 0 → 派總清棒。
+        兩者都沒有就不派——**不要空轉**。
+
+        **派給施工者**（清除是動手活，不派規劃者）。
+        """
+        code = project.current_code(self.conn)
+        # 本輪有沒有修錯誤的工單。
+        bugfix_works = self.conn.execute(
+            "SELECT id, title FROM works WHERE project_code = ? AND work_kind = ?"
+            " ORDER BY id", (code, workflow.WORK_KIND_BUGFIX)).fetchall()
+        # 證據包 E19 的殘留。
+        try:
+            pack = evidence_pack.build_evidence_pack(self.conn, code)
+        except Exception:  # noqa: BLE001  # 理由：證據包壞了不擋流程（紀錄照樣寫，只是沒有證據包）
+            pack = {"items": []}
+        residual = 0
+        for item in pack.get("items", []):
+            if item.get("id") == "E19":
+                residual = int((item.get("value") or {}).get("residual") or 0)
+        if not bugfix_works and residual <= 0:
+            return None
+        # **9.3 閘門 3**：全庫跑一次檢查 → 違規清單進證據包 E20；
+        # **有違規就不准進復盤棒**（`_maybe_ask_post_close` 會擋）。
+        lint = self._refresh_lint_report()
+        # 已經有開著的總清棒 → 不重派。
+        if self.conn.execute(
+                store.SQL_TASK_COUNT_OPEN_BY_STAGE,
+                (workflow.STAGE_ERROR_CLEANUP,)).fetchone()["n"]:
+            return None
+        assigned = self._pick_free_session("WORKER")
+        if assigned is None:
+            return None
+        # 本輪的錯誤型態清單（從修錯誤工單的清除紀錄推）。
+        patterns: List[str] = []
+        work_patterns: List[str] = []
+        for row in bugfix_works:
+            found = self.conn.execute(
+                "SELECT pattern FROM error_cleanups WHERE work_id = ?"
+                " ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+            pattern = (found["pattern"] if found is not None
+                       else ("（%s 的錯誤型態待確認）" % row["title"]))
+            patterns.append(pattern)
+            work_patterns.append("%s｜%s" % (row["id"], pattern))
+        with store.tx(self.conn):
+            task_id = store.next_id(self.conn, "tasks", "T", 6)
+            self.conn.execute(
+                store.SQL_TASK_INSERT_WORK_ONLY,
+                (task_id, None, workflow.STAGE_ERROR_CLEANUP,
+                 assigned["session_id"], "WORKER", store.now(), store.now()))
+            text = prompts.render_error_cleanup_prompt(
+                task_id, self.root, patterns, work_patterns,
+                lint.get("waiver_new_items") or [])
+            self._enqueue_outbox(self.conn, task_id, "dispatch",
+                                 assigned["session_id"], "WORKER", task_id, text)
+            store.journal(self.conn, "error_cleanup.dispatch", task_id,
+                          session_id=assigned["session_id"],
+                          detail={"patterns": patterns, "residual": residual,
+                                  "lint_violations": lint.get("violation_count") or 0,
+                                  "waiver_new": lint.get("waiver_new") or 0})
+        report.setdefault("dispatched", []).append(
+            {"error_cleanup": task_id, "task": task_id})
+        return task_id
+
+    def _unjudged_waivers(self, records: List[Any]) -> List[str]:
+        """**本輪新增的豁免裡，哪些還沒逐筆判定**（9.3 豁免過期複查）。
+
+        判定紀錄比照 7.5a 的逐處判定形狀（`{location, verdict, reason}`），
+        寫在清除紀錄的 `judgments` 裡。
+        """
+        report = self._lint_report_of(project.current_code(self.conn))
+        new_waivers = report.get("waiver_new_items") or []
+        if not new_waivers:
+            return []
+        judged: Set[str] = set()
+        for record in (records if isinstance(records, list) else []):
+            if not isinstance(record, dict):
+                continue
+            for judgment in (record.get("judgments") or []):
+                if isinstance(judgment, dict):
+                    judged.add(str(judgment.get("location") or ""))
+        return [str(item.get("key") or "") for item in new_waivers
+                if str(item.get("key") or "") not in judged]
+
+    def apply_error_cleanup(self, task_id: str, expected_version: int,
+                            session_id: str, records: List[Any],
+                            summary: Optional[Dict[str, Any]] = None
+                            ) -> Dict[str, Any]:
+        """**套用結案總清的交件**（2026-12-31 完整規劃 7.5c）。
+
+        **守衛**：交件的型態清單必須涵蓋本輪全部修錯誤工單的型態，
+        漏一型退件 `cleanup.pattern_unaccounted`（指名漏哪張工單）。
+        任一筆紀錄不過 7.5b 的完整性守衛 → **整批退回**（共用同一支檢查函式）。
+        """
+        task = store.fetch_task(self.conn, task_id)
+        if task is None:
+            return {"ok": False, "code": "task.missing", "message": "找不到這張總清單"}
+        if task["stage"] != workflow.STAGE_ERROR_CLEANUP:
+            return {"ok": False, "code": "task.stage_mismatch",
+                    "message": "這張單不是結案總清單（stage=%s）" % task["stage"]}
+        if task["status"] != "open":
+            return {"ok": False, "code": "TASK-STALE",
+                    "message": "這張總清單已經用掉了（status=%s）" % task["status"]}
+        if task["assigned_session"] != session_id:
+            return {"ok": False, "code": "ROLE-DENIED", "message": "不是這張總清單的受派者"}
+
+        code = project.current_code(self.conn)
+        bugfix_works = self.conn.execute(
+            "SELECT id, title FROM works WHERE project_code = ? AND work_kind = ?"
+            " ORDER BY id", (code, workflow.WORK_KIND_BUGFIX)).fetchall()
+        # **型態涵蓋檢查**：本輪每張修錯誤工單都要有一筆清除紀錄。
+        covered = set()
+        for record in (records if isinstance(records, list) else []):
+            if not isinstance(record, dict):
+                continue
+            work_id = str(record.get("work_id") or "")
+            if work_id:
+                covered.add(work_id)
+        missing = [row["id"] for row in bugfix_works if row["id"] not in covered]
+        if missing:
+            return {"ok": False, "code": workflow.GAP_CLEANUP_PATTERN_UNACCOUNTED,
+                    "gaps": [workflow.GAP_CLEANUP_PATTERN_UNACCOUNTED],
+                    "message": "本輪有 %d 張修錯誤工單還沒清除紀錄：%s"
+                               % (len(missing), "、".join(missing)),
+                    "details": [{"field": "records",
+                                 "problem": "漏了：%s。" % "、".join(missing),
+                                 "standard": "本輪每一種錯誤型態都要有清除紀錄。",
+                                 "example": '[{"work_id": "W-001", "pattern": "…"}]'}],
+                    }
+        # **整批驗證**：任一筆不過就整批退回，不准部分落表。
+        problems: List[Dict[str, Any]] = []
+        for index, record in enumerate(records if isinstance(records, list) else []):
+            if not isinstance(record, dict):
+                continue
+            gaps = workflow.check_cleanup_record(record)
+            if gaps:
+                problems.append({"index": index, "gaps": gaps,
+                                 "details": workflow.explain_cleanup_gaps(record)})
+        if problems:
+            first = problems[0]
+            return {"ok": False, "code": first["gaps"][0],
+                    "gaps": first["gaps"], "details": first["details"],
+                    "problems": problems,
+                    "message": workflow.GAP_HINTS.get(first["gaps"][0], first["gaps"][0])}
+        saved: List[int] = []
+        with store.tx(self.conn):
+            for record in (records if isinstance(records, list) else []):
+                if not isinstance(record, dict):
+                    continue
+                cur = self.conn.execute(
+                    "INSERT INTO error_cleanups(work_id, project_code, pattern,"
+                    " search_terms, search_scope, found_count, cleaned_count,"
+                    " kept_count, judgments, rule_candidate_id, rule_location,"
+                    " comment_removed_count, comment_before, comment_after,"
+                    " residual_count, created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (str(record.get("work_id") or "") or None, code,
+                     str(record.get("pattern") or ""),
+                     json.dumps(record.get("search_terms") or [], ensure_ascii=False),
+                     str(record.get("search_scope") or ""),
+                     int(record.get("found_count") or 0),
+                     int(record.get("cleaned_count") or 0),
+                     int(record.get("kept_count") or 0),
+                     json.dumps(record.get("judgments") or [], ensure_ascii=False),
+                     record.get("rule_candidate_id"),
+                     str(record.get("rule_location") or "") or None,
+                     int(record.get("comment_removed_count") or 0),
+                     record.get("comment_before"), record.get("comment_after"),
+                     int(record.get("residual_count") or 0), store.now()))
+                saved.append(int(cur.lastrowid))
+            self.conn.execute(
+                "UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?",
+                (store.now(), task_id))
+            # **標記本輪總清已完成** → 復盤棒可以派了（7.5c 的順序閘）。
+            store.set_setting(self.conn, "error_cleanup_done:%s" % code, store.now())
+            store.journal(self.conn, "error_cleanup.done", task_id,
+                          session_id=session_id,
+                          detail={"cleanups": saved, "summary": summary or {}})
+            # **9.3 豁免過期複查**：本輪新增的豁免**逐筆判定**了沒有。
+            # 判定紀錄比照 7.5a 的逐處判定形狀（`{location, verdict, reason}`）
+            # 存在清除紀錄的 `judgments` 裡；**漏判的記一筆日誌**——
+            # 不准新增缺口代碼（9.3 的豁免判定不是退件條件）。
+            unjudged = self._unjudged_waivers(records)
+            if unjudged:
+                store.journal(self.conn, "lint.waiver_judgment_missing", task_id,
+                              session_id=session_id,
+                              detail={"missing": unjudged})
+            # **棘輪基準重算**（2026-12-31 完整規劃 10.3c）：
+            # 總清把違規清掉了 → 存量變少 → **基準跟著降**（只能降不能升）。
+            self._recompute_ratchet_baselines(session_id)
+        return {"ok": True, "data": {"task_id": task_id, "cleanups": saved,
+                                     "summary": summary or {}}}
+
+    # ------------------------------------------------------------ 10.3 強制機制對照表
+
+    def add_rule_enforcement(self, rule_text: str, error_class: str,
+                             strength_level: str, enforcer_kind: str,
+                             enforcer_ref: str, *,
+                             source_candidate_id: Optional[int] = None,
+                             ratchet: int = 0, baseline_count: Optional[int] = None,
+                             reason: str = "", session_id: str = "") -> Dict[str, Any]:
+        """**建列**（2026-12-31 完整規劃 10.3a）。
+
+        建列時機寫死三處：候選／靜態檢查實際落地、裁決附強制升級、人用指令。
+        這裡是**共用入口**——三處都走這一支，形狀檢查只有一份。
+
+        **文件級規則也建列**（`strength_level='doc'`）：總帳要看得見哪些規則
+        只有文件在撐，第二次出現時才知道要往上爬。
+        """
+        if strength_level not in workflow.RULE_STRENGTH_LEVELS:
+            return {"ok": False, "code": "rule.invalid_strength_level",
+                    "message": "強度等級只能是：%s" % "、".join(workflow.RULE_STRENGTH_LEVELS)}
+        if enforcer_kind not in workflow.RULE_ENFORCER_KINDS:
+            return {"ok": False, "code": "rule.invalid_enforcer_kind",
+                    "message": "強制方式只能是：%s" % "、".join(workflow.RULE_ENFORCER_KINDS)}
+        row = {
+            "rule_text": rule_text, "error_class": error_class,
+            "strength_level": strength_level, "enforcer_kind": enforcer_kind,
+            "enforcer_ref": enforcer_ref, "ratchet": int(ratchet or 0),
+            "baseline_count": baseline_count, "status": workflow.RULE_STATUS_ACTIVE,
+        }
+        gaps = workflow.check_rule_row(row)
+        if gaps:
+            return {"ok": False, "code": gaps[0], "gaps": gaps,
+                    "details": workflow.explain_rule_gaps(row, gaps),
+                    "message": workflow.GAP_HINTS.get(gaps[0], gaps[0])}
+        with store.tx(self.conn):
+            cur = self.conn.execute(
+                "INSERT INTO rule_enforcement(rule_text, error_class, strength_level,"
+                " enforcer_kind, enforcer_ref, source_candidate_id, ratchet,"
+                " baseline_count, status, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (rule_text, error_class, strength_level, enforcer_kind, enforcer_ref,
+                 source_candidate_id, int(ratchet or 0), baseline_count,
+                 workflow.RULE_STATUS_ACTIVE, store.now()))
+            rule_id = int(cur.lastrowid)
+            store.journal(self.conn, "rule_enforcement.add", str(rule_id),
+                          session_id=session_id,
+                          detail={"rule_text": rule_text, "error_class": error_class,
+                                  "strength_level": strength_level,
+                                  "enforcer_kind": enforcer_kind,
+                                  "enforcer_ref": enforcer_ref,
+                                  "source_candidate_id": source_candidate_id,
+                                  "ratchet": int(ratchet or 0),
+                                  "baseline_count": baseline_count,
+                                  "reason": reason})
+        return {"ok": True, "data": {"rule_id": rule_id, "error_class": error_class,
+                                     "strength_level": strength_level,
+                                     "enforcer_kind": enforcer_kind,
+                                     "enforcer_ref": enforcer_ref}}
+
+    def _rule_row(self, rule_id: int) -> Optional[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM rule_enforcement WHERE id = ?", (int(rule_id),)).fetchone()
+
+    def set_rule_status(self, rule_id: int, status: str, *,
+                        waiver_expires_at: str = "", approved_by: str = "",
+                        retire_reason: str = "", reason: str = "",
+                        session_id: str = "") -> Dict[str, Any]:
+        """**改狀態**（豁免／退場／恢復生效）——**只有人用指令能走**。
+
+        **代理不准批准自己的豁免或退場**：`approved_by` 必填，且這條路徑
+        只由 CLI（人）呼叫，不做成代理工具。
+
+        **引擎不自動改狀態**——到期後是續豁免、恢復生效還是退場，由人決定。
+        """
+        if status not in workflow.RULE_STATUSES:
+            return {"ok": False, "code": "rule.invalid_status",
+                    "message": "狀態只能是：%s" % "、".join(workflow.RULE_STATUSES)}
+        row = self._rule_row(rule_id)
+        if row is None:
+            return {"ok": False, "code": "rule.missing",
+                    "message": "找不到這條規則（id=%s）" % rule_id}
+        new = {
+            "status": status,
+            "waiver_expires_at": waiver_expires_at or row["waiver_expires_at"] or "",
+            "approved_by": approved_by or row["approved_by"] or "",
+            "retire_reason": retire_reason or row["retire_reason"] or "",
+            "ratchet": row["ratchet"], "baseline_count": row["baseline_count"],
+            "error_class": row["error_class"],
+        }
+        gaps = workflow.check_rule_row(new)
+        if gaps:
+            return {"ok": False, "code": gaps[0], "gaps": gaps,
+                    "details": workflow.explain_rule_gaps(new, gaps),
+                    "message": workflow.GAP_HINTS.get(gaps[0], gaps[0])}
+        retired_at = store.now() if status == workflow.RULE_STATUS_RETIRED else None
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE rule_enforcement SET status = ?, waiver_expires_at = ?,"
+                " approved_by = ?, retire_reason = ?, retired_at = ? WHERE id = ?",
+                (status, new["waiver_expires_at"] or None, new["approved_by"] or None,
+                 new["retire_reason"] or None, retired_at, int(rule_id)))
+            # **退場靜態檢查規則 → `lint_rules` 同步退場**（10.3c 的 9.4 連動）。
+            #
+            # **兩邊狀態必須一致**——不一致會在狀態組裝時進狀態警告。
+            if status == workflow.RULE_STATUS_RETIRED and row["enforcer_kind"] == "lint":
+                self.conn.execute(
+                    "UPDATE lint_rules SET status = 'retired', retired_at = ?,"
+                    " retire_reason = ? WHERE rule_code = ?",
+                    (retired_at, new["retire_reason"] or None, row["enforcer_ref"]))
+            store.journal(self.conn, "rule_enforcement.status", str(rule_id),
+                          session_id=session_id,
+                          detail={"from": row["status"], "to": status,
+                                  "waiver_expires_at": new["waiver_expires_at"],
+                                  "approved_by": new["approved_by"],
+                                  "retire_reason": new["retire_reason"],
+                                  "reason": reason})
+        return {"ok": True, "data": {"rule_id": int(rule_id), "status": status}}
+
+    def set_rule_baseline(self, rule_id: int, baseline_count: int, *,
+                          reason: str = "", session_id: str = "") -> Dict[str, Any]:
+        """**調棘輪基準**（10.3c）。
+
+        **基準只能下降**——它記的是「目前存量」。調高＝把已清掉的量再算回去
+        → 退件 `rule.ratchet_baseline_raise`。
+        """
+        row = self._rule_row(rule_id)
+        if row is None:
+            return {"ok": False, "code": "rule.missing",
+                    "message": "找不到這條規則（id=%s）" % rule_id}
+        current = row["baseline_count"]
+        if current is not None and int(baseline_count) > int(current):
+            return {"ok": False, "code": workflow.GAP_RULE_RATCHET_BASELINE_RAISE,
+                    "gaps": [workflow.GAP_RULE_RATCHET_BASELINE_RAISE],
+                    "message": workflow.GAP_HINTS[workflow.GAP_RULE_RATCHET_BASELINE_RAISE]}
+        with store.tx(self.conn):
+            self.conn.execute(
+                "UPDATE rule_enforcement SET baseline_count = ? WHERE id = ?",
+                (int(baseline_count), int(rule_id)))
+            store.journal(self.conn, "rule_enforcement.baseline", str(rule_id),
+                          session_id=session_id,
+                          detail={"from": current, "to": int(baseline_count),
+                                  "reason": reason})
+        return {"ok": True, "data": {"rule_id": int(rule_id),
+                                     "baseline_count": int(baseline_count)}}
+
+    def list_rule_enforcement(self, error_class: str = "") -> Dict[str, Any]:
+        """**總帳的列**（人查得到才叫總帳）。"""
+        rows = workflow.rule_rows(self.conn, error_class)
+        return {"ok": True, "data": {"rules": rows, "warnings":
+                                     workflow.rule_status_warnings(self.conn)}}
+
+    def _recompute_ratchet_baselines(self, session_id: str = "") -> List[Dict[str, Any]]:
+        """**棘輪基準重算**（10.3c）：違規數低於基準 → 基準跟著降（只能降）。
+
+        引擎自動降基準並記日誌；**任何人或代理都不准把基準調高**。
+        """
+        changed: List[Dict[str, Any]] = []
+        for row in workflow.rule_rows(self.conn, "", (workflow.RULE_STATUS_ACTIVE,)):
+            if not int(row.get("ratchet") or 0):
+                continue
+            baseline = row.get("baseline_count")
+            if baseline is None:
+                continue
+            violations = workflow.rule_violations(self.conn, row.get("error_class"))
+            if violations >= int(baseline):
+                continue
+            with store.tx(self.conn):
+                self.conn.execute(
+                    "UPDATE rule_enforcement SET baseline_count = ? WHERE id = ?",
+                    (violations, int(row["id"])))
+                store.journal(self.conn, "rule_enforcement.baseline_lowered",
+                              str(row["id"]), session_id=session_id,
+                              detail={"from": int(baseline), "to": violations,
+                                      "error_class": row.get("error_class")})
+            changed.append({"rule_id": int(row["id"]), "from": int(baseline),
+                            "to": violations})
+        return changed
+
+    def _record_rule_upgrade(self, upgrade: Dict[str, Any], work: Dict[str, Any],
+                             session_id: str = "") -> int:
+        """**升級落表**（10.3b）：在總帳建一列（`status='active'`）。
+
+        **來源候選編號有就填、沒有填空**——本表不複製候選的證據與次數。
+        """
+        source = upgrade.get("source_candidate_id")
+        cur = self.conn.execute(
+            "INSERT INTO rule_enforcement(rule_text, error_class, strength_level,"
+            " enforcer_kind, enforcer_ref, source_candidate_id, ratchet,"
+            " baseline_count, status, created_at)"
+            " VALUES (?,?,?,?,?,?,0,NULL,?,?)",
+            (str(upgrade.get("rule_text") or ""),
+             str(upgrade.get("error_class") or ""),
+             str(upgrade.get("strength_level") or ""),
+             str(upgrade.get("enforcer_kind") or ""),
+             str(upgrade.get("enforcer_ref") or ""),
+             int(source) if source is not None else None,
+             workflow.RULE_STATUS_ACTIVE, store.now()))
+        rule_id = int(cur.lastrowid)
+        store.journal(self.conn, "rule_enforcement.add", str(rule_id),
+                      session_id=session_id,
+                      detail={"rule_text": str(upgrade.get("rule_text") or ""),
+                              "error_class": str(upgrade.get("error_class") or ""),
+                              "strength_level": str(upgrade.get("strength_level") or ""),
+                              "enforcer_kind": str(upgrade.get("enforcer_kind") or ""),
+                              "enforcer_ref": str(upgrade.get("enforcer_ref") or ""),
+                              "source_candidate_id": source,
+                              "work_id": str(work.get("id") or ""),
+                              "reason": "裁決附強制升級（10.3b）"})
+        return rule_id
 
     def _maybe_review_milestone(self, milestone_id: Optional[str]) -> None:
         if not milestone_id:
@@ -7613,10 +9914,9 @@ class Coordinator:
             "",
             "本段工單的驗收結果（機器算好的）：",
         ]
-        for row in summary:
-            lines.append("  - %s / %s / required=%s / %s"
+        lines.extend("  - %s / %s / required=%s / %s"
                          % (row["work_id"], row["check_id"] or "-",
-                            row["required"], row["status"] or "NOT_RUN"))
+                            row["required"], row["status"] or "NOT_RUN") for row in summary)
         lines += [
             "",
             "請對照 outcome 回報。你**只可**選一個動作：",
@@ -7711,6 +10011,55 @@ class Coordinator:
                             "message": "補工檢視已達上限，只能 await_human"}
                 new_state, bump_review = workflow.MS_OPEN, True
 
+            # **4.6a 先建單、後改里程碑狀態**（2025-12-31 完整規劃 4.6a）。
+            #
+            # 原順序：先改里程碑狀態、扣檢視次數，再呼叫建單 → 建單拋錯時
+            # 狀態已不一致（重試還吃掉一次檢視額度）。
+            # 現在：**建單全部成功才動里程碑狀態**；
+            # 建單失敗 → 整段交易回滾（不留半套工單、不扣檢視次數）。
+            created_works: List[str] = []
+            if action == workflow.MS_ADD_WORK:
+                try:
+                    # **整段包在交易裡**（規劃 4.6a）：建單失敗 → 這一段回滾
+                    # → 不留下半套工單、里程碑狀態也還沒動。
+                    with store.tx(self.conn):
+                        for item in new_works or []:
+                            if not isinstance(item, dict):
+                                continue
+                            # **驗證層級必須透傳**（比照專案檢視補單那條，
+                            # 2025-12-17 修，live 兩輪都卡在這裡）：
+                            # `create_work` 的守衛會擋掉「沒宣告驗證層級」的呼叫 →
+                            # 這條路沒把層級帶進來 → 每一次 `add_work` 都拋 ValueError
+                            # → 里程碑的「補工單」動作結構性失敗。
+                            # 修法：優先取呼叫端指定的 `validation_layers`；
+                            # 沒指定就**預設為需求宣告的層**（需求已確認過的層級）。
+                            layers = item.get("validation_layers")
+                            if layers is None:
+                                requirement = self.conn.execute(
+                                    "SELECT validation_layers FROM requirements WHERE id = ?",
+                                    (str(item.get("requirement_id") or ""),)).fetchone()
+                                layers = None
+                                if requirement is not None:
+                                    try:
+                                        layers = json.loads(
+                                            requirement["validation_layers"] or "[]")
+                                    except (TypeError, ValueError):
+                                        layers = None
+                            work_id = self.create_work(
+                                str(item.get("title") or ""),
+                                str(item.get("requirement_id") or ""),
+                                str(item.get("content") or ""),
+                                list(item.get("expected_outputs") or []),
+                                milestone_id, depends_on=item.get("depends_on"),
+                                validation_layers=layers,
+                                layer_ownership=item.get("layer_ownership"),
+                                work_kind=str(item.get("work_kind") or ""))
+                            created_works.append(work_id)
+                except (ValueError, TypeError) as exc:
+                    # **回錯誤碼與說明，不要讓例外往上炸成無說明失敗**。
+                    return {"ok": False, "code": "work.create_failed",
+                            "message": str(exc)}
+
             cursor = self.conn.execute(
                 "UPDATE milestones SET state = ?, review_count = review_count + ?,"
                 " version = version + 1, updated_at = ? WHERE id = ? AND version = ?",
@@ -7720,16 +10069,12 @@ class Coordinator:
                 return {"ok": False, "code": "TASK-STALE",
                         "message": "里程碑版本已被別人改過，這筆回報不套用"}
 
-            if action == workflow.MS_ADD_WORK:
-                for item in new_works or []:
-                    self.create_work(item.get("title", ""), item.get("requirement_id", ""),
-                                     item.get("content", ""), item.get("expected_outputs") or [],
-                                     milestone_id, depends_on=item.get("depends_on"))
             store.mark_task_done(self.conn, task_id)
             store.record_decision(self.conn, uuid.uuid4().hex[:12], "milestone.%s" % action,
                                   target_id=milestone_id, detail={"reason": reason})
             return {"ok": True, "data": {"milestone_id": milestone_id,
-                                         "state": new_state}}
+                                         "state": new_state,
+                                         "created_works": created_works}}
 
     # ------------------------------------------------------------ outbox
 
@@ -8170,7 +10515,7 @@ class Coordinator:
                 if item["kind"] == "dispatch":
                     self._bump_dispatch_attempt(item["target_id"])
                 report["errors"].append("outbox %s: %s" % (item["id"], exc))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001  # 理由：outbox 單筆失敗不拖垮整趟
                 with store.tx(self.conn):
                     self.conn.execute(
                         store.SQL_OUTBOX_SET_STATUS,
@@ -8246,12 +10591,11 @@ class Coordinator:
             # **需求被新需求取代** → 不再要求它有結案工單（新需求自己負責）。
             if requirement["superseded_by"]:
                 superseded_requirements.append(requirement["id"])
-                for row in self.conn.execute(
+                # 需求換了，但底下的工單還沒被標成已取代 → 它們還會被派工做白工。
+                stale_works.extend(row["id"] for row in self.conn.execute(
                         "SELECT id FROM works WHERE requirement_id = ?"
                         " AND COALESCE(superseded_by, '') = ''",
-                        (requirement["id"],)).fetchall():
-                    # 需求換了，但底下的工單還沒被標成已取代 → 它們還會被派工做白工。
-                    stale_works.append(row["id"])
+                        (requirement["id"],)).fetchall())
                 continue
             works = self.conn.execute(
                 "SELECT * FROM works WHERE requirement_id = ? AND COALESCE(superseded_by,'')=''",
@@ -8319,8 +10663,8 @@ class Coordinator:
             # `project reopen` 會說「這個專案還沒結案，不用開新的」→
             # **CLI 結的案永遠開不了新**（MCP 結的案卻可以，因為那條路有封存）。
             project.close_code(self.conn, review_id)
-        closed_at = store.now()
-        code = project.current_code(self.conn)
+        store.now()
+        project.current_code(self.conn)
         # **結案 → 引擎不該再去找那個專案**（2026-12-25 使用者規則）：
         # 寫下結案標記（不碰 DB 就能知道已結案）＋ 解除這個專案的綁定
         # （沒有 harness 再被指向它）。細節見 `_after_project_closed`。
@@ -8333,18 +10677,12 @@ class Coordinator:
     # ------------------------------------------------------------ 待人處理
 
     def awaiting_list(self) -> List[Dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT id, title, state, awaiting_reason, rework_count, revision_count"
-            " FROM works WHERE awaiting_human = 1 ORDER BY id").fetchall()
-        out = [dict(r) for r in rows]
-        issues = self.conn.execute(
-            "SELECT id, state, return_count, awaiting_reason FROM issues"
-            " WHERE awaiting_human = 1 ORDER BY id").fetchall()
-        for row in issues:
-            out.append({"id": row["id"], "title": "ISSUE", "state": row["state"],
-                        "awaiting_reason": row["awaiting_reason"] or "issue_return",
-                        "return_count": row["return_count"]})
-        return out
+        """**等人裁決的事項**（既有等待清單）。
+
+        **查詢在 `workflow.awaiting_items`**（狀態查詢、看板、CLI 共用同一份）
+        → 不要各寫各的，否則三邊會漂掉。
+        """
+        return workflow.awaiting_items(self.conn)
 
     def awaiting_resolve(self, target_id: str, action: str, reason: str) -> Dict[str, Any]:
         """人類裁決：grant_more／revise／abort（規格第 8 節）。"""

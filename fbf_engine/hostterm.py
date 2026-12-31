@@ -25,7 +25,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -126,10 +125,10 @@ def _run(cli: str, args: List[str], timeout: int = 30) -> Dict[str, Any]:
         proc = subprocess.run([cli] + args, capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=timeout,
                               encoding="utf-8", errors="replace")
-    except subprocess.TimeoutExpired:
-        raise HostUnavailable("宿主 CLI 查詢逾時：%s" % " ".join(args[:2]))
+    except subprocess.TimeoutExpired as exc:
+        raise HostUnavailable("宿主 CLI 查詢逾時：%s" % " ".join(args[:2])) from exc
     except OSError as exc:
-        raise HostUnavailable("宿主 CLI 啟動失敗：%s" % exc)
+        raise HostUnavailable("宿主 CLI 啟動失敗：%s" % exc) from exc
     raw = (proc.stdout or "").strip()
     if not raw:
         raise HostUnavailable("宿主 CLI 回應為空（退出碼 %d）：%s"
@@ -137,7 +136,7 @@ def _run(cli: str, args: List[str], timeout: int = 30) -> Dict[str, Any]:
     try:
         envelope = json.loads(raw)
     except ValueError as exc:
-        raise HostUnavailable("宿主 CLI 回應非合法 JSON：%s" % exc)
+        raise HostUnavailable("宿主 CLI 回應非合法 JSON：%s" % exc) from exc
     if not envelope.get("ok"):
         error = envelope.get("error") or {}
         # **宿主回錯 ≠ CLI 掛了**：把錯誤碼與資料帶出去，
@@ -522,7 +521,7 @@ def _send_verbatim(resolved: str, handle: str, text: str, timeout: int) -> Dict[
         first = _run(resolved, ["terminal", "send", "--terminal", handle,
                                  "--text", text, "--json"], timeout)
     except HostUnavailable as exc:
-        raise HostSendError(str(exc), "unknown")
+        raise HostSendError(str(exc), "unknown") from exc
     if not (first.get("send") or {}).get("accepted"):
         raise HostSendError("宿主沒有接受逐字輸入：%s" % json.dumps(
             first.get("send") or {}, ensure_ascii=False)[:300], "failed")
@@ -530,7 +529,7 @@ def _send_verbatim(resolved: str, handle: str, text: str, timeout: int) -> Dict[
         second = _run(resolved, ["terminal", "send", "--terminal", handle,
                                   "--text", "\r", "--json"], timeout)
     except HostUnavailable as exc:
-        raise HostSendError(str(exc), "unknown")
+        raise HostSendError(str(exc), "unknown") from exc
     if not (second.get("send") or {}).get("accepted"):
         # 文字可能已經進了輸入框，但 Enter 沒送出 → 狀態不明，不重送
         raise HostSendError("Enter 沒有被接受（輸入框可能留著半句）", "unknown")
@@ -732,10 +731,7 @@ def _line_text(line: str) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(str(block.get("text") or ""))
+        parts = [str(block.get("text") or "") for block in content if isinstance(block, dict) and block.get("type") == "text"]
         return "\n".join(p for p in parts if p)
     return ""
 
@@ -825,7 +821,6 @@ def transcript_verdict(path: str, task_id: str) -> Dict[str, Any]:
       仍然算 `mentioned`（它確實證明這張任務被記錄過），
       但**不當作提及點**。
     """
-    key = (path, task_id)
     try:
         stat = os.stat(path)
         stamp = int(stat.st_mtime)

@@ -251,7 +251,7 @@ class TestPayloadShape(MCPHarness):
 
     def _open_task(self, session=WORKER, stage=workflow.BUILD):
         with store.tx(self.conn):
-            cur = self.conn.execute(
+            self.conn.execute(
                 "INSERT INTO tasks(id, work_id, stage, assigned_session,"
                 " assigned_role, status, created_at, updated_at)"
                 " VALUES ('T-900001',?,?,?,?, 'open', ?, ?)",

@@ -51,13 +51,14 @@ from fbf_engine.mcp_server import CREDENTIALS_DIR, CREDENTIALS_FILE  # noqa: E40
 
 
 def _out(payload: Any) -> int:
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(json.dumps(payload, ensure_ascii=False, indent=2))  # noqa: T201  # 理由：CLI 的輸出就是它的工作（這裡是給人看的結果）
     return 0
 
 
 def _err(code: str, message: str, **details: Any) -> int:
-    print(json.dumps({"ok": False, "code": code, "message": message,
-                      "details": details}, ensure_ascii=False, indent=2),
+    print(  # noqa: T201  # 理由：CLI 的輸出就是它的工作（這裡是給人看的結果）
+        json.dumps({"ok": False, "code": code, "message": message,
+                    "details": details}, ensure_ascii=False, indent=2),
           file=sys.stderr)
     return 1
 
@@ -118,9 +119,9 @@ def _load_interview_file(path: str) -> Any:
         with open(path, "r", encoding="utf-8") as fh:
             return json.load(fh)
     except OSError as exc:
-        raise ValueError("讀不到訪談紀錄檔 %s：%s" % (path, exc))
+        raise ValueError("讀不到訪談紀錄檔 %s：%s" % (path, exc)) from exc
     except ValueError as exc:
-        raise ValueError("訪談紀錄檔 %s 不是合法的 JSON：%s" % (path, exc))
+        raise ValueError("訪談紀錄檔 %s 不是合法的 JSON：%s" % (path, exc)) from exc
 
 
 def _interview_problem(interview: Any) -> Optional[Tuple[str, str]]:
@@ -604,13 +605,19 @@ def cmd_engine_status(args: argparse.Namespace) -> int:
             # 被派了太多次訪談棒、一直沒被 `covers` 涵蓋 → 引擎停止重派 →
             # **人要看得到**，也**人有余地**（`requirement confirm --interview-file`）。
             interview_stalled = coordinator.interview_stalled_requirements()
-            for item in interview_stalled:
-                warnings.append(
-                    "需求 %s 卡在訪談：被派了 %d 次訪談棒都沒被涵蓋 → "
+            warnings.extend("需求 %s 卡在訪談：被派了 %d 次訪談棒都沒被涵蓋 → "
                     "引擎不再重派；用 `fbf.py requirement confirm --id %s "
                     "--interview-file <檔>` 手動補訪談紀錄。"
                     % (item["requirement_id"], item["dispatches"],
-                       item["requirement_id"]))
+                       item["requirement_id"]) for item in interview_stalled)
+            # **卡在設計決策回報的需求**（規劃 §2.4b）：這一關硬擋拆單 →
+            # 達上限就放行，但**人要看得到**（人有余地手動補回報）。
+            design_notes_stalled = coordinator.design_notes_stalled_requirements()
+            warnings.extend("需求 %s 卡在設計決策回報：被派了 %d 次都沒回報 → "
+                    "引擎不再重派、拆單改帶警告放行；用 `fbf.py design-notes "
+                    "complete --id %s --file <檔>` 手動補回報。"
+                    % (item["requirement_id"], item["dispatches"],
+                       item["requirement_id"]) for item in design_notes_stalled)
             # **引擎版本落後的席位**（2026-11-26）：
             # session 的 MCP server 是它啟動時那一版 → 引擎升級後它還是舊版
             # → 新增的工具它看不到、用不了。
@@ -653,6 +660,10 @@ def cmd_engine_status(args: argparse.Namespace) -> int:
             "awaiting": [dict(a) for a in awaiting],
             # **卡在訪談的需求**（2026-12-29 使用者指示）→ 人看得到。
             "interview_stalled": interview_stalled,
+            # **卡在設計決策回報的需求**（規劃 §2.4b）→ 人看得到。
+            "design_notes_stalled": design_notes_stalled,
+            # **待人事項**（2025-12-31 完整規劃 5.3a）：三類逐筆列。
+            "pending_human": workflow.pending_human_items(conn),
             "seats": seats,
             "stale_seats": [s for s in seats if s.get("stale")],
             # **引擎版本**（2026-11-26）：哪些 session 還是舊版 → 需要人重連。
@@ -737,6 +748,51 @@ def cmd_threshold_approve(args: argparse.Namespace) -> int:
         coordinator.close()
 
 
+# ---------------------------------------------------------------- verification
+
+def cmd_verification_approve_property(args: argparse.Namespace) -> int:
+    """**人核准**某一條驗證檢查的性質文字變更（10.5d）。
+
+    **只有人走這條路**：代理不能自己核准自己要的放寬。
+    **一次核准只對一次修訂有效**（用掉就要再核准；改一個字就要重新批准）。
+
+    批准寫進 settings，鍵是「`verification_property_approval:<編號>:<新性質文字的
+    SHA-256>`」——**引擎簽的是雜湊，不是那句話**，所以批准對不上就是沒批准。
+    """
+    conn = _conn(args)
+    try:
+        try:
+            check_id = int(args.id)
+        except (TypeError, ValueError):
+            return _err("verification.bad-id", "--id 必須是整數。")
+        row = conn.execute("SELECT * FROM verification_checks WHERE id = ?",
+                           (check_id,)).fetchone()
+        if row is None:
+            return _err("verification.not-found",
+                        "沒有這一條驗證檢查：%s" % check_id)
+        text = str(args.property_text or "").strip()
+        if not text:
+            # **代理提過的那一句**（修訂被退時引擎會記下來）。
+            text = store.get_setting(conn,
+                                     workflow.verification_proposal_key(check_id))
+        if not text:
+            return _err("verification.no-proposal",
+                        "還不知道要批准哪一句性質文字：\n"
+                        "請讓代理先提一次修訂（`fbflow_verification_revise`），"
+                        "或直接用 `--property-text \"<新性質文字>\"` 指定。")
+        key = workflow.verification_approval_key(check_id, text)
+        store.set_setting(conn, key, args.reason or "")
+        store.journal(conn, "verification.property_approved", str(check_id),
+                      actor=args.approved_by or "human",
+                      detail={"check_id": check_id, "reason": args.reason or "",
+                              "property_text": text})
+        return _out({"ok": True, "check_id": check_id, "approved": text,
+                     "note": "批准只對這一次、這個文字有效（用掉就會刪掉）；"
+                             "改完性質還要重跑加重新示範才能再被引用。"})
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- manual（待人測）
 
 def cmd_manual_list(args: argparse.Namespace) -> int:
@@ -789,11 +845,11 @@ def cmd_office(args: argparse.Namespace) -> int:
     root = _project_root(args)
     server = office.OfficeServer(root, host=args.host, port=args.port)
     try:
-        port = server.start()
+        server.start()
     except (ValueError, OSError) as exc:
         return _err("office.failed", str(exc))
-    print("FBF 辦公室：%s" % server.url)
-    print("（唯讀；Ctrl-C 停止）")
+    print("FBF 辦公室：%s" % server.url)  # noqa: T201  # 理由：CLI 的輸出就是它的工作（這裡是給人看的結果）
+    print("（唯讀；Ctrl-C 停止）")  # noqa: T201  # 理由：CLI 的輸出就是它的工作（這裡是給人看的結果）
     try:
         while True:
             time.sleep(3600)
@@ -813,17 +869,17 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     root = _project_root(args)
     server = dashboard.DashboardServer(root, host=args.host, port=args.port)
     try:
-        port = server.start()
+        server.start()
     except (ValueError, OSError) as exc:
         return _err("dashboard.failed", str(exc))
-    print("FBF ENGINE 儀表板：%s" % server.url)
-    print("（唯讀；Ctrl-C 停止）")
+    print("FBF ENGINE 儀表板：%s" % server.url)  # noqa: T201  # 理由：CLI 的輸出就是它的工作（這裡是給人看的結果）
+    print("（唯讀；Ctrl-C 停止）")  # noqa: T201  # 理由：CLI 的輸出就是它的工作（這裡是給人看的結果）
     try:
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
         server.stop()
-        print("已停止。")
+        print("已停止。")  # noqa: T201  # 理由：CLI 的輸出就是它的工作（這裡是給人看的結果）
     return 0
 
 
@@ -915,6 +971,110 @@ def cmd_review_improvement_status(args: argparse.Namespace) -> int:
         conn.close()
 
 
+#: **三張建議表的狀態詞彙**（2026-12-31 完整規劃 7.4a）。
+#:
+#: `engine_improvements` 原本就有 `open`／`done`／`rejected`；
+#: `skill_improvements` 與 `new_skill_requests` 原本**只有欄位、沒有推進入口**
+#:（兩張死巷表）→ 補上狀態指令與修訂指令。
+IMPROVEMENT_STATUSES: Dict[str, Tuple[str, ...]] = {
+    "engine_improvements": ("open", "done", "rejected"),
+    "skill_improvements": ("open", "done", "rejected"),
+    "new_skill_requests": ("open", "built", "rejected"),
+}
+
+#: 三張表各自「修訂」時要動的主體欄位（不同表的形狀不同）。
+IMPROVEMENT_SUBJECT: Dict[str, Tuple[str, ...]] = {
+    "engine_improvements": ("target", "suggestion", "reason"),
+    "skill_improvements": ("skill", "target", "suggestion", "reason"),
+    "new_skill_requests": ("name", "purpose", "source"),
+}
+
+
+def cmd_review_suggestion_status(args: argparse.Namespace) -> int:
+    """**標記某一筆建議的處理狀態**（2026-12-31 完整規劃 7.4a）。
+
+    兩張死巷表（`skill_improvements`／`new_skill_requests`）原本**沒有推進入口**——
+    產出進了表就卡在那裡，沒人知道修了沒。這裡補上。
+
+    **狀態詞彙寫死**（只接受合法值，其他值報錯，不靜默接受）。
+    """
+    table = args.table
+    allowed = IMPROVEMENT_STATUSES.get(table)
+    if allowed is None:
+        return _err("usage", "不认识的建議表：%s" % table)
+    if args.status not in allowed:
+        return _err("usage", "%s 的狀態只能是 %s（收到 %r）"
+                          % (table, "／".join(allowed), args.status))
+    conn = _conn(args)
+    try:
+        # **三張表的欄位形狀不同**（`new_skill_requests` 沒有 `target`）
+        # → 只查 id 與實際存在的欄位。
+        row = conn.execute(
+            "SELECT id FROM %s WHERE id = ?" % table,  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
+            (int(args.improvement_id),)).fetchone()
+        if row is None:
+            return _err("improvement.missing",
+                        "找不到 id=%s 的%s" % (args.improvement_id, table))
+        with store.tx(conn):
+            conn.execute(
+                "UPDATE %s SET status = ? WHERE id = ?" % table,  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
+                (args.status, int(args.improvement_id)))
+        return _out({"ok": True, "table": table,
+                     "id": int(args.improvement_id), "status": args.status})
+    finally:
+        conn.close()
+
+
+def cmd_review_suggestion_revise(args: argparse.Namespace) -> int:
+    """**修訂某一筆建議的內容**（2026-12-31 完整規劃 7.4a）。
+
+    形狀比照引擎改善的修訂指令：**主體欄位必填**，其他欄位不給就保持原值。
+    """
+    table = args.table
+    subjects = IMPROVEMENT_SUBJECT.get(table)
+    if subjects is None:
+        return _err("usage", "不认识的建議表：%s" % table)
+    conn = _conn(args)
+    try:
+        columns = ["id"] + list(subjects) + ["status"]
+        row = conn.execute(
+            "SELECT %s FROM %s WHERE id = ?" % (", ".join(columns), table),  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
+            (int(args.improvement_id),)).fetchone()
+        if row is None:
+            return _err("improvement.missing",
+                        "找不到 id=%s 的%s" % (args.improvement_id, table))
+        # **主體欄位必填**：那是這筆建議的主體，不給就不准改。
+        subjects[-2] if len(subjects) >= 2 else subjects[0]
+        if not (args.suggestion or "").strip():
+            return _err("usage", "修訂建議必須給 --suggestion"
+                              "（這是這筆建議的主體，不給就不准改）")
+        values = []
+        for field in subjects:
+            given = getattr(args, field, None)
+            if field == "suggestion":
+                values.append(given.strip())
+            elif given is not None:
+                values.append(given)
+            else:
+                values.append(row[field])
+        status = args.status if args.status is not None else row["status"]
+        allowed = IMPROVEMENT_STATUSES[table]
+        if status not in allowed:
+            return _err("usage", "%s 的狀態只能是 %s（收到 %r）"
+                              % (table, "／".join(allowed), status))
+        before = {field: row[field] for field in subjects}
+        assignments = ", ".join("%s = ?" % field for field in subjects)
+        with store.tx(conn):
+            conn.execute(
+                "UPDATE %s SET %s, status = ? WHERE id = ?" % (table, assignments),  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
+                tuple(values) + (status, int(args.improvement_id)))
+        after = {field: values[index] for index, field in enumerate(subjects)}
+        return _out({"ok": True, "table": table, "id": int(args.improvement_id),
+                     "before": before, "after": after, "status": status})
+    finally:
+        conn.close()
+
+
 def cmd_review_improvement_revise(args: argparse.Namespace) -> int:
     """**修訂某一筆引擎改善建議的內容**（2026-12-07）。
 
@@ -957,6 +1117,221 @@ def cmd_review_improvement_revise(args: argparse.Namespace) -> int:
                      "before": before,
                      "after": {"target": target, "suggestion": suggestion,
                                "reason": reason, "status": status}})
+    finally:
+        conn.close()
+
+
+def cmd_design_notes_complete(args: argparse.Namespace) -> int:
+    """**人手动補設計決策回報**（規劃 §2.4b 的人類出口）。
+
+    **為什麼要有這條**：設計決策回報棒派滿 3 次都沒回報 → 引擎停止重派
+    → 那一關又**硬擋拆單** → 專案就停在那裡，而且沒有任何訊號浮到人面前。
+    人可以自己寫那份清單，用這條指令補上 → 那條需求不再卡住。
+
+    `--id` 可重複（一次補多條需求）；`--file` 是清單原文的檔案。
+    """
+    conn = _conn(args)
+    try:
+        notes = ""
+        if getattr(args, "file", ""):
+            try:
+                with open(args.file, encoding="utf-8") as fh:
+                    notes = fh.read()
+            except OSError:
+                return _err("design_notes.file_missing", "找不到檔案 %s" % args.file)
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.record_design_notes(args.id or [], notes)
+        finally:
+            coordinator.close()
+    except ValueError as exc:
+        return _err("design_notes.invalid", str(exc))
+    finally:
+        conn.close()
+    return _out(result)
+
+
+def cmd_cleanup_skip(args: argparse.Namespace) -> int:
+    """**宣告跳過本輪結案總清**（2026-12-31 完整規劃 7.5c 的人類出口）。
+
+    **為什麼要有這條**：總清棒要等 WORKER 席位空著才能派——
+    席位一直被占著，復盤棒就**永遠派不出去**（新棒次變成新停滯點）。
+    人可以宣告跳過（理由記日誌），復盤棒照派。
+    """
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.skip_error_cleanup(args.reason)
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    if not result.get("ok"):
+        return _err(result.get("code", "usage"), result.get("message", ""))
+    return _out(result)
+
+
+def cmd_rule_add(args: argparse.Namespace) -> int:
+    """**人直接建列**（2026-12-31 完整規劃 10.3a）。
+
+    總帳有三個建列入口：候選／靜態檢查實際落地、裁決附強制升級、**人用指令**。
+    這是第三個——**理由必填並記日誌**（人改了總帳，要查得到為什麼）。
+    """
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.add_rule_enforcement(
+                args.rule_text, args.error_class, args.strength_level,
+                args.enforcer_kind, args.enforcer_ref,
+                source_candidate_id=args.source_candidate_id,
+                ratchet=1 if args.ratchet else 0,
+                baseline_count=args.baseline_count,
+                reason=args.reason)
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    if not result.get("ok"):
+        return _err(result.get("code", "usage"), result.get("message", ""),
+                    **({"gaps": result["gaps"]} if result.get("gaps") else {}))
+    return _out(result)
+
+
+def cmd_rule_waive(args: argparse.Namespace) -> int:
+    """**人豁免一條規則**（10.3c）。
+
+    **豁免必須有到期日與批准人**——無限期豁免等於刪規則；
+    代理不准批准自己的豁免（這條路徑只有人走得到）。
+    """
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.set_rule_status(
+                args.id, "waived", waiver_expires_at=args.expires,
+                approved_by=args.approved_by, reason=args.reason)
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    if not result.get("ok"):
+        return _err(result.get("code", "usage"), result.get("message", ""),
+                    **({"gaps": result["gaps"]} if result.get("gaps") else {}))
+    return _out(result)
+
+
+def cmd_rule_retire(args: argparse.Namespace) -> int:
+    """**人讓一條規則退場**（10.3c）。
+
+    **退場不是刪列**——列保留，狀態改 `retired`，附理由與批准人。
+    """
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.set_rule_status(
+                args.id, "retired", approved_by=args.approved_by,
+                retire_reason=args.reason)
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    if not result.get("ok"):
+        return _err(result.get("code", "usage"), result.get("message", ""),
+                    **({"gaps": result["gaps"]} if result.get("gaps") else {}))
+    return _out(result)
+
+
+def cmd_rule_reactivate(args: argparse.Namespace) -> int:
+    """**人把豁免中的規則改回生效**（10.3c 的到期處理）。
+
+    到期後是續豁免、恢復生效還是退場，**由人決定**——引擎不自動改狀態。
+    """
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.set_rule_status(
+                args.id, "active", reason=args.reason)
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    if not result.get("ok"):
+        return _err(result.get("code", "usage"), result.get("message", ""))
+    return _out(result)
+
+
+def cmd_rule_baseline(args: argparse.Namespace) -> int:
+    """**人調棘輪基準**（10.3c）。
+
+    **基準只能下降**——調高等於把已清掉的量再算回去 → 退件
+    `rule.ratchet_baseline_raise`。
+    """
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.set_rule_baseline(
+                args.id, args.baseline_count, reason=args.reason)
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    if not result.get("ok"):
+        return _err(result.get("code", "usage"), result.get("message", ""))
+    return _out(result)
+
+
+def cmd_rule_list(args: argparse.Namespace) -> int:
+    """**查總帳**（含狀態警告：豁免到期、退場兩表不一致）。"""
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.list_rule_enforcement(args.error_class or "")
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    return _out(result)
+
+
+def cmd_work_confirm_proof(args: argparse.Namespace) -> int:
+    """**人確認承重事實**（2026-12-31 完整規劃 10.1c 的人類出口）。
+
+    **只有人能跑**（刻意不做成代理工具）：五級「人類確認」保留給人。
+    做的事：`unproven` 設 0、`proof_level` 設 5、`proof_evidence` 追加一筆
+    `kind='human'`，日誌記 `work.unproven_resolved`（含確認方式）。
+
+    **人判定事實不成立時不走這條**——另開修錯誤工單（7.5），
+    本單的紀錄保留不改。
+    """
+    conn = _conn(args)
+    try:
+        work = conn.execute(
+            "SELECT id, proof_evidence FROM works WHERE id = ?", (args.id,)).fetchone()
+        if work is None:
+            return _err("work.missing", "找不到工單 %s" % args.id)
+        try:
+            evidence = json.loads(work["proof_evidence"] or "[]")
+        except ValueError:
+            evidence = []
+        if not isinstance(evidence, list):
+            evidence = []
+        evidence.append({"kind": "human", "ref": args.method})
+        with store.tx(conn):
+            conn.execute(
+                "UPDATE works SET unproven = 0, proof_level = 5, proof_evidence = ?,"
+                " updated_at = ? WHERE id = ?",
+                (json.dumps(evidence, ensure_ascii=False), store.now(), args.id))
+            store.journal(conn, workflow.JOURNAL_UNPROVEN_RESOLVED, args.id,
+                          actor="human",
+                          detail={"method": args.method, "reason": args.reason or ""})
+        return _out({"ok": True, "work_id": args.id, "proof_level": 5, "unproven": 0,
+                     "method": args.method})
     finally:
         conn.close()
 
@@ -1147,7 +1522,7 @@ def cmd_session_revoke(args: argparse.Namespace) -> int:
     store.init_db(conn)
     try:
         with store.tx(conn):
-            cur = conn.execute(
+            conn.execute(
                 "UPDATE roles SET status = 'revoked', session_id = NULL,"
                 " uuid_sha256 = NULL WHERE session_id = ?", (args.session_id,))
             cancelled = conn.execute(
@@ -1675,6 +2050,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_thr_appr.set_defaults(func=cmd_threshold_approve)
     p_thr.set_defaults(func=lambda a: _err("usage", "threshold 要指定子命令"))
 
+    p_ver = sub.add_parser("verification", help="驗證檢查的人為核准")
+    p_ver_sub = p_ver.add_subparsers(dest="action")
+    p_ver_appr = p_ver_sub.add_parser(
+        "approve-property",
+        help="核准某一條驗證檢查的性質文字變更（一次核准只對這一次有效）")
+    p_ver_appr.add_argument("--id", required=True, help="驗證檢查編號")
+    p_ver_appr.add_argument("--reason", required=True,
+                             help="為什麼准這次性質變更")
+    p_ver_appr.add_argument("--property-text", default="",
+                             help="要批准的新性質文字（不填就用代理最近提的那一句）")
+    p_ver_appr.add_argument("--approved-by", default="",
+                             help="核准者（預設 human）")
+    p_ver_appr.set_defaults(func=cmd_verification_approve_property)
+    p_ver.set_defaults(func=lambda a: _err("usage", "verification 要指定子命令"))
+
     p_manual = sub.add_parser(
         "manual", help="待人測清單（需要真實資源、功能完成後由人測的驗收條款）")
     p_manual_sub = p_manual.add_subparsers(dest="action")
@@ -1842,6 +2232,32 @@ def build_parser() -> argparse.ArgumentParser:
                             choices=["open", "done", "rejected"],
                             help="處理狀態（不給就維持原狀態）")
     p_impr_rev.set_defaults(func=cmd_review_improvement_revise)
+    # **三張建議表的通用狀態與修訂指令**（2026-12-31 完整規劃 7.4a）。
+    # `skill_improvements`／`new_skill_requests` 原本**只有欄位沒有推進入口**
+    # （兩張死巷表）→ 這裡補上。狀態詞彙寫死，非法值報錯。
+    p_sug_st = p_review_sub.add_parser(
+        "suggestion-status", help="標記某筆建議（引擎／技能／新技能）的處理狀態")
+    p_sug_st.add_argument("table", choices=sorted(IMPROVEMENT_STATUSES.keys()))
+    p_sug_st.add_argument("improvement_id", type=int)
+    p_sug_st.add_argument("--status", required=True,
+                          choices=["open", "done", "rejected", "built"])
+    p_sug_st.set_defaults(func=cmd_review_suggestion_status)
+    p_sug_rev = p_review_sub.add_parser(
+        "suggestion-revise", help="修訂某一筆建議的內容（改完仍是同一筆 id）")
+    p_sug_rev.add_argument("table", choices=sorted(IMPROVEMENT_STATUSES.keys()))
+    p_sug_rev.add_argument("improvement_id", type=int)
+    p_sug_rev.add_argument("--suggestion", default=None,
+                           help="建議內容（必填；不給就拒絕修改）")
+    p_sug_rev.add_argument("--target", default=None, help="針對哪裡")
+    p_sug_rev.add_argument("--reason", default=None, help="依據")
+    p_sug_rev.add_argument("--skill", default=None, help="哪個專案 SKILL")
+    p_sug_rev.add_argument("--name", default=None, help="建議的 SKILL 名")
+    p_sug_rev.add_argument("--purpose", default=None, help="它要解決什麼")
+    p_sug_rev.add_argument("--source", default=None, help="依據")
+    p_sug_rev.add_argument("--status", default=None,
+                           choices=["open", "done", "rejected", "built"],
+                           help="處理狀態（不給就維持原狀態）")
+    p_sug_rev.set_defaults(func=cmd_review_suggestion_revise)
     p_rej = p_review_sub.add_parser("rejections", help="退件 LOG")
     p_rej.add_argument("--limit", type=int, default=50)
     p_rej.set_defaults(func=cmd_review_rejections)
@@ -1853,6 +2269,108 @@ def build_parser() -> argparse.ArgumentParser:
     p_wi.add_argument("--limit", type=int, default=50)
     p_wi.set_defaults(func=cmd_review_instructions)
     p_review.set_defaults(func=lambda a: _err("usage", "review 要指定子命令"))
+
+    # **跳過結案總清**（2026-12-31 完整規劃 7.5c 的人類出口）。
+    # 沒有這個出口，WORKER 席位一直被占著就會永遠卡在總清那一關。
+    p_cleanup = sub.add_parser(
+        "cleanup", help="結案總清（錯誤示例清除）")
+    p_cleanup_sub = p_cleanup.add_subparsers(dest="action")
+    p_cleanup_skip = p_cleanup_sub.add_parser(
+        "skip", help="宣告跳過本輪結案總清（理由記日誌）")
+    p_cleanup_skip.add_argument("--reason", required=True,
+                                help="為什麼跳過（必填，理由記日誌）")
+    p_cleanup_skip.set_defaults(func=cmd_cleanup_skip)
+    p_cleanup.set_defaults(func=lambda a: _err("usage", "cleanup 要指定子命令"))
+
+    # **強制機制總帳**（2026-12-31 完整規劃 10.3a／10.3c 的人指令）。
+    #
+    # **豁免與退場只能人走**——代理不准批准自己的豁免或退場，
+    # 所以這一支刻意**不做成代理工具**（只有 CLI）。
+    p_rule = sub.add_parser(
+        "rule", help="規則與強制機制總帳（建列／豁免／退場／改狀態／調基準）")
+    p_rule_sub = p_rule.add_subparsers(dest="action")
+    p_rule_add = p_rule_sub.add_parser(
+        "add", help="直接建列（理由記日誌）")
+    p_rule_add.add_argument("--rule-text", required=True,
+                            help="規則一句話：寫禁什麼或必須什麼")
+    p_rule_add.add_argument("--error-class", required=True,
+                             help="錯誤類別：缺口代碼或錯誤型態原文（逐字沿用）")
+    p_rule_add.add_argument("--strength-level", required=True,
+                            choices=list(workflow.RULE_STRENGTH_LEVELS),
+                            help="強度等級：doc／test／type_lint／architecture")
+    p_rule_add.add_argument("--enforcer-kind", required=True,
+                            choices=list(workflow.RULE_ENFORCER_KINDS),
+                            help="強制方式：architecture／guard／lint／test／doc")
+    p_rule_add.add_argument("--enforcer-ref", required=True,
+                            help="強制機制位置：守衛填缺口代碼、靜態檢查填規則代碼、"
+                                 "測試填測試檔名加函式名、架構填改掉的入口或介面名")
+    p_rule_add.add_argument("--source-candidate-id", type=int, default=None,
+                            help="來源候選編號（走候選升級的必填；人工建的留空）")
+    p_rule_add.add_argument("--ratchet", action="store_true",
+                            help="棘輪模式：只擋新增違規，不要求一次清完存量")
+    p_rule_add.add_argument("--baseline-count", type=int, default=None,
+                            help="棘輪基準數（--ratchet 時必填）")
+    p_rule_add.add_argument("--reason", required=True, help="為什麼建這列（記日誌）")
+    p_rule_add.set_defaults(func=cmd_rule_add)
+    p_rule_waive = p_rule_sub.add_parser(
+        "waive", help="豁免（到期日與批准人必填）")
+    p_rule_waive.add_argument("--id", type=int, required=True, help="規則編號")
+    p_rule_waive.add_argument("--expires", required=True, help="豁免到期日")
+    p_rule_waive.add_argument("--approved-by", required=True, help="批准人")
+    p_rule_waive.add_argument("--reason", required=True, help="為什麼豁免（記日誌）")
+    p_rule_waive.set_defaults(func=cmd_rule_waive)
+    p_rule_retire = p_rule_sub.add_parser(
+        "retire", help="退場（理由與批准人必填；列保留不刪）")
+    p_rule_retire.add_argument("--id", type=int, required=True, help="規則編號")
+    p_rule_retire.add_argument("--approved-by", required=True, help="批准人")
+    p_rule_retire.add_argument("--reason", required=True,
+                               help="錯誤為什麼不可能了（改了什麼入口或介面；記日誌）")
+    p_rule_retire.set_defaults(func=cmd_rule_retire)
+    p_rule_reactivate = p_rule_sub.add_parser(
+        "reactivate", help="改回生效（豁免到期後由人決定）")
+    p_rule_reactivate.add_argument("--id", type=int, required=True, help="規則編號")
+    p_rule_reactivate.add_argument("--reason", required=True, help="為什麼改回（記日誌）")
+    p_rule_reactivate.set_defaults(func=cmd_rule_reactivate)
+    p_rule_baseline = p_rule_sub.add_parser(
+        "baseline", help="調棘輪基準（只能降；調高會被退）")
+    p_rule_baseline.add_argument("--id", type=int, required=True, help="規則編號")
+    p_rule_baseline.add_argument("--baseline-count", type=int, required=True,
+                                 help="新的基準數")
+    p_rule_baseline.add_argument("--reason", required=True, help="為什麼調（記日誌）")
+    p_rule_baseline.set_defaults(func=cmd_rule_baseline)
+    p_rule_list = p_rule_sub.add_parser("list", help="查總帳與狀態警告")
+    p_rule_list.add_argument("--error-class", default="",
+                              help="只看某一個錯誤類別（可略）")
+    p_rule_list.set_defaults(func=cmd_rule_list)
+    p_rule.set_defaults(func=lambda a: _err("usage", "rule 要指定子命令"))
+
+    # **人手动補設計決策回報**（2026-12-31 完整規劃 2.4b 的人類出口）。
+    # 這一關卡住時（派滿 3 次都沒回報）→ 引擎不再重派、又硬擋拆單 →
+    # 專案停住且沒人看得見 → 人可以自己寫那份清單補上。
+    p_dn = sub.add_parser("design-notes", help="設計決策回報")
+    p_dn_sub = p_dn.add_subparsers(dest="action")
+    p_dn_complete = p_dn_sub.add_parser(
+        "complete", help="人手动補設計決策回報（需求不再卡住）")
+    p_dn_complete.add_argument("--id", action="append", default=[],
+                               help="需求編號（可重複，一次補多條）")
+    p_dn_complete.add_argument("--file", default="",
+                                help="清單原文的檔案（必填內容來源）")
+    p_dn_complete.set_defaults(func=cmd_design_notes_complete)
+    p_dn.set_defaults(func=lambda a: _err("usage", "design-notes 要指定子命令"))
+
+    # **人確認承重事實**（2026-12-31 完整規劃 10.1c 的人類出口）。
+    # **只有人能跑**：五級「人類確認」保留給人 → 刻意不做成代理工具。
+    p_work = sub.add_parser("work", help="工單（人的出口）")
+    p_work_sub = p_work.add_subparsers(dest="action")
+    p_confirm = p_work_sub.add_parser(
+        "confirm-proof", help="人確認承重事實：解除未證明、證明等級升到五級")
+    p_confirm.add_argument("--id", required=True, help="工單編號")
+    p_confirm.add_argument("--method", required=True,
+                           help="確認方式（人怎麼驗的；寫進日誌與證明依據）")
+    p_confirm.add_argument("--reason", default="",
+                           help="理由（寫進日誌）")
+    p_confirm.set_defaults(func=cmd_work_confirm_proof)
+    p_work.set_defaults(func=lambda a: _err("usage", "work 要指定子命令"))
 
     p_session = sub.add_parser("session", help="session 綁定（host 憑證）")
     p_session_sub = p_session.add_subparsers(dest="action")
@@ -1906,7 +2424,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "專案正本現在讀不到：%s\n"
             "**磁碟可能沒掛載**。掛回去（或插回外接磁碟）再跑一次就好；"
             "這不是資料損毀，不要從備份還原。" % exc)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # 理由：CLI 最外層的錯誤邊界：任何例外都要變成可讀輸出
         return _err("INTERNAL", str(exc))
 
 

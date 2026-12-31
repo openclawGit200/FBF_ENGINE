@@ -30,7 +30,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import engine, project, store, workflow  # noqa: E402
+from fbf_engine import project, store, workflow  # noqa: E402
 from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
 
 
@@ -56,8 +56,11 @@ class TestPostCloseAsk(Harness):
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
             (workflow.STAGE_PROJECT_REVIEW,)).fetchone()
         self.assertIsNotNone(task, "沒有派專案結案檢視")
+        # **10.6c／10.6d 的結案前提**：跨模型審查列 ＋ 逐項對帳。
+        self.seed_log_review()
         result = self.coordinator.apply_project_review(
-            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成")
+            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成",
+            log_reconciliation=self.log_reconciliation_payload())
         self.assertTrue(result.get("ok"), "專案結案失敗：%s" % result)
         return result
 
@@ -166,8 +169,10 @@ class TestPostCloseAnswers(Harness):
         task = self.conn.execute(
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
             (workflow.STAGE_PROJECT_REVIEW,)).fetchone()
+        self.seed_log_review()
         self.coordinator.apply_project_review(
-            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成")
+            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成",
+            log_reconciliation=self.log_reconciliation_payload())
         self.coordinator.tick()
         ask = self.conn.execute(
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
@@ -182,13 +187,15 @@ class TestPostCloseAnswers(Harness):
     def test_mcp_improvements_go_to_their_table(self):
         result = self._answer({
             "mcp_improvements": [
-                {"target": "派工提示詞", "suggestion": "把 WI 也帶上", "reason": "拆單時重複踩坑"},
+                {"target": "派工提示詞", "suggestion": "把 WI 也帶上", "reason": "拆單時重複踩坑",
+                 "evidence_refs": ["E1"]},
             ],
+            "declined": ["skill_improvements", "new_skill"],
         })
         self.assertTrue(result.get("ok"), "回報失敗：%s" % result)
         rows = self.conn.execute(
             "SELECT suggestion FROM engine_improvements WHERE review_id = ?",
-            (project.post_close_id(self.conn),)).fetchall()
+            (project.current_code(self.conn),)).fetchall()
         self.assertEqual(len(rows), 1, "MCP 改善意見沒進表")
         self.assertIn("WI", rows[0]["suggestion"])
 
@@ -196,13 +203,15 @@ class TestPostCloseAnswers(Harness):
         result = self._answer({
             "skill_improvements": [
                 {"skill": "pdf-crop", "target": "批次處理段",
-                 "suggestion": "加上每批 100 頁的說明", "reason": "第一張單跑到一半爆記憶體"},
+                 "suggestion": "加上每批 100 頁的說明", "reason": "第一張單跑到一半爆記憶體",
+                 "evidence_refs": ["E1"]},
             ],
+            "declined": ["mcp_improvements", "new_skill"],
         })
         self.assertTrue(result.get("ok"), "回報失敗：%s" % result)
         rows = self.conn.execute(
             "SELECT skill, suggestion FROM skill_improvements WHERE review_id = ?",
-            (project.post_close_id(self.conn),)).fetchall()
+            (project.current_code(self.conn),)).fetchall()
         self.assertEqual(len(rows), 1, "SKILL 改善意見沒進表")
         self.assertEqual(rows[0]["skill"], "pdf-crop")
 
@@ -210,12 +219,13 @@ class TestPostCloseAnswers(Harness):
         """**新 SKILL 只記需求**——生成要用 Claude Code 的 skill 工具，不是引擎的事。"""
         result = self._answer({
             "new_skill": {"name": "pdf-batch-crop", "purpose": "批次裁切型錄",
-                          "source": "W-008 的做法"},
+                          "source": "W-008 的做法", "evidence_refs": ["E1"]},
+            "declined": ["mcp_improvements", "skill_improvements"],
         })
         self.assertTrue(result.get("ok"), "回報失敗：%s" % result)
         rows = self.conn.execute(
             "SELECT name, purpose FROM new_skill_requests WHERE review_id = ?",
-            (project.post_close_id(self.conn),)).fetchall()
+            (project.current_code(self.conn),)).fetchall()
         self.assertEqual(len(rows), 1, "新 SKILL 需求沒進表")
         self.assertEqual(rows[0]["name"], "pdf-batch-crop")
 
@@ -223,9 +233,11 @@ class TestPostCloseAnswers(Harness):
         """**USER 說不要的就不要存**——不能為了交差硬塞。"""
         self._answer({
             "mcp_improvements": [
-                {"target": "派工", "suggestion": "改這樣", "reason": "理由"},
+                {"target": "派工", "suggestion": "改這樣", "reason": "理由",
+                 "evidence_refs": ["E1"]},
             ],
-            # skill_improvements 與 new_skill 都沒給 → 不要有紀錄
+            # skill_improvements 與 new_skill 都宣告不要 → 不要有紀錄
+            "declined": ["skill_improvements", "new_skill"],
         })
         skill_count = self.conn.execute(
             "SELECT COUNT(*) AS n FROM skill_improvements").fetchone()["n"]
@@ -235,14 +247,22 @@ class TestPostCloseAnswers(Harness):
         self.assertEqual(new_count, 0, "USER 沒要的新 SKILL 卻被存了")
 
     def test_nothing_at_all_is_valid(self):
-        """**全部不要就交 {}**——這是完全合法的答案。"""
-        result = self._answer({})
+        """**全部不要**——合法，但必須**宣告不要**（7.3b：分得出「不要」與「沒問」）。"""
+        result = self._answer({
+            "declined": ["mcp_improvements", "skill_improvements", "new_skill"],
+        })
         self.assertTrue(result.get("ok"), "回報失敗：%s" % result)
         self.assertEqual(result["data"]["answers"], [], "空答案卻記了東西")
+        self.assertEqual(
+            ["mcp_improvements", "new_skill", "skill_improvements"],
+            sorted(result["data"]["declined"]), "沒記下使用者不要哪幾類")
 
     def test_unknown_keys_are_ignored(self):
         """**多送的不理會**——避免塞垃圾進表。"""
-        result = self._answer({"亂加的": [{"suggestion": "不該被存"}]})
+        result = self._answer({
+            "亂加的": [{"suggestion": "不該被存"}],
+            "declined": ["mcp_improvements", "skill_improvements", "new_skill"],
+        })
         self.assertTrue(result.get("ok"), "回報失敗：%s" % result)
         total = self.conn.execute(
             "SELECT (SELECT COUNT(*) FROM engine_improvements)"
@@ -251,7 +271,9 @@ class TestPostCloseAnswers(Harness):
         self.assertEqual(total, 0, "不認得的 key 還被存進去了")
 
     def test_the_ask_is_marked_answered(self):
-        self._answer({})
+        self._answer({
+            "declined": ["mcp_improvements", "skill_improvements", "new_skill"],
+        })
         row = self.conn.execute(
             "SELECT state FROM post_close_reviews WHERE id = ?",
             (project.post_close_id(self.conn),)).fetchone()
@@ -263,7 +285,6 @@ class TestPostCloseIsReadable(Harness):
     """**產出要看得見**——寫進表沒人看等於沒寫。"""
 
     def test_the_cli_can_read_the_post_close_review(self):
-        import subprocess
         cli = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                            "fbf.py")
         env = dict(os.environ, FBF_PROJECT_ROOT=self.tmp)

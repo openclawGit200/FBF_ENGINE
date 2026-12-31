@@ -9,13 +9,10 @@
 """
 from __future__ import annotations
 
-import os
-import shutil
-import tempfile
 import unittest
 
-from tests.test_fbf_engine import HANDOFF, Harness  # noqa: F401
-from fbf_engine import engine, platform, prompts, store, workflow
+from tests.test_fbf_engine import HANDOFF, Harness  # noqa: F401  # 理由：HANDOFF 是再匯出給別的測試檔用的（這裡 import 就是要它被找到）
+from fbf_engine import prompts, store, workflow
 
 
 # ---------------------------------------------------------------- 1. threshold

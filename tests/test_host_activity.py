@@ -104,7 +104,7 @@ class TestEngineOnlyNudgesWhenReallyIdle(Harness):
 
     def test_waiting_for_the_model_is_not_woken_up(self):
         """**在等模型 → 不催**（插訊息會打斷它正在做的事）。"""
-        task = self._prepare()
+        self._prepare()
         self._set_host_state(hostact.STATE_WAITING_MODEL)
         self.coordinator.tick()
         self.assertEqual(self._wakeup_rows(), [], "在等模型卻被叫了")

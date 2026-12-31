@@ -32,7 +32,6 @@ status = OUT_DELIVERED if result["state"] == "submitted" else OUT_SUBMITTED
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
@@ -41,7 +40,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import engine, hostterm, platform, receipts, store  # noqa: E402
+from fbf_engine import engine, hostterm, platform, store  # noqa: E402
 from tests.test_fbf_engine import Harness  # noqa: E402
 
 TERM = "term_test_thinker"

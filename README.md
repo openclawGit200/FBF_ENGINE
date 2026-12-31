@@ -335,7 +335,7 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 
 ## 3. 完整技能清單
 
-### 3.1 MCP 工具（19 個）
+### 3.1 MCP 工具（26 個）
 
 > **session 用 MCP 工具，不要用 CLI。** CLI 是人類控制面。
 
@@ -351,7 +351,8 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 | `fbflow_decompose_complete` | PLANNER | `task_id` | **拆單完成交件**——引擎核對每一條已確認需求都有工單才放行 |
 | `fbflow_design_notes_complete` | PLANNER | `task_id`, `notes` | **交出設計決策回報**——把「你提示詞裡沒提到的品味與設計決策」清單交回來（引擎存進 journal；空白不收） |
 | `fbflow_work_create` | PLANNER | `title`, `requirement_id`, `content`, `validation_layers` | 建立一張工單（`backlog` 狀態）＋宣告本單驗哪幾層 |
-| `fbflow_work_supersede` | PLANNER | `work_id`, `replacement_work_ids`, `reason`, `session_uuid` | 把已發出的工單標成**已取代**（需求變了 → 開新單） |
+| `fbflow_work_update` | PLANNER | `work_id`, `reason`, `session_uuid` | **待辦工單原地改**：還沒派工、沒交件、沒證據的單可以直接改（不必為它開一張假單） |
+| `fbflow_work_supersede` | PLANNER | `work_id`, `replacement_work_ids`, `reason`, `session_uuid` | 把已發出的工單標成**已取代**（需求變了 → 開新單）；取代者留空＝**純取消**（理由必填） |
 | `fbflow_issue_create` | WORKER / THINKER | `work_id`, `trigger_kind`, `problem`, `location`, `tried`, `impact`, `question`, `completion_criteria` | 發起 ISSUE：目前工單無法往前，或需要 PLANNER 裁決 |
 | `fbflow_milestone_create` | PLANNER | `seq`, `name`, `outcome`, `requirement_ids` | 建立里程碑（分段目標，防長流程偏移）；**必須宣告它交付哪條需求**（沒需求 → `milestone.no_requirement`） |
 | `fbflow_report_work` | 任何人 | `task_id`, `work_id`, `expected_version`, `payload`, `message_id`, `session_uuid` | **交件**（不改狀態；狀態由引擎判） |
@@ -359,7 +360,13 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 | `fbflow_report_milestone` | PLANNER | `task_id`, `milestone_id`, `expected_version`, `action`, `session_uuid` | 里程碑檢視：`continue`／`add_work`／`await_human` |
 | `fbflow_report_project_review` | PLANNER | `task_id`, `expected_version`, `action`, `session_uuid` | 專案結案檢視（判定＋引擎復盤） |
 | `fbflow_report_capacity` | PLANNER | `task_id`, `decision` | **回報使用者對「要不要多開席位」的決定**（`decision` 只能是 `add_seats`／`keep_as_is`／`open_parallel_work`／`relax_dependency`；使用者還沒回答就不要呼叫） |
-| `fbflow_report_post_close` | PLANNER | `task_id`, `expected_version`, `answers`, `session_uuid` | **結案後的改善詢問結果**（問完 USER 後回報三選一） |
+| `fbflow_report_post_close` | PLANNER | `task_id`, `expected_version`, `answers`, `session_uuid` | **結案後的改善詢問結果**（**逐項**問完 USER 後回報：每條建議要有證據編號與使用者原話，否決的也要記） |
+| `fbflow_error_cleanup_report` | PLANNER / THINKER / WORKER | `task_id`, `pattern`, `search_terms`, `judgments`, `session_uuid` | **修完錯誤要立刻刪掉錯誤示例**：回報清掉了哪些同型用法、逐處判定保留的理由 |
+| `fbflow_error_cleanup_complete` | WORKER | `task_id`, `expected_version`, `cleanup_result`, `session_uuid` | **結案總清交件**：整庫大掃除完成回報（含殘留數，殘留不為零不准結案） |
+| `fbflow_verification_run` | 任何人 | `check_id` | **重跑一條已登記的形式驗證檢查**（正常模式必須通過＋能失敗示範模式必須抓到反例） |
+| `fbflow_verification_revise` | 任何人 | `check_id`, `action` | **改驗證檢查的性質文字**（附變更理由）或把它**退場** |
+| `fbflow_execution_log_append` | 任何人 | `stage`, `decision`, `reason`, `evidence_ref` | **記一列岔路決定**（決定、理由、證據指標）——**只追加**：寫錯要補新列取代，不准改舊列 |
+| `fbflow_execution_log_review` | 任何人 | `reason`, `outcome`, `reviewer_model` | **寫一列跨模型審查**：另一個模型審本輪紀錄的結果（`reason` 恰好「無需注意」→ `outcome=pass`） |
 
 #### 建單時可選的欄位
 
@@ -432,6 +439,19 @@ dashboard              後台網頁（唯讀儀表板）
 office                 FBF 辦公室（點陣小人視覺 × live 工作流狀態，唯讀；--host／--port）
 capacity advisories    列出產能詢（引擎問人要不要多開席位的紀錄）
 contract               印出交件契約
+cleanup list           列出錯誤示例清除紀錄（清掉了什麼、保留了什麼、理由）
+cleanup skip           判定「這處不清」並留下理由
+design-notes complete  交出設計決策回報（人的出口：卡住時人自己講）
+work confirm-proof     標記某張工單的承重事實與證明等級（**五級只能人標**）
+work list              列出工單（含待人清單、承重事實、風險旗標）
+rule list              規則與強制機制總帳（規則本體在專案設定檔，總帳在資料庫）
+rule add               把一條永久規則建列（來歷、修法、強制方式）
+rule waive             豁免某條規則（**必須有到期日與批准人**）
+rule retire            退場某條規則（**必須有理由與批准人**）
+rule reactivate        讓退場的規則回來
+rule baseline          調棘輪基準（**只准降，不准升**）
+verification list      列出形式驗證檢查（狀態、覆蓋檔案、性質文字）
+verification approve-property  核准驗證檢查的性質文字（人是唯一能改性質的人）
 ```
 
 除了用來建立正本的 `init` 和 `join`，操作正本的 CLI 指令都要求目標目錄**已經是 FBF 專案**
@@ -1139,7 +1159,7 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 - **同一份定義兩處用**：`workflow.stage_contract` 同時供守衛檢查與提示詞渲染——
   **不可能「提示詞說要交 A、守衛卻要求 B」**。
 
-### 5.2 第二層：守衛與缺口代碼（74 個）
+### 5.2 第二層：守衛與缺口代碼（116 個）
 
 每個硬拒絕都回傳**穩定缺口代碼 ＋ 缺哪個欄位 ＋ 可行下一步**——
 只丟代碼，角色看不懂就改不對。代碼集中在 `fbf_engine/workflow.py` 的 `GAP_HINTS`，
@@ -1155,6 +1175,13 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 | **結案與重工** | `action.invalid`、`action.missing`、`rework_type.invalid`、`rework_plan.missing`、`rework.limit_reached`、`revision.limit_reached`、`review.diagnosis_invalid`、`review.remedy_invalid`、`review.required`、`review.revise_not_allowed` | 動作不合法；**無限重工**；用無限修訂拖時間；診斷與處置不匹配 |
 | **回執** | `receipt.unverified`、`receipt.message_reused`、`receipt.message_id_missing`、`receipt.query_failed`、`receipt.message_fallback` | 回執查不到；**同一個回執被兩次提交共用**；沒帶 message id；平台暫時查不到（**不用改交件，等下一輪**） |
 | **流程一致性與上限** | `work.superseded`、`apply.rejected`、`issue.field_missing`、`issue.return_limit` | 已被取代的工單還在交件；套用被拒；ISSUE 連續未結案 |
+| **承重事實與證明等級**（12-31） | `work.load_bearing_fact_missing`、`work.proof_level_low`、`work.proof_evidence_missing`、`work.proof_level_invalid` | 高風險工單結案時說不出「哪個事實撐著它」；用一、二級證明蒙混結案；填了不存在的等級（**五級只能人標**） |
+| **規則與強制機制**（12-31） | `rule.second_occurrence_no_upgrade`、`rule.enforcement_missing`、`rule.ratchet_baseline_missing`、`rule.ratchet_baseline_raise`、`rule.waiver_no_expiry`、`rule.waiver_no_approver`、`rule.retire_reason_missing`、`rule.retire_no_approver` | 同一型錯誤第二次出現還是不升級成永久規則；升級了但查不到強制機制；棘輪只准降不准升；豁免沒到期日／沒批准人；退場沒理由／沒批准人 |
+| **形式驗證**（12-31） | `verification.ref_missing`、`verification.scope_exceeded`、`verification.property_weakened`、`verification.can_fail_missing`、`verification.stale_cited` | 引用不存在的驗證檢查；驗證範圍超出；性質被改弱；沒有「能失敗示範」；引用的檢查已過期（改了程式碼就要重驗） |
+| **只追加決策紀錄**（12-31） | `log.evidence_unresolvable`、`log.supersede_unknown`、`log.reconciliation_incomplete`、`log.review_missing` | 證據指標解不開（只能用 `commit:`／`file:路徑:行號`／`artifact:路徑`）；要取代的列不存在／跨輪／是起始列；結案對帳不齊；沒有跨模型審查列或最新一列不是通過 |
+| **靜態檢查**（12-31） | `lint.result_missing`、`lint.violations_remain`、`lint.result_mismatch`、`lint.waiver_no_reason` | 施工交件沒報靜態檢查結果；報了但違規不為零；驗收重跑跟宣稱的不一致；豁免註解沒附理由 |
+| **工單原地改與取消**（12-31） | `work.update_not_backlog`、`work.update_field_forbidden`、`work.update_reason_missing`、`work.cancel_reason_missing`、`work.contract_dependent_unacked` | 要改的工單已經派出去或已有交件；改了不該改的欄位；沒寫理由；取消沒寫理由；取代時沒承認契約依賴 |
+| **錯誤示例清除**（12-31） | `work.kind_invalid`、`cleanup.missing`、`cleanup.search_terms_missing`、`cleanup.judgment_incomplete`、`cleanup.count_mismatch`、`cleanup.keep_reason_missing`、`cleanup.rule_missing`、`cleanup.residual_remains`、`cleanup.pattern_unaccounted` | 工單種類填了非法值；修錯誤的單結案前沒交清除紀錄；沒給搜尋字串；逐處判定筆數對不上；清除數加保留數對不上；保留沒寫理由；先刪後立規則（順序反了）；殘留不為零；同型寫法沒清乾淨 |
 
 **退件分三類（2026-12-26 DEC-060）**——因為「表格填錯」不該讓整條工作流停下來等人：
 
@@ -1396,13 +1423,13 @@ OpenCode 的核心流程（派工、交件、回執、compact）可用。
 ```
 fbf.py                      人類控制面 CLI
 fbf_engine/
-  mcp_server.py             MCP 介面層（19 個工具）
+  mcp_server.py             MCP 介面層（26 個工具）
   compact.py                上下文收合：偵測「上一次 compact」＋提醒提示詞＋收合方式（只有 compact）
   hostact.py                宿主活動判型：在等模型／在跑工具／剛壓縮／真的沒動靜＋喚醒失敗十種成因
   project.py                專案加入：建正本／席位／設定檔 ＋ session→專案綁定
   coordinator.py            常駐協調器（timer ＋ 租約）
   engine.py                 協調器：tick、套用提交、派工、計數、租約、里程碑、ISSUE、結案檢視
-  workflow.py               規則正本：十狀態契約、交件契約、守衛、74 個缺口代碼與說明
+  workflow.py               規則正本：十狀態契約、交件契約、守衛、116 個缺口代碼與說明
   store.py                  SQLite schema、交易、租約、資料存取、WI／結案後詢問的表
   platform.py               派工（host CLI / OpenCode）與 presence、派工提示詞、message_id nonce
   hostterm.py               宿主終端層（host CLI terminal send、transcript 定位）
@@ -1522,6 +1549,7 @@ python -m unittest tests.test_package_hygiene -v
 | 12-24 | **安裝目錄守門加強：任何一份引擎副本都不准放專案正本**。原本只認「自己這份」的根目錄 → 同一份引擎的另一個副本（同步過去的路徑）就被當成普通專案目錄，於是留下 1 位元組的殘留 `fbf_engine.db`，並讓 MCP 伺服器把安裝目錄認成專案根（實測兩份副本各留一個） | §9 |
 | 12-29 | **「設計決策回報」關卡**：GRILL ME 之後、拆單之前多一關——PLANNER 要交出「**你提示詞裡沒提到的品味與設計決策**」＋每一項考慮過的其他選項（新增 `fbflow_design_notes_complete`）→ **MCP 工具 17 → 18**（DEC-061） | §2、§3.1、§4 |
 | 12-29 | **讓 GRILL ME 真的跑起來**：訪談要有交件（新增 `fbflow_grill_notes_complete`）→ **MCP 工具 18 → 19**；**需求沒有訪談紀錄就不能被確認**；訪談結束由 PLANNER 判斷、**引擎只守程序完整性**（判不了「夠不夠」）；訪談結束就接「設計決策回報」（DEC-062） | §2、§3.1、§4 |
+| 12-31 | **第一期（止血與證據）全部完成**：①**承重事實與確定性階梯**（高風險工單要說清「哪個事實撐著它」，證明等級 1–4，**五級只能人標**）②**規則與強制機制對照表**（同型錯誤第二次出現要升級成永久規則；棘輪基準只准降）③**形式驗證錨點**（改了程式碼就要重驗，驗證檢查不准被改弱）④**只追加決策紀錄**（岔路的決定、理由、證據**只追加**；結案前要逐項對帳＋跨模型審查）⑤**靜態檢查基礎**（引擎自身 ruff 全綠、`docs/lint-rules.md` 修法說明、專案層「建靜態檢查基礎」棒、三個時機的閘門與豁免機制）→ **MCP 工具 19 → 26**、缺口代碼 74 → 116、新增 5 張表 | DEC-063、`docs/lint-rules.md` |
 
 ---
 

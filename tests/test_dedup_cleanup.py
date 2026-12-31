@@ -177,27 +177,48 @@ class TestNothingElseWasRemoved(unittest.TestCase):
         """刪除不該動到任何契約的規模。"""
         self.assertEqual(len(workflow.WORK_STATES), 10)
         self.assertEqual(len(workflow.ISSUE_STATES), 6)
-        # 74 個（2026-12-29 DEC-062 決策 2：新增 2 條——
+        # 116 個（2026-12-29 DEC-062 決策 2：新增 2 條——
         # `grill.cover_unknown`（`covers` 裡有不存在的需求）與
         # `grill.target_not_covered`（被派去訪談的那條沒被涵蓋）；
         # 2026-12-29 DEC-062：新增 6 條 GRILL ME 訪談的缺口——
         # `grill.interview_missing`／`grill.shape_invalid`／`grill.no_questions`／
         # `grill.question_unanswered`／`grill.open_questions`／
         # `grill.assumptions_unresolved`；
-        # 2026-12-25：新增 `check.needs_user_with_test` 與
+        # 2026-12-25：新增 `check.needs_user_with_test`與
         # `check.needs_user_undeclared`——需要「人給的關鍵資料」的條款不得排在
         # 開發階段；2026-12-24：新增 `check.manual_needs_missing`——待人測條款
         # 必須說明需要什麼真實資源；2026-12-15：新增 `solution.not_concrete`——
         # 解法要寫成可實作的指示；2026-12-07：新增 `rework_plan.missing`——
         # 「重工解法設計中」那一棒缺 rework_plan，舊版借用 `action.missing` →
-        # 訊息講「缺 action」，但那一棒根本沒有 action 欄位）。
-        self.assertEqual(len(workflow.GAP_HINTS), 74)
+        # 訊息講「缺 action」，但那一棒根本沒有 action 欄位）；
+        # **2026-12-31 完整規劃第一期：新增 42 條**——
+        # 復盤（`post_close.evidence_ref_missing`／`post_close.declined_undeclared`）、
+        # 錯誤示例清除（`cleanup.*` 8 條）、工單取代與原地修改（`work.*` 6 條）、
+        # 靜態檢查閘門（`lint.*` 4 條）、承重事實（`work.proof_*`／
+        # `work.load_bearing_fact_missing` 4 條）、規則強制對照（`rule.*` 8 條）、
+        # 形式驗證錨點（`verification.*` 5 條）、只追加決策紀錄（`log.*` 4 條）、
+        # `work.kind_invalid`。
+        self.assertEqual(len(workflow.GAP_HINTS), 116)
         # 19 個（2026-12-04：新增 `fbflow_request_seat_release`——請人釋放席位；
         # 2026-12-29：新增 `fbflow_design_notes_complete`——PLANNER 交出
         # 「設計決策回報」清單，GRILL ME 之後、拆單之前新增的一關；
         # 2026-12-29 DEC-062：新增 `fbflow_grill_notes_complete`——
         # PLANNER 交出 GRILL ME 訪談紀錄，沒有交件需求就不能被確認）。
-        self.assertEqual(len(mcp_server.TOOLS), 19)
+        # ＋ `fbflow_error_cleanup_report`（交錯誤清除紀錄；修錯誤的工單
+        #    結案前必交；2026-12-31 完整規劃 7.5b）
+        # ＋ `fbflow_error_cleanup_complete`（交結案總清結果；
+        #    2026-12-31 完整規劃 7.5c）
+        # ＋ `fbflow_work_update`（原地修改待辦工單；
+        #    2026-12-31 完整規劃 4.5a）
+        # ＋ `fbflow_verification_run`（重跑一條驗證檢查；
+        #    2026-12-31 完整規劃 10.5c）
+        # ＋ `fbflow_verification_revise`（修訂／退場一條驗證檢查；
+        #    2026-12-31 完整規劃 10.5d）
+        # ＋ `fbflow_execution_log_append`（記一列決策紀錄；
+        #    2026-12-31 完整規劃 10.6b）
+        # ＋ `fbflow_execution_log_review`（寫一列跨模型審查紀錄；
+        #    2026-12-31 完整規劃 10.6d）
+        self.assertEqual(len(mcp_server.TOOLS), 26)
 
     def test_every_module_still_imports(self):
         """刪除造成的語法錯／孤兒名稱會在這裡爆出來。"""

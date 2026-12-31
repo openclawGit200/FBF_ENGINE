@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import threading
 import time
 import unittest
 import urllib.error
@@ -24,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from unittest import mock  # noqa: E402
 
 from fbf_engine import hostterm, office, platform, store, workflow  # noqa: E402
-from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
+from tests.test_fbf_engine import Harness  # noqa: E402
 
 
 class TestOfficeState(Harness):

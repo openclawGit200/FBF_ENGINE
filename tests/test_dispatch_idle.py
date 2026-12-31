@@ -25,7 +25,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import engine, platform, store, workflow  # noqa: E402
+from fbf_engine import platform, store, workflow  # noqa: E402
 from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
 
 

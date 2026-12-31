@@ -25,7 +25,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fbf_engine import mcp_server, store, workflow  # noqa: E402
-from tests.test_mcp_server import MCPHarness, PLANNER, THINKER  # noqa: E402
+from tests.test_mcp_server import MCPHarness, PLANNER  # noqa: E402
 
 
 class ReportArgHintHarness(MCPHarness):

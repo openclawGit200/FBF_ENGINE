@@ -23,7 +23,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import engine, project, store, workflow  # noqa: E402
+from fbf_engine import project, store, workflow  # noqa: E402
 from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
 
 
@@ -264,8 +264,11 @@ class TestApplyProjectReview(ProjectReviewMixin):
     def test_complete_marks_project_closed_after_traceability(self):
         """達成就標專案結案——但引擎會**自動跑雙向追溯**，不通過就不許標。"""
         task = self._dispatched()
+        # **10.6c／10.6d 的結案前提**：跨模型審查列 ＋ 逐項對帳。
+        self.seed_log_review()
         result = self.coordinator.apply_project_review(
-            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "目標達成")
+            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "目標達成",
+            log_reconciliation=self.log_reconciliation_payload())
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["data"]["state"], workflow.PR_CLOSED)
         self.assertTrue(store.get_setting(self.conn, "closed_at", ""))
@@ -278,8 +281,10 @@ class TestApplyProjectReview(ProjectReviewMixin):
         # 抽掉驗收證據 → required check 沒有 PASS → 追溯不過
         with store.tx(self.conn):
             self.conn.execute("DELETE FROM results WHERE work_id = 'W-001'")
+        self.seed_log_review()
         result = self.coordinator.apply_project_review(
-            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "想直接結案")
+            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "想直接結案",
+            log_reconciliation=self.log_reconciliation_payload())
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "traceability.incomplete")
         self.assertEqual(store.get_setting(self.conn, "closed_at", ""), "")
@@ -311,11 +316,13 @@ class TestApplyProjectReview(ProjectReviewMixin):
     def test_improvements_are_saved(self):
         """結案復盤的產出 → 引擎改善建議（存新表）。"""
         task = self._dispatched()
+        self.seed_log_review()
         result = self.coordinator.apply_project_review(
             task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成",
             improvements=[{"target": "退件守衛 explain_form",
                            "suggestion": "退件訊息要附上完整范例",
-                           "reason": "依據退件紀錄 #1"}])
+                           "reason": "依據退件紀錄 #1"}],
+            log_reconciliation=self.log_reconciliation_payload())
         self.assertTrue(result["ok"], result)
         row = self.conn.execute(
             "SELECT * FROM engine_improvements ORDER BY id DESC LIMIT 1").fetchone()

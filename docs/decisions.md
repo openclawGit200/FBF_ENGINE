@@ -4929,3 +4929,100 @@ FBF 引擎寫的是「**一次只問一題**」——`fbf_engine/prompts.py` 共
   `_dispatch_grill` 反而會把還開著的 grill task 收掉）
   → **使用者自己先寫好需求再丟進引擎，GRILL ME 就完全不會發生**。
 
+
+---
+
+## DEC-063 — 第一期（止血與證據）全部施工完成：五個機制、四道新防線、一份修法文件（2026-12-31）
+
+**狀態**　ACTIVE（已實作、已測試、**未 commit、未 push、未上 live**）
+**來源**　使用者指示：照《完整規劃.md》第 15 章**第一期**全部做完（不分批）。
+
+### 一、這一期的目標（白話）
+
+第一期不做新功能，做**「讓已經發生的壞事擋住」**：
+工單結案時說不清靠什麼撐著、同一種錯誤一直犯沒變成永久規則、
+結案沒有跨模型審查、岔路的決定事後查不到、靜態檢查沒接進流程。
+五個機制各自補一個洞，**共同點是「事後查得到、事前擋得住」**。
+
+### 二、五個機制
+
+| 機制 | 擋什麼 | 缺口代碼 | 人的出口 |
+|---|---|---|---|
+| **10.1 承重事實與確定性階梯** | 高風險工單結案時說不出「哪個事實撐著它」；用一、二級證明蒙混結案 | `work.load_bearing_fact_missing`／`work.proof_level_low`／`work.proof_evidence_missing`／`work.proof_level_invalid` | `fbf.py work confirm-proof`（人確認證明等級） |
+| **10.3 規則與強制機制對照表** | 同一型錯誤第二次出現還是不變成永久規則；棘輪基準只漲不降 | `rule.second_occurrence_no_upgrade`／`rule.enforcement_missing`／`rule.ratchet_baseline_missing`／`rule.ratchet_baseline_raise`／`rule.waiver_no_expiry`／`rule.waiver_no_approver`／`rule.retire_reason_missing`／`rule.retire_no_approver` | `fbf.py rule add/waive/retire/reactivate/baseline/list` |
+| **10.5 形式驗證同步錨點** | 狀態機改了但沒有人重驗；驗證檢查被掏空（只驗會過的情形） | `verification.ref_missing`／`verification.scope_exceeded`／`verification.property_weakened`／`verification.can_fail_missing`／`verification.stale_cited` | `fbf.py verification approve-property`、`fbflow_verification_run`／`revise` |
+| **10.6 只追加決策紀錄** | 岔路的決定、理由、證據事後查不到；紀錄寫錯被就地改掉 | `log.evidence_unresolvable`／`log.supersede_unknown`／`log.reconciliation_incomplete`／`log.review_missing` | `fbflow_execution_log_append`／`fbflow_execution_log_review` |
+| **9.1–9.3 靜態檢查基礎** | 靜態檢查只在引擎自己身上跑；專案的永久規則沒有載體；施工交件不報違規數 | `lint.result_missing`／`lint.violations_remain`／`lint.result_mismatch`／`lint.waiver_no_reason` | 新棒次「建靜態檢查基礎」＋`docs/lint-rules.md` |
+
+### 三、新增的資料表（5 張）
+
+`error_cleanups`（7.5 清除紀錄）、`rule_enforcement`（10.3 強制機制對照）、
+`verification_checks`（10.5 形式驗證檢查）、`execution_log`（10.6 只追加決策紀錄，
+**含兩個中止 UPDATE／DELETE 的觸發器**）、`lint_rules`（9.2 靜態檢查規則登記）。
+
+新增的欄位（遷移清單）：`works` 加 `work_kind`／`load_bearing_fact`／`proof_level`／
+`proof_evidence`／`unproven`／`risk_flags`；`rejection_log`／`submissions`／`results` 加
+`project_code`（6.1 分輪）；`post_close_reviews` 加 `evidence_pack`／`declined`；
+三張建議表加 `evidence_refs`／`user_words`（6.3／7.3）。
+
+### 四、新增的棒次（task-only）
+
+- **結案總清棒**（`error_cleanup`）：結案前把這一輪修過的錯誤在整庫清乾淨。
+- **建靜態檢查基礎棒**（`lint_setup`）：專案沒有對應設定檔時，**先建基礎才派施工單**。
+
+### 五、偏離（完整版見 `DEVIATIONS.md` D72–D82）
+
+1. **棘輪不放在結案守衛**（D72）：會死結（擋住→不結案→基準降不下來）→ 改成狀態警告。
+2. **驗證雜湊取整行**（D73）：`ast.get_source_segment` 會截掉行尾註解 → 錨點有盲點。
+3. **`compute_risk_flags` 多一個參數**（D74）：`unproven_reason` 存 journal，不改表。
+4. **ruff 違規分兩類處理**（D75）：能機械修的修掉；會改行為的逐處附理由豁免。
+5. **工具數計數守衛跟著更新**（D76）：19 → 21 → 22 → 24 → 26。
+6. **提示詞上限 2200 不放寬**（D77）：加字就壓縮既有 `required_note`。
+7. **待人清單對尚未存在的資料來源動態容錯**（D78）：第二期的手工準備票還沒施工。
+8. **結案守衛從 MCP 層拉回引擎層**（D79）：規格寫的是「交件缺欄就整批退回」，
+   守衛只在 MCP 層生效等於引擎 API 可以跳過對帳 → 改由引擎層擋，
+   既有 8 處結案呼叫更新為帶審查列與對帳（**斷言未改**）。
+9. **`lint_result` 只對「有對應設定檔的專案」必填**（D80）：沒有設定檔的專案
+   （含既有測試的暫存專案）不受影響，設定檔建好後才開始要求。
+
+### 六、驗證
+
+- 全套測試 **1486 passed ＋ 25 subtests**（1 個跳過＝規格 10.6b 的第五處自動記列，
+  依賴第 4.2 節重規劃，未施工 → 依規格不實作）。
+- `uvx ruff check fbf_engine/ fbf.py tests/` → **All checks passed!**
+  （從 184 條違規清到 0）。
+- 缺口代碼三件套：第一期新增 **42 條**全部齊全（常數＋說明＋觸發處）。
+- 舊資料庫開啟不炸：`tests/test_legacy_db_open.py`（5 項）——把新表新欄位拿掉再開一次。
+
+### 七、還沒解決的（誠實記錄）
+
+1. **live 沒有載入新碼**，整套機制只在測試裡驗過——沒有真的跑過一次
+   「結案 → 對帳 → 跨模型審查 → 復盤」的完整流程。
+2. **跨模型審查的誠實性引擎驗不了**：只驗形狀（審查者模型名 ≠ 目前模型、
+   `reason` 恰好是「無需注意」、`outcome` 是 `pass`）。真的審了沒有，引擎不知道。
+3. **10.6b 的第五處自動記列**（重規劃動作套用）依規格先不做（第 4.2 節未施工）。
+4. **9.3 的「驗收重跑」在工具不在 PATH 時不擋**（這台機器的 `ruff` 不在 PATH）→
+   防造假的能力在有工具的環境才完整；`ruff check` 的真實執行路徑只用替身驗過。
+5. **閘門 3 只驗到「有違規就擋進復盤棒」那一層**，沒有跑完整條
+   「專案結案 → 總清 → 復盤」的端到端流程。
+6. **ESLint 設定檔的規則解析**只涵蓋含連字號／斜線的規則名
+   （`no-console`、`no-unused-vars`、`@typescript-eslint/no-explicit-any`）；
+   無連字號的核心規則（如 `eqeqeq`）讀不到（規格允許「讀不到就不登記」）。
+7. **§15 的人工驗收還沒做**：跑一輪小專案結案，看證據包出現在提示詞、
+   建議引用證據才交得進去——目前整套機制只在測試裡驗過。
+8. **未 commit、未 push**：工作區有 75 個檔案未提交。
+
+### 八、補充：兩處我改回規格字面的地方（2026-12-31 晚）
+
+1. **「建靜態檢查基礎」棒的觸發範圍**（D81）：worker 初版把它收窄成
+   「引擎自己開的專案」（journal 有 `grill.*`／`decompose.*`）——
+   那是規格沒寫的判準，會漏掉真正需要建基礎的專案。
+   改成**照規格字面**：有語言、有工具、沒有對應設定檔 → 就派建基礎棒；
+   代價是 `tests/test_verification_checks.py` 的 fixture 要把 `pyproject.toml`
+   也複製進暫存專案（真實的 Python 專案本來就有它），並且該專案的施工／驗收
+   交件要帶 `lint_result`（**既有斷言一句沒改**）。
+2. **豁免掃描的範圍**（D82）：原本「檔案裡有 `noqa:` 字樣就算豁免」，
+   會把程式碼裡的字串、文件裡的示範、**沒有啟用的規則**的豁免都算進去。
+   改成：Python 用 `tokenize` 取真正的註解、只掃來源檔、
+   只管啟用中的規則。連帶把引擎自己 8 處 `noqa: BLE001` 與 1 處 `noqa: F401`
+   補上理由（符合 9.3 的格式）。

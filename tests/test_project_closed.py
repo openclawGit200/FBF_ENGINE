@@ -263,8 +263,11 @@ class TestCloseWritesMarker(Harness):
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
             (workflow.STAGE_PROJECT_REVIEW,)).fetchone()
         self.assertIsNotNone(task, "沒有派專案結案檢視")
+        # **10.6c／10.6d 的結案前提**：跨模型審查列 ＋ 逐項對帳。
+        self.seed_log_review()
         result = self.coordinator.apply_project_review(
-            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成")
+            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成",
+            log_reconciliation=self.log_reconciliation_payload())
         self.assertTrue(result.get("ok"), "專案結案失敗：%s" % result)
 
     def test_結案會寫下標記(self) -> None:

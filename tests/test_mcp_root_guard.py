@@ -158,10 +158,8 @@ class TestRealMcpRootHasNoProject(unittest.TestCase):
         for dirpath, _dirnames, filenames in os.walk(root):
             if "__pycache__" in dirpath or ".pytest_cache" in dirpath:
                 continue
-            for name in filenames:
-                if name == store.DB_FILENAME or name.startswith(
-                        store.DB_FILENAME + "-"):
-                    found.append(os.path.join(dirpath, name))
+            found.extend(os.path.join(dirpath, name) for name in filenames if name == store.DB_FILENAME or name.startswith(
+                        store.DB_FILENAME + "-"))
         self.assertEqual(found, [],
                          "安裝目錄底下不該有專案正本：%s" % found)
 

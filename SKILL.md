@@ -455,28 +455,98 @@ token（161M／197M），跑了 **182 分鐘**；而同一案裡 12 頁的試點
 專案結案（雙向追溯通過）**之後**，引擎會派一則提示詞給 PLANNER。
 **那不是叫你去做——是叫你去問 USER。**
 
-問 USER 三個問題（一次問完）：
+問 USER **逐項**問——**不是問三個是非題**。先把提示詞裡的證據發現呈現給 USER，
+再**一項一項**提出候選建議，每條都要寫明引用哪個證據編號（例如 E1），
+讓 USER 逐項同意、否決或修改。
 
-1. 要不要產生 **MCP 改善意見**（這次流程中引擎哪裡該改）？
-2. 要不要產生 **搭配 SKILL 的改善意見**（這個專案 SKILL 哪裡該改）？
-3. 要不要**從這次工作分析出新的 SKILL**？
+可以產出三類：
 
-**三個都可以不要**——USER 說不要就不要，**不要為了交差而硬做**。
+1. **MCP 改善意見**（這次流程中引擎哪裡該改）
+2. **搭配 SKILL 的改善意見**（這個專案 SKILL 哪裡該改）
+3. **新的 SKILL**（這次的工作型態值得獨立成一個 SKILL）
+
+**三類都可以沒有**——但必須是 USER **明確說不要**，而且要在 `declined` 裡宣告。
+**沒問過的不算「不要」**：某類沒有建議又沒宣告 → 引擎退件
+（`post_close.declined_undeclared`）。
 
 問完用 `fbflow_report_post_close(task_id, expected_version, answers, session_uuid)` 回報：
 
 ```
 answers: {
-  mcp_improvements:   [{target, suggestion, reason}],
-  skill_improvements: [{skill, target, suggestion, reason}],
-  new_skill:          {name, purpose, source}
+  mcp_improvements:   [{target, suggestion, reason, evidence_refs, user_words}],
+  skill_improvements: [{skill, target, suggestion, reason, evidence_refs, user_words}],
+  new_skill:          [{name, purpose, source, evidence_refs, user_words}],
+  rejected:           [{target, suggestion, reason, evidence_refs}],
+  declined:           ["mcp_improvements", "skill_improvements", "new_skill"]
 }
 ```
 
-**USER 說不要的那一項就不要給**（省略那個 key）；全部不要就交 `{}`。
+**三個必守的規則**：
+
+- **`evidence_refs`** 是證據編號陣列（至少一筆，例如 `["E1"]`）。
+  **沒有引用編號的建議交不進去**——這是為了讓建議不是憑印象。
+  真的是 USER 直接提出、沒有對應證據的，填 `["user"]` 並且一定要有 `user_words`。
+- **`user_words`** 填 **USER 對這條的原話**（例如「同意」）。
+  **不要把建議全文貼進去冒充原話**——事後查得出哪句是人說的。
+- **`rejected`** 是 USER 否決掉的建議：也要記下來（落表狀態是 `rejected`），
+  防下一輪重提同一件事。
 
 **新 SKILL 不在這裡生成**——它要用 Claude Code 的 skill 建立工具做。
 你只要把**需求**交上來（name／purpose／source）。
+
+---
+
+## 第一期新增：交件要多帶的欄位 {#stage-phase1-fields}
+
+> 這批欄位是**引擎擋的**：缺了會被退件，退件訊息會講明缺什麼、怎麼補。
+
+| 哪一棒 | 欄位 | 什麼時候必填 |
+|---|---|---|
+| 施工（`build`／`rework_build`） | `lint_result` | **這個專案有對應的靜態檢查設定檔時**（Python → `pyproject.toml`；TS／JS → `eslint.config.mjs`）：跑了什麼指令、違規幾筆（違規 > 0 退件）。**沒有設定檔的專案不用填** |
+| 驗收（`verify`） | `lint_result` | 同上：驗收者**重跑同一指令**後的結果（引擎會自己再跑一次比對，不符就退） |
+| 施工（`build`／`rework_build`） | `load_bearing_fact` | **高風險**工單：一句話說清「哪個事實撐著這張單」 |
+| 施工（`build`／`rework_build`） | `proof_level`＋`proof_evidence` | 高風險工單：證明等級 1–4 ＋ 對應依據（**五級只能人標，代理填五級一律退**） |
+| 裁決（`adjudicate`） | `enforcement_upgrade` | **同型錯誤第二次出現**時：把這條錯誤升級成永久規則（形狀寫死） |
+| 專案結案判定（`project_review`） | `log_reconciliation` | 動作是 `complete` 時：逐項對帳本輪的岔路決定，有漏記就現在補 |
+
+**豁免要附理由**：你的豁免註解寫成 `# noqa: 代碼  # 理由：……` 就會被接受；
+**沒附理由 → 退件**（`lint.waiver_no_reason`）。
+豁免寫在**沒啟用的規則**上不算（那條註解本來就沒作用）。
+
+**證明等級怎麼選**（1–4，`5` 不准代理填）：
+
+1. **自述**——你說完成了。
+2. **靜態證據**——有檔案行號或產物指著。
+3. **自動測試**——有跑測試的指令與結果。
+4. **鏈路實跑**——有實跑產物。
+
+**證明不到三級又要結案**：填 `unproven: true` ＋ `unproven_reason`
+（說明為什麼現在證明不了、等什麼條件才能證明）→ 可以結案，
+但這張單會進**待人類清單**掛著。**不准用一、二級蒙混結案。**
+
+**「岔路決定」要記**：遇到岔路決定（選案、改範圍、放棄某條路），
+先用 `fbflow_execution_log_append` 記一列（決定、理由、證據指標）——
+紀錄**只追加**，寫錯要補新列取代，不准改舊列。
+
+---
+
+## 第一期新增：新的棒次與新的表 {#stage-phase1-stages}
+
+**新的棒次（task-only，跟「設計決策回報」「結案總清」同型）**
+
+| 棒次 | 誰做 | 什麼時候派 | 怎麼算完成 |
+|---|---|---|---|
+| `lint_setup`（建靜態檢查基礎） | WORKER | **專案第一張施工單派工前**，專案根目錄**沒有**對應的靜態檢查設定檔時 | 引擎看到設定檔出現就收掉這棒，然後才派施工單 |
+
+**新的資料表**（正本裡多了這五張；`fbflow_read` 讀得到）
+
+| 表 | 記什麼 |
+|---|---|
+| `error_cleanups` | 錯誤示例的清除紀錄（清掉了什麼、保留了什麼、理由） |
+| `rule_enforcement` | 規則靠什麼強制（守衛／測試／架構／文件）＋ 豁免與退場 |
+| `verification_checks` | 形式驗證檢查（性質文字、覆蓋的檔案與雜湊、能失敗示範） |
+| `execution_log` | **只追加**的決策紀錄（岔路的決定、理由、證據指標） |
+| `lint_rules` | 靜態檢查規則登記本體（規則活在專案設定檔，這裡只記來歷與觸發次數） |
 
 ---
 
@@ -496,13 +566,22 @@ answers: {
 | `fbflow_report_milestone` | 里程碑檢視的受派者 | 段末對照結果 |
 | `fbflow_report_capacity` | PLANNER | **產能白放 → 問過使用者之後回報他的決定**（只回報；開席位由引擎在收到人的決定後才做） |
 | `fbflow_work_create` | PLANNER | 建立工單 |
+| `fbflow_work_update` | PLANNER | **這張工單還在待辦（沒派工、沒交件、沒證據）→ 直接改它的內容**，不必為它開一張假單 |
 | `fbflow_work_supersede` | PLANNER | **需求變了 → 開新工單後，把舊工單標成已取代**（不改舊單的內容與狀態） |
 | `fbflow_issue_create` | WORKER／THINKER | 發起 ISSUE |
 | `fbflow_milestone_create` | PLANNER | 建立里程碑 |
-| `fbflow_report_post_close` | PLANNER | **結案後的改善詢問結果**（問完 USER 後回報三選一） |
+| `fbflow_report_post_close` | PLANNER | **結案後的改善詢問結果**（**逐項**問完 USER 後回報，含原話與引用） |
 | `fbflow_status` | 已註冊 session | 自己的任務、待處理缺口、目前里程碑，**還有辦公室網址**（`office.url`） |
 | `fbflow_requirement_draft` | PLANNER | **需求草稿**：儲存／更新待人確認的規格（帶版本號）＋宣告這需求要驗到哪一層 |
+| `fbflow_grill_notes_complete` | PLANNER | **交出這一輪的 GRILL ME 訪談紀錄**：幾輪問了什麼、使用者怎麼答、還有哪些未決 |
+| `fbflow_design_notes_complete` | PLANNER | **交出「設計決策回報」這一關的產出**：GRILL ME 之後、拆單之前，把你想到但需求裡沒寫的事講出來 |
 | `fbflow_decompose_complete` | PLANNER | **拆單完成交件**：引擎核對每一條已確認需求都有工單才放行 |
+| `fbflow_error_cleanup_report` | PLANNER／THINKER／WORKER | **修完錯誤要立刻刪掉錯誤示例**：回報已清掉哪些同型用法 |
+| `fbflow_error_cleanup_complete` | WORKER | **結案總清交件**：整庫大掃除的完成回報（含殘留數） |
+| `fbflow_verification_run` | 已註冊 session | **重跑一條已登記的形式驗證檢查**（工單狀態機的性質） |
+| `fbflow_verification_revise` | 已註冊 session | **改驗證檢查的性質文字**或把它**退場** |
+| `fbflow_execution_log_append` | 任何 session | **記一列岔路決定**（決定、理由、證據指標）——紀錄只追加，寫錯要補新列取代 |
+| `fbflow_execution_log_review` | 任何 session | **寫一列跨模型審查**（另一個模型審本輪紀錄的結果）——結案前最新一列必須是 `pass` |
 | `fbflow_report_project_review` | PLANNER | **專案結案檢視**：把產出跟任務目標比一比（`complete`／`add_work`／`await_human`） |
 
 **第一步：`fbflow_project_join`（還沒加入這個專案的話）→ 接著 `fbflow_register`**：

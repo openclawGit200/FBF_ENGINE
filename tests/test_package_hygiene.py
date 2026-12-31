@@ -133,9 +133,7 @@ class TestPackageHygiene(unittest.TestCase):
         for path, text in package_files():
             if not path.endswith(".md"):
                 continue
-            for ref in referenced_package_paths(text):
-                if not os.path.exists(os.path.join(ROOT, ref)):
-                    missing.append("%s → %s" % (os.path.relpath(path, ROOT), ref))
+            missing.extend("%s → %s" % (os.path.relpath(path, ROOT), ref) for ref in referenced_package_paths(text) if not os.path.exists(os.path.join(ROOT, ref)))
         self.assertEqual(missing, [], "文件指向不存在的檔案：\n" + "\n".join(missing))
 
     def test_doc_folder_only_holds_the_current_spec(self):
@@ -172,8 +170,8 @@ class TestPackageHygiene(unittest.TestCase):
                 if is_sidecar(name):
                     continue
                 found.append(_rel(os.path.join(base, name)))
-        self.assertEqual(sorted(found), ["docs/decisions.md"],
-                         "docs/ 只能有決策紀錄")
+        self.assertEqual(sorted(found), ["docs/decisions.md", "docs/lint-rules.md"],
+                         "docs/ 只能有決策紀錄與靜態檢查修法說明")
         research = os.path.join(ROOT, "research")
         self.assertTrue(os.path.isdir(research), "缺少 research/")
         self.assertIn("README.md", os.listdir(research),

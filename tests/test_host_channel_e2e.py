@@ -25,7 +25,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import engine, hostterm, platform, receipts, store, workflow  # noqa: E402
+from fbf_engine import engine, hostterm, platform, receipts, store  # noqa: E402
 
 def _slug(path):
     """工作目錄 → transcript 專案資料夾名（與引擎同一個規則）。"""
@@ -405,7 +405,7 @@ class TestHostDispatchRouting(unittest.TestCase):
         try:
             platform.send_to_session(
                 self.tmp, {"session_id": "ses_xyz", "workdir": ""}, "prompt")
-        except Exception:
+        except Exception:  # noqa: BLE001  # 理由：測試用：這個 session 沒有真的通道
             pass
         self.assertEqual(len(self.host_calls), 0)
 

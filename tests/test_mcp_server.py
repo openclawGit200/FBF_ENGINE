@@ -616,7 +616,7 @@ class TestReadAndStatus(MCPHarness):
 
     def test_status_returns_own_tasks_only(self):
         self.bind_all()
-        work_id = self.make_work()
+        self.make_work()
         self.coordinator.tick()
         result = self.call("fbflow_status", {}, session=THINKER)
         self.assertTrue(result["ok"], result)
@@ -858,7 +858,21 @@ class TestHumanCommandsNotExposed(MCPHarness):
         #    2026-12-04 DEC-025）。它**不是**把開席位的權力搬到 MCP 面上：
         #    只是回報人的決定，真正的開席位由引擎在**收到人的同意之後**才做
         #    （見 `tests/test_capacity_advisory.py`）。
-        self.assertEqual(len(mcp_server.TOOLS), 19)
+        # ＋ `fbflow_error_cleanup_report`（交錯誤清除紀錄；修錯誤的工單
+        #    結案前必交；2026-12-31 完整規劃 7.5b）
+        # ＋ `fbflow_error_cleanup_complete`（交結案總清結果；
+        #    2026-12-31 完整規劃 7.5c）
+        # ＋ `fbflow_work_update`（原地修改待辦工單；
+        #    2026-12-31 完整規劃 4.5a）
+        # ＋ `fbflow_verification_run`（重跑一條驗證檢查；
+        #    2026-12-31 完整規劃 10.5c）
+        # ＋ `fbflow_verification_revise`（修訂／退場一條驗證檢查；
+        #    2026-12-31 完整規劃 10.5d）
+        # ＋ `fbflow_execution_log_append`（記一列決策紀錄；
+        #    2026-12-31 完整規劃 10.6b）
+        # ＋ `fbflow_execution_log_review`（寫一列跨模型審查紀錄；
+        #    2026-12-31 完整規劃 10.6d）
+        self.assertEqual(len(mcp_server.TOOLS), 26)
 
     def test_capacity_report_is_not_a_direct_seat_opening_tool(self):
         """**產能諮詢的回報 ≠ 開席位的權力**（2026-12-04 DEC-025）。

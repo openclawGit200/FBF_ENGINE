@@ -158,9 +158,7 @@ def _text_of(message: Dict[str, Any]) -> str:
     if isinstance(message, dict):
         parts = message.get("parts")
         if isinstance(parts, list):
-            for part in parts:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    chunks.append(part["text"])
+            chunks.extend(part["text"] for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str))
     info = _info(message)
     content = info.get("content")
     if isinstance(content, list):
@@ -429,9 +427,7 @@ def _tool_output_text(info: Dict[str, Any]) -> str:
             chunks.append(output)
         items = state.get("content")
         if isinstance(items, list):
-            for one in items:
-                if isinstance(one, dict) and isinstance(one.get("text"), str):
-                    chunks.append(one["text"])
+            chunks.extend(one["text"] for one in items if isinstance(one, dict) and isinstance(one.get("text"), str))
     return "\n".join(chunks)
 
 

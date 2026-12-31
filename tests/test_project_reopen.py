@@ -55,8 +55,11 @@ class TestNewProjectCode(Harness):
             "SELECT * FROM tasks WHERE stage = ? AND status = 'open'",
             (workflow.STAGE_PROJECT_REVIEW,)).fetchone()
         self.assertIsNotNone(task, "沒有派專案結案檢視")
+        # **10.6c／10.6d 的結案前提**：跨模型審查列 ＋ 逐項對帳。
+        self.seed_log_review()
         result = self.coordinator.apply_project_review(
-            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成")
+            task["id"], 1, "ses_planner", workflow.PR_COMPLETE, "達成",
+            log_reconciliation=self.log_reconciliation_payload())
         self.assertTrue(result.get("ok"), "專案結案失敗：%s" % result)
         return result
 
@@ -255,9 +258,10 @@ class TestNewProjectCode(Harness):
         version = self.conn.execute(
             "SELECT version FROM project_reviews WHERE id = ?",
             (project.review_id(self.conn),)).fetchone()["version"]
+        self.seed_log_review()
         result = self.coordinator.apply_project_review(
             review["id"], int(version), "ses_planner", workflow.PR_COMPLETE,
-            "這一輪也達成")
+            "這一輪也達成", log_reconciliation=self.log_reconciliation_payload())
         self.assertTrue(result.get("ok"), "第二輪結案失敗：%s" % result)
         self.coordinator.tick()
         again = self.conn.execute(

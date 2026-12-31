@@ -169,7 +169,7 @@ SQL_WORK_INSTRUCTIONS = ("SELECT id, work_id, tags, problem, solution, created_a
 SQL_REJECTION_LOG = ("SELECT id, stage, reason, gaps, details, created_at FROM rejection_log"
                       " WHERE target_id = ? ORDER BY id DESC LIMIT 4")
 SQL_RESULT_UPSERT = ("INSERT OR REPLACE INTO results(work_id, check_id, round, status, reason,"
-                      " evidence_id, created_at) VALUES (?,?,?,?,?,?,?)")
+                      " evidence_id, project_code, created_at) VALUES (?,?,?,?,?,?,?,?)")
 SQL_DELETE_SOLUTIONS_BY_WORK = "DELETE FROM solutions WHERE work_id = ?"
 SQL_DELETE_CHECKS_BY_WORK = "DELETE FROM checks WHERE work_id = ?"
 
@@ -913,6 +913,118 @@ CREATE TABLE IF NOT EXISTS journal (
     target_id  TEXT,
     detail     TEXT
 );
+
+-- **錯誤示例清除紀錄**（2026-12-31 完整規劃 7.5a）。
+--
+-- **為什麼要這張表**：代理會把庫裡現成的寫法當樣板抄襲——
+-- 錯誤修法若留在庫裡，五週後可能被複製到上百處。
+-- 修完錯誤**立刻刪掉錯誤示例、寫成永久規則**，順序不可換。
+-- 這張表記錄「搜了什麼、逐處判定清或留、清了幾處、規則寫在哪」。
+CREATE TABLE IF NOT EXISTS error_cleanups (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_id              TEXT,                 -- 修錯誤工單編號；專案結案總清時可空
+    project_code         TEXT NOT NULL,
+    pattern              TEXT NOT NULL,        -- 錯誤型態一句話（逐字沿用）
+    search_terms         TEXT NOT NULL DEFAULT '[]',   -- 全庫搜尋用的字串陣列
+    search_scope         TEXT NOT NULL,        -- 搜尋範圍（目錄或全庫）
+    found_count          INTEGER NOT NULL,     -- 搜到幾處
+    cleaned_count        INTEGER NOT NULL,     -- 清了幾處
+    kept_count           INTEGER NOT NULL DEFAULT 0,  -- 判定正當用法保留幾處
+    judgments            TEXT NOT NULL DEFAULT '[]',   -- 逐處判定 {location, verdict, reason}
+    rule_candidate_id    INTEGER,              -- 對應候選規則編號
+    rule_location        TEXT,                 -- 永久規則寫在哪
+    comment_removed_count INTEGER NOT NULL DEFAULT 0,  -- 刪掉的辯護註解數
+    comment_before       INTEGER,              -- 清除前全庫註解總數
+    comment_after        INTEGER,              -- 清除後全庫註解總數
+    residual_count       INTEGER NOT NULL DEFAULT 0,   -- 重搜仍殘留（必須是重搜結果）
+    created_at           TEXT NOT NULL
+);
+
+-- **規則與強制機制對照總帳**（2026-12-31 完整規劃 10.3a）。
+--
+-- **為什麼要這張表**：`rule_candidates` 是未落地候選的管線，`lint_rules`
+-- 是靜態檢查本體；「現在生效的規則靠什麼強制執行」沒有總帳，
+-- 規則就只增不減、豁免無限期、錯誤變不可能了規則還在擋。
+CREATE TABLE IF NOT EXISTS rule_enforcement (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_text            TEXT NOT NULL,        -- 規則一句話
+    error_class          TEXT NOT NULL,        -- 缺口代碼或錯誤型態原文
+    strength_level       TEXT NOT NULL,        -- architecture/type_lint/test/doc
+    enforcer_kind        TEXT NOT NULL,        -- architecture/guard/lint/test/doc
+    enforcer_ref         TEXT NOT NULL,        -- 強制機制位置
+    source_candidate_id  INTEGER,              -- 來源候選編號
+    ratchet              INTEGER NOT NULL DEFAULT 0,  -- 棘輪模式
+    baseline_count       INTEGER,              -- 棘輪基準數
+    waiver_expires_at    TEXT,                 -- 豁免到期日
+    approved_by          TEXT,                 -- 批准人
+    status               TEXT NOT NULL DEFAULT 'active',  -- active/waived/retired
+    retire_reason        TEXT,                 -- 退場理由
+    created_at           TEXT NOT NULL,
+    retired_at           TEXT
+);
+
+-- **形式驗證檢查登記**（2026-12-31 完整規劃 10.5a）。
+--
+-- **為什麼要這張表**：把少數關鍵性質做成可重跑的檢查，並把檢查與它涵蓋的
+-- 程式碼綁在一起——程式改了，檢查自動變過期，過期的檢查不准再被引用當證據。
+CREATE TABLE IF NOT EXISTS verification_checks (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    property_text    TEXT NOT NULL,        -- 性質陳述
+    covered_files    TEXT NOT NULL DEFAULT '[]',  -- 涵蓋範圍（白名單內）
+    covered_hashes   TEXT NOT NULL DEFAULT '{}',  -- 同步錨點：路徑:函式 → 雜湊
+    scope_limit      TEXT NOT NULL,        -- 範圍上限一句話
+    run_command      TEXT NOT NULL,        -- 重跑指令（白名單三條之一）
+    synced_commit    TEXT,                 -- 上次同步時的提交編號
+    can_fail_demo    TEXT,                 -- 能失敗示範 {variant, counterexample, command, observed_exit}
+    status           TEXT NOT NULL DEFAULT 'stale',  -- active/stale/retired
+    last_run_at      TEXT,
+    last_result      TEXT,                 -- pass/fail/error
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verification_checks_status ON verification_checks(status);
+
+-- **只追加決策紀錄**（2026-12-31 完整規劃 10.6a）。
+--
+-- **只追加是硬規則**：寫錯了不准改、不准刪，補一列新的取代舊列，舊列留著。
+-- 資料庫層用兩個觸發器寫死，引擎層不留後門（不提供修改或刪除工具）。
+CREATE TABLE IF NOT EXISTS execution_log (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            TEXT NOT NULL,
+    run_marker    TEXT NOT NULL,        -- 本輪執行標記：<專案代碼>@<起始時間>
+    stage         TEXT,                 -- 發生在哪一棒
+    work_id       TEXT,                 -- 相關工單編號
+    decision      TEXT NOT NULL,        -- 一句話寫明決定了什麼
+    reason        TEXT,                 -- 為什麼這樣選
+    evidence_ref  TEXT,                 -- commit:/file:/artifact: 三種前綴
+    outcome       TEXT,                 -- 結果或狀態
+    supersedes_id INTEGER REFERENCES execution_log(id)
+);
+CREATE INDEX IF NOT EXISTS idx_execution_log_run ON execution_log(run_marker, id);
+CREATE TRIGGER IF NOT EXISTS execution_log_no_update
+BEFORE UPDATE ON execution_log
+BEGIN SELECT RAISE(ABORT, 'execution_log 只准追加'); END;
+CREATE TRIGGER IF NOT EXISTS execution_log_no_delete
+BEFORE DELETE ON execution_log
+BEGIN SELECT RAISE(ABORT, 'execution_log 只准追加'); END;
+
+-- **靜態檢查規則登記**（2026-12-31 完整規劃 9.2a）。
+--
+-- 資料庫只登記規則的**來歷與狀態**，規則本體活在專案倉庫的設定檔裡。
+CREATE TABLE IF NOT EXISTS lint_rules (
+    id                 TEXT PRIMARY KEY,
+    project_code       TEXT,
+    rule_code          TEXT NOT NULL,   -- 檢查工具裡的規則代碼
+    tool               TEXT NOT NULL,   -- 檢查工具名
+    source_work_id     TEXT,
+    source_candidate_id TEXT,
+    error_message_fix  TEXT NOT NULL,   -- 錯誤訊息裡寫明的修法
+    trigger_count      INTEGER NOT NULL DEFAULT 0,
+    last_triggered_at  TEXT,
+    status             TEXT NOT NULL DEFAULT 'active',  -- active/retired
+    created_at         TEXT NOT NULL,
+    retired_at         TEXT,
+    retire_reason      TEXT
+);
 """
 
 
@@ -1006,6 +1118,36 @@ MIGRATIONS = [
     ("works", "skill", "TEXT"),
     ("tasks", "project_review_id", "TEXT"),
     ("engine_improvements", "status", "TEXT NOT NULL DEFAULT 'open'"),
+    # **工單種類**（2026-12-31 完整規劃 7.5a）：feature／bugfix／refactor。
+    # `bugfix` 的工單**結案前必須先清除錯誤示例**（見 workflow 的 cleanup 守衛）。
+    # 舊工單一律 'feature' → 不追溯，既有工單不受新規則回頭清算。
+    ("works", "work_kind", "TEXT NOT NULL DEFAULT 'feature'"),
+    # **承重事實與確定性階梯**（2026-12-31 完整規劃 10.1a）。
+    # 高風險工單結案前要說清它壓在哪一個事實上、證明到什麼程度。
+    # `proof_level` 空 = 還沒交證明；`unproven` = 明說未證明（可結案但進待人清單）。
+    ("works", "load_bearing_fact", "TEXT"),
+    ("works", "proof_level", "INTEGER"),
+    ("works", "proof_evidence", "TEXT NOT NULL DEFAULT '[]'"),
+    ("works", "unproven", "INTEGER NOT NULL DEFAULT 0"),
+    ("works", "risk_flags", "TEXT NOT NULL DEFAULT '[]'"),
+    # **輪次欄位**（2026-12-31 完整規劃 6.1a）：分輪查詢靠這三張表帶輪次。
+    # 舊資料一律空值 → 查詢時退回用時間區間切（並在證據包標明推估筆數）。
+    ("rejection_log", "project_code", "TEXT"),
+    ("submissions", "project_code", "TEXT"),
+    ("results", "project_code", "TEXT"),
+    # **證據包**（2026-12-31 完整規劃 6.2b）：結案後那一棒派工前算好的證據包（JSON）。
+    ("post_close_reviews", "evidence_pack", "TEXT"),
+    # **使用者明確不要哪幾類建議**（2026-12-31 完整規劃 7.3b）。
+    # 空答案要分得出「使用者明確不要」與「規劃者沒問」。
+    ("post_close_reviews", "declined", "TEXT"),
+    # **建議的證據引用**（2026-12-31 完整規劃 6.3a）：每條建議必須引用證據編號。
+    ("engine_improvements", "evidence_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("skill_improvements", "evidence_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    ("new_skill_requests", "evidence_refs", "TEXT NOT NULL DEFAULT '[]'"),
+    # **使用者原話**（2026-12-31 完整規劃 7.3a）：每條建議的使用者原話。
+    ("engine_improvements", "user_words", "TEXT"),
+    ("skill_improvements", "user_words", "TEXT"),
+    ("new_skill_requests", "user_words", "TEXT"),
 ]
 
 #: 舊預設 → 新預設（spec 改了上限時用）。
@@ -1332,7 +1474,7 @@ def bump_version(conn: sqlite3.Connection, table: str, row_id: str,
     呼叫端拿到 False 必須標 `stale`，不可重試套用。
     """
     cur = conn.execute(
-        "UPDATE %s SET version = version + 1, updated_at = ? WHERE id = ? AND version = ?"
+        "UPDATE %s SET version = version + 1, updated_at = ? WHERE id = ? AND version = ?"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
         % table, (now(), row_id, expected_version))
     return cur.rowcount == 1
 

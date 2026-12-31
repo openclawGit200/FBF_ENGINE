@@ -35,7 +35,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import engine, mcp_server, prompts, store, workflow  # noqa: E402
+from fbf_engine import engine, prompts, store, workflow  # noqa: E402
 from tests.test_fbf_engine import Harness, write_interview_file  # noqa: E402
 from tests.test_mcp_server import MCPHarness, PLANNER  # noqa: E402
 

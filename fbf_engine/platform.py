@@ -228,7 +228,7 @@ def send_hostterm(root: str, row: Dict[str, Any], text: str,
                                verbatim=verbatim, timeout=timeout)
     except hostterm.HostSendError as exc:
         state = exc.state if exc.state in ("failed", "unknown") else "failed"
-        raise DispatchError(str(exc), state, request_id=exc.request_id)
+        raise DispatchError(str(exc), state, request_id=exc.request_id) from exc
     if result.get("state") == "failed":
         # **確定沒送達**（例：終端行程被換掉）→ 走失敗路徑（退避重送）
         # → **不要**把它當成「送出了但不確定」。
@@ -259,7 +259,7 @@ def observe_hostterm(root: str, row: Dict[str, Any], text: str, request_id: str,
                                   wait_submit=wait_submit)
     except hostterm.HostSendError as exc:
         state = exc.state if exc.state in ("failed", "unknown") else "unknown"
-        raise DispatchError(str(exc), state, request_id=exc.request_id)
+        raise DispatchError(str(exc), state, request_id=exc.request_id) from exc
     return {"state": result["state"], "channel": "host_terminal",
             "detail": result.get("detail", ""),
             "request_id": result.get("request_id", "") or request_id,
@@ -294,7 +294,7 @@ def send_opencode(root: str, session_id: str, text: str, workdir: str = "",
     try:
         url, password = ocserver.require(endpoint)
     except ocserver.ServerMissing as exc:
-        raise DispatchError(str(exc), "failed")
+        raise DispatchError(str(exc), "failed") from exc
 
     argv = ocserver.cli_argv(binary, url, ["run", "--session", session_id, text])
     env = ocserver.env_for(password)
@@ -316,10 +316,11 @@ def send_opencode(root: str, session_id: str, text: str, workdir: str = "",
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                               cwd=cwd, encoding="utf-8", errors="replace", env=env)
-    except subprocess.TimeoutExpired:
-        raise DispatchError("OpenCode 原生 CLI 逾時（狀態不明，不重送）", "unknown")
+    except subprocess.TimeoutExpired as exc:
+        raise DispatchError("OpenCode 原生 CLI 逾時（狀態不明，不重送）",
+                            "unknown") from exc
     except OSError as exc:
-        raise DispatchError("OpenCode 原生 CLI 啟動失敗：%s" % exc, "failed")
+        raise DispatchError("OpenCode 原生 CLI 啟動失敗：%s" % exc, "failed") from exc
     if proc.returncode:
         raise DispatchError("OpenCode 原生 CLI 失敗（退出碼 %d）：%s"
                             % (proc.returncode, (proc.stderr or proc.stdout)[-500:]), "failed")
@@ -378,7 +379,7 @@ def dispatch_message_id(task: Dict[str, Any], work: Optional[Dict[str, Any]] = N
         task.get("id", ""),
         (work or {}).get("version", ""),
         task.get("created_at", ""))
-    return "msg-%s" % hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+    return "msg-%s" % hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]  # noqa: S324  # 理由：只用來比對內容（指紋／去重），不是安全用途
 
 
 def build_dispatch_text(task: Dict[str, Any], work: Optional[Dict[str, Any]],

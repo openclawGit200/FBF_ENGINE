@@ -67,7 +67,7 @@ SERVER_VERSION = "1.1.0"
 ENV_PROJECT_ROOT = "FBF_PROJECT_ROOT"
 
 #: 環境變數：host 綁定的 session token（備援的身分來源）
-ENV_SESSION_TOKEN = "FBF_SESSION_TOKEN"
+ENV_SESSION_TOKEN = "FBF_SESSION_TOKEN"  # noqa: S105  # 理由：這是狀態字串或環境變數名，不是密碼
 
 #: 環境變數：宿主終端 handle（host CLI 設定給終端裡的程式，模型改不了）
 #: → 與 OpenCode `_meta` 同級的**主證據**：host 綁定。
@@ -140,6 +140,15 @@ def _force_utf8(stream: Any, errors: str = "strict") -> None:
 
 def fail(code: str, message: str, **details: Any) -> Dict[str, Any]:
     return {"ok": False, "code": code, "message": message, "details": details}
+
+
+def _gap_code_of(message: str) -> str:
+    """**從守衛的訊息裡取出缺口代碼**。
+
+    守衛的訊息格式是「`<缺口代碼>`：<說明>」——取不到就當一般輸入問題。
+    """
+    head = str(message or "").split("：", 1)[0].strip()
+    return head if head in workflow.GAP_HINTS else CODE_CONTENT_MISSING
 
 
 # ---------------------------------------------------------------- 工具定義
@@ -293,10 +302,12 @@ TOOLS: List[Dict[str, Any]] = [
                        "動作只可選 complete（達成→標專案結案）／add_work（未達成→補工單）／"
                        "await_human（停下等人）。"
                        "**同一個回報也要交引擎改善建議**（improvements）——"
-                       "這是結案後的引擎復盤，依據是退件紀錄。",
+                       "這是結案後的引擎復盤，依據是退件紀錄。"
+                       "**動作是 complete 時還要交 `log_reconciliation`**（逐項對帳本輪的"
+                       "岔路：logged／backfilled／not_a_decision）——漏了會被整批退回。",
         "for_roles": ["PLANNER"],
         "allowed": {"task_id", "expected_version", "action", "reason",
-                    "new_works", "improvements", "session_uuid"},
+                    "new_works", "improvements", "log_reconciliation", "session_uuid"},
         "required": ["task_id", "expected_version", "action", "session_uuid"],
         "inputSchema": _schema({
             "task_id": _STR,
@@ -312,6 +323,27 @@ TOOLS: List[Dict[str, Any]] = [
             "improvements": {"type": "array",
                              "description": "引擎改善建議（復盤產出）："
                                             "[{target, suggestion, reason}]；沒有就交 []"},
+            "log_reconciliation": {
+                "type": "array",
+                "description": "**結案對帳**（action=complete 時必填）："
+                               "陣列逐項對應派工提示詞裡的對帳清單每一個 key，"
+                               "每筆 {key, status, log_id, backfill, reason}。"
+                               "status 只能 logged（已有紀錄，給 log_id）／"
+                               "backfilled（漏記，現在補，給 backfill）／"
+                               "not_a_decision（不是岔路決定，給 reason）。",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "key": _STR,
+                        "status": {"type": "string",
+                                   "enum": list(workflow.LOG_RECONCILIATION_STATUSES)},
+                        "log_id": _INT,
+                        "backfill": _OBJ,
+                        "reason": _STR,
+                    },
+                    "required": ["key", "status"],
+                },
+            },
             "session_uuid": _STR,
         }, ["task_id", "expected_version", "action", "session_uuid"]),
     },
@@ -463,7 +495,7 @@ TOOLS: List[Dict[str, Any]] = [
         "for_roles": ["PLANNER"],
         "allowed": {"title", "requirement_id", "content", "expected_outputs",
                     "milestone_id", "skill", "depends_on", "contract_on",
-                    "validation_layers", "layer_ownership"},
+                    "validation_layers", "layer_ownership", "work_kind"},
         "required": ["title", "requirement_id", "content"],
         "inputSchema": _schema({
             "title": _STR,
@@ -498,7 +530,40 @@ TOOLS: List[Dict[str, Any]] = [
             "milestone_id": _STR,
             "skill": {"type": "string",
                       "description": "搭配的專案 SKILL（這張單用哪一套方法做）"},
+            "work_kind": {"type": "string",
+                          "enum": ["feature", "bugfix", "refactor"],
+                          "description": "工單種類：feature（新功能）／"
+                                         "bugfix（修錯誤）／refactor（重構）。"
+                                         "**修錯誤的單結案前必須先清除錯誤示例**。"},
         }, ["title", "requirement_id", "content", "validation_layers"]),
+    },
+    {
+        "name": "fbflow_work_update",
+        "title": "原地修改待辦工單（還沒派工的那張）",
+        "description": (
+            "**這張工單還在待辦（沒派工、沒交件、沒證據）** → 可以直接改內容，"
+            "不必為它開一張假單。\n"
+            "**只能改四個欄位**：title、content、expected_outputs、validation_layers；"
+            "其他欄位不接受（已發出的工單不准偷改規格）。\n"
+            "**前提**：工單還在待辦、沒有開著的派工、沒被取代。\n"
+            "**理由必填**（會寫進 journal：改前改後＋理由）。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"work_id", "fields", "reason", "session_uuid"},
+        "required": ["work_id", "fields", "reason", "session_uuid"],
+        "inputSchema": _schema({
+            "work_id": _STR,
+            "fields": {
+                "type": "object",
+                "additionalProperties": True,
+                "description": ("要改的欄位（只准 title／content／expected_outputs／"
+                               "validation_layers）："
+                               "{\"title\": \"...\", \"content\": \"...\", "
+                               "\"expected_outputs\": [...], "
+                               "\"validation_layers\": [\"logic\"]}"),
+            },
+            "reason": _STR,
+            "session_uuid": _STR,
+        }, ["work_id", "fields", "reason", "session_uuid"]),
     },
     {
         "name": "fbflow_work_supersede",
@@ -508,16 +573,130 @@ TOOLS: List[Dict[str, Any]] = [
             "照新需求開新工單（fbflow_work_create），再把舊工單標成已取代。"
             "這裡只做標記與停工：舊工單的**內容與狀態不動**、"
             "開著的 task 會被取消、之後不再被派工、交件也會被擋。"
-            "取代者必須是剛開的新工單（不能已結案、不能自己已被取代）。"),
+            "取代者必須是剛開的新工單（不能已結案、不能自己已被取代）。\n"
+            "**純取消**：`replacement_work_ids` 給**空陣列**＝這張單不需要了、"
+            "直接取消（理由必填，會寫進正本）——不必為它開假單。\n"
+            "**契約依賴**：有下游工單的 `contract_on` 指向本單時，要帶 "
+            "`contract_dependents_ack`（每筆 {work_id, note}）逐一承認。\n"
+            "**層歸屬**：有下游工單把某一層歸屬給本單時，取代者要宣告驗那一層，"
+            "或用 `layer_reassign`（層 → 新歸屬工單 ID）指新的接手者。"),
         "for_roles": ["PLANNER"],
-        "allowed": {"work_id", "replacement_work_ids", "reason", "session_uuid"},
+        "allowed": {"work_id", "replacement_work_ids", "reason", "session_uuid",
+                    "contract_dependents_ack", "layer_reassign"},
         "required": ["work_id", "replacement_work_ids", "reason", "session_uuid"],
         "inputSchema": _schema({
             "work_id": _STR,
             "replacement_work_ids": _ARR,
             "reason": _STR,
             "session_uuid": _STR,
+            "contract_dependents_ack": _ARR,
+            "layer_reassign": _OBJ,
         }, ["work_id", "replacement_work_ids", "reason", "session_uuid"]),
+    },
+    {
+        "name": "fbflow_error_cleanup_report",
+        "title": "交錯誤清除紀錄（修錯誤的工單結案前必交）",
+        "description": (
+            "**修完錯誤要立刻刪掉錯誤示例，再寫成永久規則。**\n"
+            "代理會把庫裡現成的寫法當樣板抄襲——錯誤修法若留在庫裡，"
+            "五週後可能被複製到上百處。**先寫規則、再刪示例**，順序不可換。\n"
+            "這裡交的是「逐處判定」的紀錄：搜了什麼、每處清或留（保留要寫理由）、"
+            "清完重搜還剩多少、永久規則寫在哪。\n"
+            "`work_kind='bugfix'` 的工單**結案前沒有這筆會被擋**。"),
+        "for_roles": ["PLANNER", "THINKER", "WORKER"],
+        "allowed": {"work_id", "pattern", "search_terms", "search_scope",
+                    "found_count", "cleaned_count", "kept_count", "judgments",
+                    "rule_candidate_id", "rule_location", "comment_removed_count",
+                    "comment_before", "comment_after", "residual_count",
+                    "session_uuid"},
+        "required": ["work_id", "pattern", "search_terms", "search_scope",
+                     "found_count", "cleaned_count", "kept_count", "judgments",
+                     "session_uuid"],
+        "inputSchema": _schema({
+            "work_id": _STR,
+            "pattern": {"type": "string",
+                        "description": "錯誤型態一句話（逐字沿用既有寫法，"
+                                       "10.3b 的計數靠逐字相同）"},
+            "search_terms": {"type": "array", "items": {"type": "string"},
+                             "description": "全庫搜尋用的字串陣列（至少一筆）"},
+            "search_scope": _STR,
+            "found_count": {"type": "integer", "description": "搜到幾處"},
+            "cleaned_count": {"type": "integer", "description": "清了幾處"},
+            "kept_count": {"type": "integer", "description": "保留幾處（正當用法）"},
+            "judgments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "verdict": {"type": "string", "enum": ["clean", "keep"]},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["location", "verdict"],
+                },
+                "description": "逐處判定，筆數必須等於 found_count；"
+                               "判定保留的必須寫 reason",
+            },
+            "rule_candidate_id": {"type": "integer",
+                                  "description": "候選規則編號（跟 rule_location 二擇一）"},
+            "rule_location": {"type": "string",
+                              "description": "永久規則寫在哪（守衛代碼／"
+                                             "靜態檢查規則名／測試檔名）"},
+            "comment_removed_count": {"type": "integer"},
+            "comment_before": {"type": "integer"},
+            "comment_after": {"type": "integer"},
+            "residual_count": {"type": "integer",
+                               "description": "清除後重搜仍殘留的數（必須是重搜結果）"},
+            "session_uuid": _STR,
+        }, ["work_id", "pattern", "search_terms", "search_scope", "found_count",
+            "cleaned_count", "kept_count", "judgments", "session_uuid"]),
+    },
+    {
+        "name": "fbflow_error_cleanup_complete",
+        "title": "交結案總清的結果（本輪錯誤型態逐型清除紀錄）",
+        "description": (
+            "**結案總清**（專案結案前的一次全庫大掃除）："
+            "把這一輪修過的錯誤，在整個專案裡的同型用法清乾淨。\n"
+            "**先寫規則、再刪示例**——順序不可換。\n"
+            "`records` 每筆是一種錯誤型態的清除紀錄，"
+            "**必須涵蓋本輪全部修錯誤工單的型態**（漏一型會被退件）。\n"
+            "每筆的 `judgments` 必須逐處判定、筆數等於 `found_count`、"
+            "保留的要寫理由、要有永久規則、`residual_count` 必須為零。"),
+        "for_roles": ["WORKER"],
+        "allowed": {"task_id", "records", "summary", "session_uuid"},
+        "required": ["task_id", "records", "session_uuid"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "records": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "work_id": {"type": "string"},
+                        "pattern": {"type": "string"},
+                        "search_terms": {"type": "array", "items": {"type": "string"}},
+                        "search_scope": {"type": "string"},
+                        "found_count": {"type": "integer"},
+                        "cleaned_count": {"type": "integer"},
+                        "kept_count": {"type": "integer"},
+                        "judgments": {"type": "array"},
+                        "rule_candidate_id": {"type": "integer"},
+                        "rule_location": {"type": "string"},
+                        "comment_removed_count": {"type": "integer"},
+                        "comment_before": {"type": "integer"},
+                        "comment_after": {"type": "integer"},
+                        "residual_count": {"type": "integer"},
+                    },
+                    "required": ["work_id", "pattern", "search_terms", "search_scope",
+                                 "found_count", "cleaned_count", "kept_count",
+                                 "judgments"],
+                },
+            },
+            "summary": {"type": "object",
+                        "description": "加總覽：型態數、清除處數、保留處數、"
+                                       "註解前後總數、永久規則清單"},
+            "session_uuid": _STR,
+        }, ["task_id", "records", "session_uuid"]),
     },
     {
         "name": "fbflow_issue_create",
@@ -571,6 +750,133 @@ TOOLS: List[Dict[str, Any]] = [
         "required": [],
         "inputSchema": _schema({}, []),
     },
+    {
+        "name": "fbflow_verification_run",
+        "title": "重跑一條驗證檢查",
+        "description": (
+            "**重跑一條已登記的形式驗證檢查**（工單狀態機的性質）。\n"
+            "會跑兩次：正常模式（必須通過）＋能失敗示範模式"
+            "（必須抓到反例、結束碼非零）——**兩者都成立才算通過**。\n"
+            "通過後這一列變成 `active`，才可以被交件引用。\n"
+            "**不准把重跑指令改成白名單以外的指令**（引擎會拒絕執行）。"),
+        "for_roles": None,
+        "allowed": {"check_id", "session_uuid"},
+        "required": ["check_id", "session_uuid"],
+        "inputSchema": _schema({
+            "check_id": _INT,
+            "session_uuid": {
+                "type": "string",
+                "description": "註冊時發給你的專屬 UUID（只有你知道）"},
+        }, ["check_id", "session_uuid"]),
+    },
+    {
+        "name": "fbflow_verification_revise",
+        "title": "修訂或退場一條驗證檢查",
+        "description": (
+            "**改驗證檢查的性質文字**（`property_text`）或把它**退場**（`retire`）。\n"
+            "改性質文字要附變更理由，**而且要人批准**：\n"
+            "`fbf.py verification approve-property --id <編號> --reason \"<理由>\"`。\n"
+            "**一次批准只對這一次、這個文字有效**（改一個字就要重新批准）。\n"
+            "改完這一列會變 `stale`、能失敗示範清空——"
+            "**必須重跑加重新示範才能再被引用**。\n"
+            "退場（`retire`）要附理由；退場後不准改回 `active`。"),
+        "for_roles": None,
+        "allowed": {"check_id", "property_text", "reason", "retire",
+                    "covered_files", "can_fail_demo", "session_uuid"},
+        "required": ["check_id", "session_uuid"],
+        "inputSchema": _schema({
+            "check_id": _INT,
+            "property_text": {
+                "type": "string",
+                "description": "新的性質陳述（一句話）。改它要人批准。"},
+            "reason": {"type": "string",
+                       "description": "變更理由（改性質或退場都要填）"},
+            "retire": {"type": "boolean",
+                       "description": "退場這一列（不可逆；要恢復就種一列新的）"},
+            "covered_files": {
+                "type": "array",
+                "description": "涵蓋範圍（只准白名單內的檔案與函式）"},
+            "can_fail_demo": {
+                "type": "object",
+                "description": ("能失敗示範（四欄：variant／counterexample／"
+                                "command／observed_exit，observed_exit 必須非零）")},
+            "session_uuid": {
+                "type": "string",
+                "description": "註冊時發給你的專屬 UUID（只有你知道）"},
+        }, ["check_id", "session_uuid"]),
+    },
+    {
+        "name": "fbflow_execution_log_append",
+        "title": "記一列決策紀錄（只追加）",
+        "description": (
+            "**遇到岔路決定（選案、改範圍、放棄某條路）時記一列**——"
+            "決定、理由、證據指標，之後查得到「當時為什麼這樣選、證據在哪」。\n"
+            "**只追加**：寫錯了不准改、不准刪，補一列新的（`supersedes_id` 指向舊列），"
+            "舊列留著。紀錄永久留存可查。\n"
+            "**證據指標只有三種格式**：`commit:<提交編號>`、"
+            "`file:<相對路徑>:<行號>`、`artifact:<相對路徑>`——"
+            "自由文字不算，引擎會退。\n"
+            "岔路決定列（stage 不是 run_start／review／reconciliation）"
+            "**必須有 reason 與 evidence_ref**。\n"
+            "`ts` 與 `run_marker` 由引擎自己填，不用也不能帶。"),
+        "for_roles": None,
+        "allowed": {"stage", "work_id", "decision", "reason", "evidence_ref",
+                    "outcome", "supersedes_id", "session_uuid"},
+        "required": ["decision", "session_uuid"],
+        "inputSchema": _schema({
+            "stage": {"type": "string",
+                      "description": "發生在哪一棒（工單階段名／專案檢視／復盤；"
+                                     "查不到就留空）"},
+            "work_id": _STR,
+            "decision": {"type": "string",
+                         "description": "一句話寫明決定了什麼（不准只寫「已處理」）"},
+            "reason": {"type": "string",
+                       "description": "為什麼這樣選（岔路決定必填："
+                                      "寫被否決的選項與否決理由）"},
+            "evidence_ref": {"type": "string",
+                             "description": "證據指標：`commit:<提交編號>`／"
+                                            "`file:<相對路徑>:<行號>`／"
+                                            "`artifact:<相對路徑>`（岔路決定必填）"},
+            "outcome": _STR,
+            "supersedes_id": {"type": "integer",
+                              "description": "這一列取代哪一列舊紀錄（不是更正就留空）"},
+            "session_uuid": {
+                "type": "string",
+                "description": "註冊時發給你的專屬 UUID（只有你知道）"},
+        }, ["decision", "session_uuid"]),
+    },
+    {
+        "name": "fbflow_execution_log_review",
+        "title": "寫一列跨模型審查紀錄",
+        "description": (
+            "**結案前必須有一列跨模型審查紀錄**，而且最新一列要通過。\n"
+            "**審查要由另一個模型做**——不准自己審自己"
+            "（審查者模型名不能跟 `current_model` 相同）。\n"
+            "審查列形狀：`stage='review'`、`work_id` 留空、"
+            "`decision='跨模型審查：<審查者模型名>'`、"
+            "`reason` 寫需注意段落清單（**沒有要注重的就恰好寫「無需注意」四個字**，"
+            "多一個字少一個字都不算）、`outcome` 只能 `pass`／`attention`。\n"
+            "發現要注重的段落時，先處理（補工單或補紀錄更正），"
+            "再寫一列新的 `pass`——**不要改舊的審查列**。"),
+        "for_roles": None,
+        "allowed": {"reviewer_model", "reason", "outcome", "evidence_ref",
+                    "session_uuid"},
+        "required": ["reviewer_model", "reason", "outcome", "session_uuid"],
+        "inputSchema": _schema({
+            "reviewer_model": {"type": "string",
+                               "description": "審查者模型名（不准跟目前模型相同）"},
+            "reason": {"type": "string",
+                       "description": "需注意段落清單（逐段寫哪一段、注意什麼），"
+                                      "或恰好「無需注意」四個字"},
+            "outcome": {"type": "string", "enum": ["pass", "attention"],
+                        "description": "pass（無需注意）／attention（有需注意段落）"},
+            "evidence_ref": {"type": "string",
+                             "description": "證據指標（可空；填了就照三種格式驗）"},
+            "session_uuid": {
+                "type": "string",
+                "description": "註冊時發給你的專屬 UUID（只有你知道）"},
+        }, ["reviewer_model", "reason", "outcome", "session_uuid"]),
+    },
 ]
 
 
@@ -619,7 +925,7 @@ class MCPServer:
                     if resident is not None:
                         try:
                             resident.stop()
-                        except Exception:
+                        except Exception:  # noqa: BLE001, S110  # 理由：常駐行程停不掉就當它停了：不能因此擋住其他專案
                             pass
                     self._unavailable[root] = reason
                     return None
@@ -906,7 +1212,7 @@ class MCPServer:
         """
         try:
             return self._report_param_help_inner(name, args, params)
-        except Exception:
+        except Exception:  # noqa: BLE001  # 理由：這個提示是額外的好意：失敗就少一句提示
             # **這個提示是「額外的好意」，不是必要路徑**——
             # 它壞掉（資料庫鎖住、連線中斷）**不得**讓整個呼叫變 INTERNAL
             # （那會把原本清楚的 CONTENT-MISSING 變成看不懂的錯誤）。
@@ -974,12 +1280,9 @@ class MCPServer:
                  "**%s 要放在工具呼叫的最上層參數**（`payload` 裡的同名字"
                  "不算——`payload` 只放這一棒要交的內容）。" % "／".join(missing)]
         if correct.get("task_id"):
-            pairs = []
-            for key in ("task_id", "work_id", "issue_id", "expected_version",
-                        "message_id"):
-                # **只列這個工具真的有的欄位**（不叫模型去補不存在的欄位）。
-                if key in tool["allowed"] and correct.get(key):
-                    pairs.append("%s=%s" % (key, correct[key]))
+            # **只列這個工具真的有的欄位**（不叫模型去補不存在的欄位）。
+            pairs = ["%s=%s" % (key, correct[key]) for key in ("task_id", "work_id", "issue_id", "expected_version",
+                        "message_id") if key in tool["allowed"] and correct.get(key)]
             if pairs:
                 parts.append("這一棒（%s）正確的值是：%s。請照抄後重交。"
                              % (correct["task_id"], "、".join(pairs)))
@@ -1048,7 +1351,7 @@ class MCPServer:
                             "請先從備份還原 %s，再繼續；引擎不會往壞掉的正本寫入。"
                             % (exc, root, store.DB_FILENAME))
             return fail(CODE_INTERNAL, "資料庫錯誤：%s" % exc)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # 理由：工具執行失敗要回穩定錯誤碼，不是讓例外往上炸
             return fail(CODE_INTERNAL, "工具執行失敗：%s" % exc)
 
     def _role_of(self, coordinator: Any, session_id: str) -> str:
@@ -1073,7 +1376,7 @@ class MCPServer:
                 python_command=paths.resolve_python_command())
         except project.JoinError as exc:
             return fail(exc.code, exc.message)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # 理由：加入專案失敗要回穩定錯誤碼
             return fail(CODE_INTERNAL, "加入專案失敗：%s" % exc)
 
         project.bind_session(session_id, root)
@@ -1334,11 +1637,20 @@ class MCPServer:
         conn = coordinator.conn
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
             return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        reconciliation = args.get("log_reconciliation")
+        if str(args.get("action") or "") == workflow.PR_COMPLETE and reconciliation is None:
+            # **10.6c：結案必交對帳**——不准跳過對帳先結案。
+            return fail(workflow.GAP_LOG_RECONCILIATION_INCOMPLETE,
+                        "動作是 complete（結案）時**必須**交 log_reconciliation："
+                        "陣列逐項對應派工提示詞裡對帳清單的每一個 key，"
+                        "每筆 {key, status, log_id, backfill, reason}"
+                        "（status 只能 logged／backfilled／not_a_decision）。")
         result = coordinator.apply_project_review(
             str(args["task_id"]), int(args["expected_version"]), session_id,
             str(args["action"]), str(args.get("reason") or ""),
             list(args.get("new_works") or []),
-            list(args.get("improvements") or []))
+            list(args.get("improvements") or []),
+            list(reconciliation or []) if isinstance(reconciliation, list) else None)
         return result
 
     def _tool_report_post_close(self, coordinator: Any, session_id: str,
@@ -1471,14 +1783,35 @@ class MCPServer:
                 skill=str(args.get("skill") or ""), depends_on=args.get("depends_on"),
                 contract_on=contracts,
                 validation_layers=args.get("validation_layers"),
-                layer_ownership=ownership)
-        except ValueError as exc:
+                layer_ownership=ownership,
+                work_kind=str(args.get("work_kind") or ""))
+        except (ValueError, TypeError) as exc:
             # 需求未確認、里程碑必須指定這類**可判定**的拒絕 → 回穩定代碼，
             # 不要變成 INTERNAL（那是「程式壞了」，不是「你還不能做這件事」）。
             return fail(CODE_WORK_REJECTED, str(exc))
         work = workflow.load_work(coordinator.conn, work_id)
         return ok({"work_id": work_id, "state": work["state"] if work else "",
                    "version": work["version"] if work else 1})
+
+    def _tool_work_update(self, coordinator: Any, session_id: str,
+                          args: Dict[str, Any]) -> Dict[str, Any]:
+        """**原地修改待辦工單**（規劃 §4.5a）。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        fields = args.get("fields")
+        if not isinstance(fields, dict):
+            return fail(CODE_CONTENT_MISSING,
+                        "fields 必須是物件（要改的欄位與新值）")
+        try:
+            result = coordinator.update_backlog_work(
+                str(args["work_id"]), fields,
+                str(args.get("reason") or ""), session_id=session_id)
+        except ValueError as exc:
+            return fail(CODE_WORK_REJECTED, str(exc))
+        result["note"] = ("這張工單還在待辦、沒有派工出去，所以直接改內容；"
+                          "版本已加一，journal 留了改前改後與理由。")
+        return ok(result)
 
     def _tool_work_supersede(self, coordinator: Any, session_id: str,
                              args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1487,19 +1820,82 @@ class MCPServer:
         if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
             return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
         replacements = args.get("replacement_work_ids")
-        if not isinstance(replacements, list) or not replacements:
+        if replacements is None or not isinstance(replacements, list):
             return fail(CODE_CONTENT_MISSING,
-                        "replacement_work_ids 至少要一張新工單"
-                        "（先 fbflow_work_create 開新單，再回來標記舊單）")
+                        "replacement_work_ids 必須是陣列"
+                        "（**空陣列＝純取消**：這張單不需要了，直接取消並寫理由）")
+        ack = args.get("contract_dependents_ack")
+        if ack is not None and not isinstance(ack, list):
+            return fail(CODE_CONTENT_MISSING,
+                        "contract_dependents_ack 必須是陣列"
+                        "（每筆 {work_id, note}）")
+        reassign = args.get("layer_reassign")
+        if reassign is not None and not isinstance(reassign, dict):
+            return fail(CODE_CONTENT_MISSING,
+                        "layer_reassign 必須是「層 → 新歸屬工單 ID」的物件")
         try:
             result = coordinator.supersede_work(
                 str(args["work_id"]), [str(x) for x in replacements],
-                str(args.get("reason") or ""), session_id=session_id)
+                str(args.get("reason") or ""), session_id=session_id,
+                contract_dependents_ack=ack, layer_reassign=reassign)
         except ValueError as exc:
             return fail(CODE_WORK_SUPERSEDE_DENIED, str(exc))
-        result["note"] = ("舊工單的內容與狀態沒有被改動，只被標記為已取代並停止派工。"
-                          "接下來把新工單走完即可。")
+        if result.get("cancelled"):
+            result["note"] = ("這張工單已**取消**（沒有取代者）：內容與狀態沒有被改動，"
+                              "但它不再被派工、也不再接受交件。")
+        else:
+            result["note"] = ("舊工單的內容與狀態沒有被改動，只被標記為已取代並停止派工。"
+                              "接下來把新工單走完即可。")
         return ok(result)
+
+    def _tool_error_cleanup_report(self, coordinator: Any, session_id: str,
+                                   args: Dict[str, Any]) -> Dict[str, Any]:
+        """**交錯誤清除紀錄**（修錯誤的工單結案前必交）。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        judgments = args.get("judgments")
+        if not isinstance(judgments, list):
+            return fail(CODE_CONTENT_MISSING, "judgments 必須是逐處判定的清單")
+        try:
+            result = coordinator.report_error_cleanup(
+                session_id, str(args["work_id"]), str(args.get("pattern") or ""),
+                [str(x) for x in (args.get("search_terms") or [])],
+                str(args.get("search_scope") or ""),
+                int(args.get("found_count") or 0),
+                int(args.get("cleaned_count") or 0),
+                int(args.get("kept_count") or 0),
+                judgments,
+                args.get("rule_candidate_id"),
+                str(args.get("rule_location") or ""),
+                int(args.get("comment_removed_count") or 0),
+                args.get("comment_before"),
+                args.get("comment_after"),
+                int(args.get("residual_count") or 0))
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        if not result.get("ok"):
+            return fail(result.get("code", CODE_CONTENT_MISSING),
+                        result.get("message", ""),
+                        details=result.get("details", {}))
+        return ok(result.get("data", {}))
+
+    def _tool_error_cleanup_complete(self, coordinator: Any, session_id: str,
+                                      args: Dict[str, Any]) -> Dict[str, Any]:
+        """**交結案總清的結果**（本輪錯誤型態逐型清除紀錄）。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        records = args.get("records")
+        if not isinstance(records, list):
+            return fail(CODE_CONTENT_MISSING, "records 必須是逐型的清除紀錄清單")
+        result = coordinator.apply_error_cleanup(
+            str(args["task_id"]), 1, session_id, records, args.get("summary"))
+        if not result.get("ok"):
+            return fail(result.get("code", CODE_CONTENT_MISSING),
+                        result.get("message", ""),
+                        details=result.get("details", {}))
+        return ok(result.get("data", {}))
 
     def _tool_issue_create(self, coordinator: Any, session_id: str,
                            args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1564,6 +1960,19 @@ class MCPServer:
             # 被派了太多次訪談棒、一直沒被 `covers` 涵蓋 → 引擎停止重派 →
             # **人要看得到**（人可用 `requirement confirm --interview-file` 補）。
             "interview_stalled": coordinator.interview_stalled_requirements(),
+            # **卡在設計決策回報的需求**（規劃 §2.4b）：
+            # 被派了太多次設計決策回報棒、一直沒回報 → 引擎停止重派 →
+            # **人要看得到**（人可用 `design-notes complete --file` 補）。
+            "design_notes_stalled": coordinator.design_notes_stalled_requirements(),
+            # **待人事項**（2025-12-31 完整規劃 5.3a）：三類逐筆列
+            # （待人測條款／未解決的手工準備票／等人裁決事項）。
+            # 數量為零時給空清單，不省略欄位。
+            "pending_human": workflow.pending_human_items(conn),
+            # **規則總帳的狀態警告**（2026-12-31 完整規劃 10.3c）：
+            # 豁免到期（逐筆列規則、錯誤類別、到期日、批准人）、
+            # 退場兩表狀態不一致、棘輪超出基準。
+            # **引擎不自動改狀態**——警告不清除直到人用指令改狀態。
+            "rule_warnings": workflow.rule_status_warnings(conn),
             # **巡檢結果**：哪張單有問題（停滯、派不到、等人太久…）。
             "health": coordinator.health_check(),
             # **上下文收合紀錄**：哪個 session 什麼時候 compact 過、
@@ -1581,6 +1990,174 @@ class MCPServer:
             # （實測：PLANNER 找不到開啟辦公室的指令，規格裡也沒寫）。
             "office": office.lookup_office(coordinator.root),
         })
+
+    # -- 驗證檢查 ---------------------------------------------------
+
+    def _tool_verification_run(self, coordinator: Any, session_id: str,
+                               args: Dict[str, Any]) -> Dict[str, Any]:
+        """**重跑一條驗證檢查**（10.5c）。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        try:
+            check_id = int(args.get("check_id"))
+        except (TypeError, ValueError):
+            return fail(CODE_INPUT_INVALID, "check_id 必須是整數。")
+        result = engine.run_verification_check(conn, coordinator.root, check_id)
+        if not result.get("ok"):
+            return fail(result.get("code", CODE_INTERNAL), result.get("message", ""),
+                        output=result.get("output", ""))
+        return ok(result)
+
+    def _tool_verification_revise(self, coordinator: Any, session_id: str,
+                                  args: Dict[str, Any]) -> Dict[str, Any]:
+        """**修訂或退場一條驗證檢查**（10.5d）。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        try:
+            check_id = int(args.get("check_id"))
+        except (TypeError, ValueError):
+            return fail(CODE_INPUT_INVALID, "check_id 必須是整數。")
+        row = conn.execute("SELECT * FROM verification_checks WHERE id = ?",
+                           (check_id,)).fetchone()
+        if row is None:
+            return fail("verification.not_found",
+                        "沒有這一條驗證檢查：%s" % check_id)
+        reason = str(args.get("reason") or "").strip()
+
+        # **退場**（10.5d）：要附理由；退場不需人批准；**不准改回 active**。
+        if bool(args.get("retire")):
+            if not reason:
+                return fail("verification.retire_reason_missing",
+                            "退場必須附理由（放棄引用不等於放寬性質）。")
+            conn.execute("UPDATE verification_checks SET status = 'retired'"
+                         " WHERE id = ?", (check_id,))
+            store.journal(conn, "verification.retired", str(check_id),
+                          actor=session_id, detail={"check_id": check_id,
+                                                    "reason": reason})
+            return ok({"check_id": check_id, "status": "retired", "reason": reason,
+                       "note": "這一列已退場，不再被引用；要恢復就種一列新的。"})
+
+        if row["status"] == "retired":
+            return fail("verification.retired",
+                        "這一條已退場，不准改回來（要恢復就種一列新的）。")
+
+        # **涵蓋範圍白名單**（10.5b）：超出範圍 → 退件，代碼要對。
+        covered_files = args.get("covered_files")
+        if covered_files is not None:
+            problem = workflow.verification_scope_problem(covered_files)
+            if problem:
+                return fail(workflow.GAP_VERIFICATION_SCOPE_EXCEEDED, problem)
+
+        # **能失敗示範**（10.5b）：四欄齊全且結束碼非零才算有示範。
+        demo = args.get("can_fail_demo")
+        if demo is not None and not workflow.verification_demo_complete(demo):
+            return fail(workflow.GAP_VERIFICATION_CAN_FAIL_MISSING,
+                        "能失敗示範缺欄或示範結束碼為零 → 視同沒有示範。"
+                        "四欄：variant／counterexample／command／observed_exit。")
+
+        new_text = args.get("property_text")
+        changed = False
+        if new_text is not None:
+            normalized = workflow.normalize_property_text(new_text)
+            current = workflow.normalize_property_text(row["property_text"])
+            if normalized and normalized != current:
+                # **改弱性質要理由＋人批准**（10.5d）。
+                if not reason:
+                    return fail(workflow.GAP_VERIFICATION_PROPERTY_WEAKENED,
+                                "改性質文字要附變更理由。")
+                key = workflow.verification_approval_key(check_id, normalized)
+                if not store.get_setting(conn, key):
+                    # **記下代理提的是哪一句** → 人批准時才知道要簽哪個雜湊。
+                    store.set_setting(conn,
+                                      workflow.verification_proposal_key(check_id),
+                                      normalized)
+                    return fail(
+                        workflow.GAP_VERIFICATION_PROPERTY_WEAKENED,
+                        "改性質文字要**人批准**：請人先跑 "
+                        "`fbf.py verification approve-property --id %d --reason \"<理由>\"`"
+                        "（批准只對這一次、這個文字有效）。" % check_id)
+                # **用掉就刪**（一次批准只對一次）。
+                conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+                conn.execute(
+                    "UPDATE verification_checks SET property_text = ?,"
+                    " status = 'stale', can_fail_demo = NULL WHERE id = ?",
+                    (normalized, check_id))
+                store.journal(conn, "verification.property_changed", str(check_id),
+                              actor=session_id,
+                              detail={"check_id": check_id, "reason": reason,
+                                      "before": current, "after": normalized})
+                changed = True
+
+        if demo is not None and not changed:
+            conn.execute("UPDATE verification_checks SET can_fail_demo = ?"
+                         " WHERE id = ?",
+                         (json.dumps(demo, ensure_ascii=False), check_id))
+        return ok({
+            "check_id": check_id,
+            "property_changed": changed,
+            "note": ("性質文字改了 → 這一列變 `stale`、能失敗示範清空；"
+                     "必須重跑加重新示範才能再被引用。"
+                     if changed else "已更新。"),
+        })
+
+    # -- 只追加決策紀錄 -----------------------------------------------
+
+    def _tool_execution_log_append(self, coordinator: Any, session_id: str,
+                                   args: Dict[str, Any]) -> Dict[str, Any]:
+        """**記一列決策紀錄**（10.6b）——只追加，寫錯了要補新列取代。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        supersedes = args.get("supersedes_id")
+        try:
+            supersedes_id = int(supersedes) if supersedes not in (None, "") else None
+        except (TypeError, ValueError):
+            return fail(CODE_INPUT_INVALID, "supersedes_id 必須是整數（或不帶）。")
+        try:
+            with store.tx(conn):
+                log_id = workflow.append_execution_log(
+                    conn, str(args.get("stage") or ""), str(args.get("decision") or ""),
+                    reason=str(args.get("reason") or ""),
+                    evidence_ref=str(args.get("evidence_ref") or ""),
+                    work_id=str(args.get("work_id") or "") or None,
+                    outcome=str(args.get("outcome") or ""),
+                    supersedes_id=supersedes_id)
+        except ValueError as exc:
+            return fail(_gap_code_of(str(exc)), str(exc))
+        return ok({"log_id": log_id,
+                   "run_marker": workflow.current_execution_marker(conn),
+                   "note": ("已記一列。**只追加**：寫錯了要補一列新的"
+                            "（supersedes_id 指向這一列），不准改、不准刪。")})
+
+    def _tool_execution_log_review(self, coordinator: Any, session_id: str,
+                                   args: Dict[str, Any]) -> Dict[str, Any]:
+        """**寫一列跨模型審查紀錄**（10.6d）。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        reviewer_model = str(args.get("reviewer_model") or "").strip()
+        reason = str(args.get("reason") or "").strip()
+        outcome = str(args.get("outcome") or "").strip()
+        problem = workflow.execution_log_review_problem(conn, reviewer_model,
+                                                         reason, outcome)
+        if problem:
+            return fail(workflow.GAP_LOG_REVIEW_MISSING, problem)
+        try:
+            with store.tx(conn):
+                log_id = workflow.append_execution_log(
+                    conn, workflow.LOG_STAGE_REVIEW,
+                    "%s%s" % (workflow.LOG_REVIEW_DECISION_PREFIX, reviewer_model),
+                    reason=reason,
+                    evidence_ref=str(args.get("evidence_ref") or ""),
+                    outcome=outcome)
+        except ValueError as exc:
+            return fail(_gap_code_of(str(exc)), str(exc))
+        return ok({"log_id": log_id,
+                   "run_marker": workflow.current_execution_marker(conn),
+                   "note": ("審查列已記。**不准改舊的審查列**——"
+                            "要重審就再寫一列新的。")})
 
     # ------------------------------------------------------------ JSON-RPC
 
@@ -1687,12 +2264,12 @@ class MCPServer:
         for root in list(self._residents):
             try:
                 self._residents[root].stop(close=False)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110  # 理由：關閉路徑：停不掉就跳過，不影響其他清理
                 pass
         for root in list(self._coordinators):
             try:
                 self._coordinators[root].close()
-            except Exception:
+            except Exception:  # noqa: BLE001, S110  # 理由：關閉路徑：關不掉就跳過，不影響其他清理
                 pass
 
 

@@ -135,7 +135,21 @@ class TestInstallerConfig(unittest.TestCase):
         #   2026-12-29 使用者指示新增的一關：GRILL ME 之後、拆單之前）
         # ＋ `fbflow_grill_notes_complete`（PLANNER 交出 GRILL ME 訪談紀錄；
         #   2026-12-29 DEC-062：沒有交件 → 需求不准被確認）
-        self.assertEqual(len(names), 19, "工具數不對：%s" % names)
+        # ＋ `fbflow_error_cleanup_report`（交錯誤清除紀錄；修錯誤的工單
+        #    結案前必交；2026-12-31 完整規劃 7.5b）
+        # ＋ `fbflow_error_cleanup_complete`（交結案總清結果；
+        #    2026-12-31 完整規劃 7.5c）
+        # ＋ `fbflow_work_update`（原地修改待辦工單；
+        #    2026-12-31 完整規劃 4.5a）
+        # ＋ `fbflow_verification_run`（重跑一條驗證檢查；
+        #    2026-12-31 完整規劃 10.5c）
+        # ＋ `fbflow_verification_revise`（修訂／退場一條驗證檢查；
+        #    2026-12-31 完整規劃 10.5d）
+        # ＋ `fbflow_execution_log_append`（記一列決策紀錄；
+        #    2026-12-31 完整規劃 10.6b）
+        # ＋ `fbflow_execution_log_review`（寫一列跨模型審查紀錄；
+        #    2026-12-31 完整規劃 10.6d）
+        self.assertEqual(len(names), 26, "工具數不對：%s" % names)
         self.assertIn("fbflow_status", names)
 
     def test_cross_host_install_requires_the_target_python(self):

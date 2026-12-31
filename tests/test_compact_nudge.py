@@ -339,7 +339,7 @@ class TestTickIntegration(CompactHarness):
 
     def test_dispatched_session_is_not_nudged_in_the_same_tick(self):
         """這一趟才被派到單的 session，不會在這一趟被叫去 compact。"""
-        work_id = self.make_work()
+        self.make_work()
         self.coordinator.tick()
         # 派工後 THINKER 有一張開著的 task → 不該被收合提醒
         sessions = [d.get("session") for d in self.coordinator.tick()["dispatched"]
@@ -586,7 +586,6 @@ class TestCompactCLI(unittest.TestCase):
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fbf.py")
 
     def run_cli(self, *args):
-        import json
         import subprocess
         proc = subprocess.run(
             [sys.executable, self.fbf, "--project", self.tmp] + list(args),

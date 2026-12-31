@@ -281,12 +281,12 @@ def _seat_busy_map(conn: sqlite3.Connection) -> Dict[str, str]:
         if handles:
             try:
                 rows = platform.scan_host_sessions()
-            except Exception:  # noqa: BLE001——查不到就當不知道，不影響其他資訊
+            except Exception:  # noqa: BLE001  # 理由：查不到就當不知道，不影響其他資訊
                 rows = []
             for handle in handles:
                 try:
                     presence = platform.hostterm.presence_of_handle(rows, handle)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001  # 理由：宿主查不到這個 handle 就當它不在，不讓看板整個壞掉
                     presence = ""
                 if presence == "busy":
                     turn.add(handle)
@@ -294,7 +294,7 @@ def _seat_busy_map(conn: sqlite3.Connection) -> Dict[str, str]:
             # **終端還有沒有活**（背景工作／子代理）——回合結束也可能在跑。
             try:
                 background = platform.hostterm.tui_idle(handle) == "busy"
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001  # 理由：查不到就當它沒在跑 busy（保守判斷），不讓看板整個壞掉
                 background = False
             if handle in turn or background:
                 busy[handle] = ("turn+background" if (handle in turn and background)
@@ -432,15 +432,13 @@ def _pending_item(kind: str, target_id: str, title: str, state: str,
     但人要判斷「要不要裁決、裁決什麼」需要的是**原因的白話說明**
     與**可以直接複製執行的命令**——那是 `commands` 這兩欄的用途。
     """
-    commands = []
-    for opt in DECISION_OPTIONS:
-        commands.append({
+    commands = [{
             "action": opt["action"],
             "label": opt["label"],
             "hint": opt["hint"],
             "cmd": ('python3 fbf.py awaiting resolve --id %s --action %s '
                     '--reason "<你的理由>"' % (target_id, opt["action"])),
-        })
+        } for opt in DECISION_OPTIONS]
     return {
         "id": target_id, "kind": kind,
         "label": "%s %s" % (target_id, (title or "")[:14]),
@@ -484,7 +482,7 @@ def _role_messages(session_id: str, limit: int = 4) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     try:
         rows = platform.scan_host_sessions()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # 理由：宿主掃描失敗就當沒有 session，看板少畫一列而已
         rows = []
     agent_sid = ""
     for row in rows:
@@ -494,7 +492,7 @@ def _role_messages(session_id: str, limit: int = 4) -> List[Dict[str, Any]]:
     if agent_sid:
         try:
             entries = hostterm.read_agent(agent_sid, limit=limit)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # 理由：讀不到對話紀錄就當沒有，看板少畫一列而已
             entries = []
         for entry in entries:
             text = str(entry.get("text") or "").strip()
@@ -718,7 +716,7 @@ def collect_office_state(conn: sqlite3.Connection) -> Dict[str, Any]:
             "SELECT id, work_id, issue_id, stage, session_id, status, created_at"
             " FROM submissions WHERE status IN ('applied', 'pending')"
             " ORDER BY id DESC LIMIT 8").fetchall():
-        target = row["work_id"] or row["issue_id"] or ""
+        row["work_id"] or row["issue_id"] or ""
         holder = ""
         if row["work_id"]:
             held = conn.execute(
@@ -817,7 +815,7 @@ class OfficeHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def do_GET(self) -> None:  # noqa: N802（BaseHTTPRequestHandler 定的）
+    def do_GET(self) -> None:  # noqa: N802  # 理由：名稱是 BaseHTTPRequestHandler 定的
         path = self.path.split("?")[0]
         if path in ("/", "/index.html", "/office"):
             self._send(200, PAGE_HTML.encode("utf-8"), "text/html; charset=utf-8")
@@ -825,12 +823,12 @@ class OfficeHandler(BaseHTTPRequestHandler):
         if path == "/api/office/state":
             try:
                 self._json(self._snapshot())
-            except Exception as exc:  # noqa: BLE001——頁面要看到錯誤而不是空白
+            except Exception as exc:  # noqa: BLE001  # 理由：頁面要看到錯誤而不是空白
                 self._json({"ok": False, "error": str(exc)}, 200)
             return
         self._send(404, b"not found", "text/plain; charset=utf-8")
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:  # noqa: N802  # 理由：名稱是 BaseHTTPRequestHandler 定的
         path = self.path.split("?")[0]
         if path == "/api/office/capacity/decision":
             self._capacity_decision()
@@ -923,7 +921,7 @@ class OfficeHandler(BaseHTTPRequestHandler):
                     "ok": ok, "state": state,
                     "detail": result.get("detail") or "",
                     "at": store.now()})
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001  # 理由：送出失敗要記下來給人看，不讓背景執行緒死掉
                 _record_ask(target_id, {"ok": False, "state": "failed",
                                         "detail": str(exc), "at": store.now()})
 
@@ -977,7 +975,7 @@ class OfficeHandler(BaseHTTPRequestHandler):
             result = coordinator.report_capacity(
                 row["task_id"], task["assigned_session"], decision, note)
             self._json({"ok": True, "result": result})
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001  # 理由：裁決失敗要回人話，不讓辦公室整個壞掉
             self._json({"ok": False, "error": "office.capacity.failed",
                         "message": str(exc)}, 400)
         finally:
@@ -1012,7 +1010,7 @@ class OfficeServer:
 
     @property
     def url(self) -> str:
-        host = "127.0.0.1" if self.host in ("", "0.0.0.0") else self.host
+        host = "127.0.0.1" if self.host in ("", "0.0.0.0") else self.host  # noqa: S104  # 理由：預設綁 127.0.0.1；0.0.0.0 只有使用者明確指定才會用到
         return "http://%s:%d/office" % (host, self.port)
 
     def stop(self) -> None:

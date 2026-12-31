@@ -32,7 +32,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fbf_engine import prompts, workflow  # noqa: E402
-from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
+from tests.test_fbf_engine import Harness  # noqa: E402
 
 #: 空泛解法的樣本（使用者描述的那種：拆得不夠具體 → 只能寫建議）
 VAGUE = {

@@ -156,14 +156,14 @@ def api_get(endpoint: str, path: str, binary: str, run, error,
     try:
         url, password = require(endpoint)
     except ServerMissing as exc:
-        raise error(str(exc))
+        raise error(str(exc)) from exc
     argv = cli_argv(binary, url, ["api", "GET", path])
     try:
         returncode, stdout, stderr = run(argv, env_for(password), timeout)
-    except subprocess.TimeoutExpired:
-        raise error("OpenCode API 查詢逾時：%s" % path)
+    except subprocess.TimeoutExpired as exc:
+        raise error("OpenCode API 查詢逾時：%s" % path) from exc
     except OSError as exc:
-        raise error("OpenCode API 查詢失敗：%s" % exc)
+        raise error("OpenCode API 查詢失敗：%s" % exc) from exc
     if returncode != 0:
         raise error("OpenCode API 查詢失敗（退出碼 %d）：%s"
                     % (returncode, (stderr or stdout or "")[-300:]))
@@ -173,4 +173,4 @@ def api_get(endpoint: str, path: str, binary: str, run, error,
     try:
         return json.loads(raw)
     except (ValueError, TypeError) as exc:
-        raise error("OpenCode API 回應非合法 JSON：%s" % exc)
+        raise error("OpenCode API 回應非合法 JSON：%s" % exc) from exc

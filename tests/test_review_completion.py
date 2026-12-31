@@ -25,7 +25,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import mcp_server, store, workflow  # noqa: E402
+from fbf_engine import mcp_server, workflow  # noqa: E402
 from tests.test_fbf_engine import HANDOFF, Harness, write_interview_file  # noqa: E402
 
 #: WORKER 交件裡的私密標記——**任何** session 可讀的通道都不該出現。

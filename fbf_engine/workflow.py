@@ -268,13 +268,18 @@ VALIDATION_LAYER_NOTE = (
     "切單時逐條標層級＋取證方式，不自己猜。"
 )
 
+import hashlib
+import io
 import json
 import os
 import re
 import sqlite3
-from typing import Any, Dict, List, Optional, Tuple
+import subprocess
+import time
+import tokenize
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from . import store
+from . import project, store
 
 #: **事前驗尸要倒推幾個死因**（2026-12-12 DEC-031）。
 #:
@@ -414,7 +419,7 @@ ISSUE_ADJUDICATING = "adjudicating"
 ISSUE_CLOSED = "closed"
 
 #: 驗收結果狀態
-PASS = "PASS"
+PASS = "PASS"  # noqa: S105  # 理由：這是狀態字串或環境變數名，不是密碼
 FAIL = "FAIL"
 PARTIAL = "PARTIAL"
 NOT_RUN = "NOT_RUN"
@@ -499,6 +504,24 @@ PR_REOPENED = "reopened"
 #:
 #: **由 PLANNER 去問 USER**——引擎的通道只有 session，不能直接對人說話。
 STAGE_POST_CLOSE = "post_close"
+
+#: **結案總清棒**（2026-12-31 完整規劃 7.5c）。
+#:
+#: 觸發：結案判定通過後、結案後復盤棒之前，若本輪有修錯誤工單
+#: 或證據包 E19 殘留大於 0 → 派這棒給**施工者**（清除是動手活，不派規劃者）。
+#: 兩者都沒有就不派——不要空轉。
+STAGE_ERROR_CLEANUP = "error_cleanup"
+
+#: **建靜態檢查基礎棒**（2026-12-31 完整規劃 9.2b）。
+#:
+#: 也是 task-only（跟 `design_notes`／`error_cleanup` 同型）：有 task、沒有 work。
+#:
+#: **觸發寫死**：引擎準備派**第一張施工工單**（stage=`build`）時，
+#: 專案根目錄**沒有**對應的靜態檢查設定檔 → 先派這棒，**暫緩派施工單**。
+#: 設定檔建好之後，引擎在後續的 tick 把這棒收掉，**才**派施工單。
+#:
+#: **完成判定由引擎看檔案**——規格沒有寫完成回報工具，**不准自己加工具**。
+STAGE_LINT_SETUP = "lint_setup"
 
 #: USER 可以回的三種結果（可複選，也可以都不選）。
 PCR_MCP = "mcp_improvements"
@@ -656,6 +679,629 @@ GAP_ISSUE_RETURN_LIMIT = "issue.return_limit"
 GAP_ISSUE_FIELD_MISSING = "issue.field_missing"
 GAP_APPLY_REJECTED = "apply.rejected"
 
+#: **工單種類**（2026-12-31 完整規劃 7.5a）。
+#:
+#: `bugfix`（修錯誤）的工單**結案前必須先清除錯誤示例**——
+#: 代理會把庫裡現成的寫法當樣板抄襲，錯誤修法若留在庫裡，
+#: 五週後可能被複製到上百處。
+WORK_KIND_FEATURE = "feature"
+WORK_KIND_BUGFIX = "bugfix"
+WORK_KIND_REFACTOR = "refactor"
+WORK_KINDS = (WORK_KIND_FEATURE, WORK_KIND_BUGFIX, WORK_KIND_REFACTOR)
+
+#: **清除紀錄的完整性守衛**（2026-12-31 完整規劃 7.5b）。
+#:
+#: 逐處判定是這條流程的核心——只給總數就分不清哪些是清除、哪些是保留，
+#: 事後查不出每一處為什麼這樣處理。
+def check_cleanup_record(record: Any) -> List[str]:
+    """**檢查一筆清除紀錄的完整性**。回傳缺口代碼清單（空＝通過）。
+
+    規則（寫死，見 7.5b）：
+    1. `search_terms` 空陣列 → `cleanup.search_terms_missing`。
+    2. `judgments` 筆數不等於 `found_count` → `cleanup.judgment_incomplete`。
+    3. `cleaned_count + kept_count` 不等於 `found_count` → `cleanup.count_mismatch`。
+    4. 判定保留的沒寫理由 → `cleanup.keep_reason_missing`。
+    5. `rule_candidate_id` 與 `rule_location` 都空 → `cleanup.rule_missing`。
+    6. `residual_count` 大於 0 → `cleanup.residual_remains`。
+    """
+    gaps: List[str] = []
+    data = record if isinstance(record, dict) else {}
+
+    terms = data.get("search_terms")
+    if not isinstance(terms, list) or not [t for t in terms if str(t).strip()]:
+        gaps.append(GAP_CLEANUP_SEARCH_TERMS_MISSING)
+
+    found = int(data.get("found_count") or 0)
+    cleaned = int(data.get("cleaned_count") or 0)
+    kept = int(data.get("kept_count") or 0)
+    judgments = data.get("judgments")
+    judgment_list = judgments if isinstance(judgments, list) else []
+    if len(judgment_list) != found:
+        gaps.append(GAP_CLEANUP_JUDGMENT_INCOMPLETE)
+    if cleaned + kept != found:
+        gaps.append(GAP_CLEANUP_COUNT_MISMATCH)
+
+    for item in judgment_list:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("verdict") or "") == "keep" and not _text(item.get("reason")):
+            gaps.append(GAP_CLEANUP_KEEP_REASON_MISSING)
+            break
+
+    if not data.get("rule_candidate_id") and not _text(data.get("rule_location")):
+        gaps.append(GAP_CLEANUP_RULE_MISSING)
+
+    if int(data.get("residual_count") or 0) > 0:
+        gaps.append(GAP_CLEANUP_RESIDUAL_REMAINS)
+    return sorted(set(gaps))
+
+
+def explain_cleanup_gaps(record: Any) -> List[Dict[str, str]]:
+    """**逐條指名**清除紀錄缺什麼、怎麼補。"""
+    details: List[Dict[str, str]] = []
+    data = record if isinstance(record, dict) else {}
+    terms = data.get("search_terms")
+    if not isinstance(terms, list) or not [t for t in terms if str(t).strip()]:
+        details.append({
+            "field": "search_terms",
+            "problem": "沒給搜尋字串——查不出同型錯誤在哪。",
+            "standard": "給你用來搜尋的字串陣列（至少一筆）。",
+            "example": '["setTimeout(0)"]',
+        })
+    found = int(data.get("found_count") or 0)
+    judgments = data.get("judgments")
+    judgment_list = judgments if isinstance(judgments, list) else []
+    if len(judgment_list) != found:
+        details.append({
+            "field": "judgments",
+            "problem": "逐處判定有 %d 筆，但搜到 %d 處——數字對不上。"
+                       % (len(judgment_list), found),
+            "standard": "搜到幾處就要逐處判定幾處，不准只給總數。",
+            "example": '[{"location": "src/a.py:10", "verdict": "clean",'
+                       ' "reason": "同一個錯誤修法"}]',
+        })
+    cleaned = int(data.get("cleaned_count") or 0)
+    kept = int(data.get("kept_count") or 0)
+    if cleaned + kept != found:
+        details.append({
+            "field": "cleaned_count",
+            "problem": "清除 %d 加保留 %d 不等於搜到 %d 處。" % (cleaned, kept, found),
+            "standard": "每一處都要有去向（清了或保留）。",
+            "example": '"cleaned_count": 8, "kept_count": 2, "found_count": 10',
+        })
+    for item in judgment_list:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("verdict") or "") == "keep" and not _text(item.get("reason")):
+            details.append({
+                "field": "judgments",
+                "problem": "這一處判定保留，但沒寫理由。",
+                "standard": "保留正當用法必須寫明為什麼正當。",
+                "example": '{"location": "src/b.py:3", "verdict": "keep",'
+                           ' "reason": "這裡是刻意延遲，不是同一個錯誤"}',
+            })
+            break
+    if not data.get("rule_candidate_id") and not _text(data.get("rule_location")):
+        details.append({
+            "field": "rule_location",
+            "problem": "沒寫永久規則。",
+            "standard": "錯誤示例刪掉之後，同型錯誤要寫不出來或一寫就被擋——"
+                        "給候選規則編號或規則寫在哪。",
+            "example": '"rule_location": "workflow.py:guard_cleanup"',
+        })
+    if int(data.get("residual_count") or 0) > 0:
+        details.append({
+            "field": "residual_count",
+            "problem": "清除後重搜還有殘留。",
+            "standard": "先清完（判定保留的不算殘留，但要在 judgments 裡標 keep）。",
+            "example": '"residual_count": 0',
+        })
+    return details
+
+
+# ------------------------------------------------------------ 10.3 規則與強制機制對照表
+#
+# **原則寫死**：每條已落地的規則必須登記它靠什麼強制執行；
+# 同型錯誤第二次出現，結案必須附強制升級，不准再寫一條文件了事
+# （2026-12-31 完整規劃 10.3a）。
+#
+# **三張表的分工寫死**：候選還沒落地查 `rule_candidates`，
+# 靜態檢查本體查 `lint_rules`，規則靠什麼強制、豁免到何時、該不該退場查本表。
+
+#: **強度級別**（10.3a 寫死，不另造詞彙）：文件 < 測試 < 型別或靜態檢查 < 架構。
+RULE_STRENGTH_LEVELS = ("doc", "test", "type_lint", "architecture")
+
+#: **強度順序**（數字大＝更強）。升級必須**比現有最高強度更強**。
+RULE_STRENGTH_RANK = {"doc": 0, "test": 1, "type_lint": 2, "architecture": 3}
+
+#: **強制方式**（10.3a 寫死）：架構／守衛／靜態檢查／測試／文件。
+RULE_ENFORCER_KINDS = ("architecture", "guard", "lint", "test", "doc")
+
+#: **總帳的列狀態**（10.3a 寫死）：生效／豁免中／已退場。
+RULE_STATUS_ACTIVE = "active"
+RULE_STATUS_WAIVED = "waived"
+RULE_STATUS_RETIRED = "retired"
+RULE_STATUSES = (RULE_STATUS_ACTIVE, RULE_STATUS_WAIVED, RULE_STATUS_RETIRED)
+
+#: **第二次出現的門檻**（10.3b 寫死：2）。
+RULE_SECOND_OCCURRENCE_THRESHOLD = 2
+
+#: **升級交件的欄位**（10.3b 交件契約寫死）。
+RULE_UPGRADE_FIELDS = ("error_class", "rule_text", "strength_level",
+                       "enforcer_kind", "enforcer_ref")
+
+
+def _is_gap_code_shape(error_class: Any) -> bool:
+    """**形狀判定**：含小數點＝缺口代碼；否則＝錯誤型態原文。
+
+    兩邊**分開算、不相加**（10.3b 寫死）——要歸一就在交件時填**逐字相同**的型態原文。
+    """
+    return "." in str(error_class or "")
+
+
+def _work_is_closed(conn: sqlite3.Connection, work_id: str) -> bool:
+    """這張單**結案了**沒有。"""
+    row = conn.execute("SELECT state FROM works WHERE id = ?", (work_id,)).fetchone()
+    return row is not None and str(row["state"] or "") == CLOSED
+
+
+def count_error_class(conn: sqlite3.Connection, error_class: Any,
+                       work_id: str = "") -> int:
+    """**同型錯誤出現過幾次**（10.3b 的計數函式——兩邊分開算）。
+
+    - **缺口代碼形狀**（含小數點）：`rejection_log` 中出現該代碼的退件筆數。
+    - **型態原文形狀**：`error_cleanups` 中 `pattern` **逐字相同**的清除紀錄筆數。
+
+    **只算已結案的紀錄 ＋ 本單**（`work_id`）：未結案工單的宣稱不算數——
+    防灌水觸發，也防躲觸發（10.3b 寫死）。
+    """
+    text = str(error_class or "")
+    if not text:
+        return 0
+    if _is_gap_code_shape(text):
+        return _count_gap_code(conn, text, work_id)
+    return _count_pattern(conn, text, work_id)
+
+
+def _count_gap_code(conn: sqlite3.Connection, code: str, work_id: str) -> int:
+    """缺口代碼形狀的計數：`rejection_log` 中帶這個代碼的退件筆數。"""
+    total = 0
+    rows = conn.execute(
+        "SELECT target_kind, target_id, gaps FROM rejection_log").fetchall()
+    for row in rows:
+        try:
+            gaps = json.loads(row["gaps"] or "[]")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(gaps, list) or code not in gaps:
+            continue
+        target = str(row["target_id"] or "")
+        if work_id and target == work_id:
+            total += 1
+        elif str(row["target_kind"] or "") == "work" and target and _work_is_closed(conn, target):
+            total += 1
+        elif str(row["target_kind"] or "") != "work":
+            total += 1
+    return total
+
+
+def _count_pattern(conn: sqlite3.Connection, pattern: str, work_id: str) -> int:
+    """型態原文形狀的計數：`error_cleanups` 中 `pattern` 逐字相同的筆數。"""
+    total = 0
+    rows = conn.execute(
+        "SELECT work_id FROM error_cleanups WHERE pattern = ?", (pattern,)).fetchall()
+    for row in rows:
+        target = str(row["work_id"] or "")
+        if work_id and target == work_id:
+            total += 1
+        elif target and _work_is_closed(conn, target):
+            total += 1
+    return total
+
+
+def rule_rows(conn: sqlite3.Connection, error_class: str = "",
+              statuses: Iterable[str] = ()) -> List[Dict[str, Any]]:
+    """**總帳的列**（照錯誤類別／狀態篩）。"""
+    sql = "SELECT * FROM rule_enforcement"
+    clauses: List[str] = []
+    args: List[Any] = []
+    if error_class:
+        clauses.append("error_class = ?")
+        args.append(error_class)
+    if statuses:
+        clauses.append("status IN (%s)" % ",".join("?" for _ in statuses))
+        args.extend(list(statuses))
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY id"
+    return [dict(row) for row in conn.execute(sql, tuple(args)).fetchall()]
+
+
+def strongest_rule(conn: sqlite3.Connection, error_class: str,
+                    statuses: Iterable[str] = (RULE_STATUS_ACTIVE,
+                                               RULE_STATUS_WAIVED)) -> Dict[str, Any]:
+    """同錯誤類別、有效狀態的列裡**強度最高**的那一列。
+
+    **退場的列不算數**（10.3c：退場後同類別再犯，不准拿已退場列充升級）。
+    """
+    best: Dict[str, Any] = {}
+    best_rank = -1
+    for row in rule_rows(conn, error_class, statuses):
+        rank = RULE_STRENGTH_RANK.get(str(row.get("strength_level") or ""), -1)
+        if rank > best_rank:
+            best = row
+            best_rank = rank
+    return best
+
+
+def check_rule_row(row: Any) -> List[str]:
+    """**建列／改狀態的形狀檢查**（只看形狀，不看內容好壞）。
+
+    - `ratchet` 為 1 但 `baseline_count` 空 → `rule.ratchet_baseline_missing`。
+    - 狀態為豁免：缺到期日 → `rule.waiver_no_expiry`；缺批准人 → `rule.waiver_no_approver`。
+    - 狀態為退場：缺理由 → `rule.retire_reason_missing`；缺批准人 → `rule.retire_no_approver`。
+    """
+    gaps: List[str] = []
+    data = row if isinstance(row, dict) else {}
+    if int(data.get("ratchet") or 0) and data.get("baseline_count") is None:
+        gaps.append(GAP_RULE_RATCHET_BASELINE_MISSING)
+    status = str(data.get("status") or RULE_STATUS_ACTIVE)
+    if status == RULE_STATUS_WAIVED:
+        if not str(data.get("waiver_expires_at") or "").strip():
+            gaps.append(GAP_RULE_WAIVER_NO_EXPIRY)
+        if not str(data.get("approved_by") or "").strip():
+            gaps.append(GAP_RULE_WAIVER_NO_APPROVER)
+    if status == RULE_STATUS_RETIRED:
+        if not str(data.get("retire_reason") or "").strip():
+            gaps.append(GAP_RULE_RETIRE_REASON_MISSING)
+        if not str(data.get("approved_by") or "").strip():
+            gaps.append(GAP_RULE_RETIRE_NO_APPROVER)
+    return sorted(set(gaps))
+
+
+def explain_rule_gaps(row: Any, gaps: Iterable[str]) -> List[Dict[str, str]]:
+    """**逐條指名**總帳的列缺什麼、怎麼補。"""
+    data = row if isinstance(row, dict) else {}
+    details: List[Dict[str, str]] = []
+    for gap in gaps:
+        if gap == GAP_RULE_RATCHET_BASELINE_MISSING:
+            details.append({
+                "field": "baseline_count",
+                "problem": "棘輪模式開著，但沒給基準數。",
+                "standard": "棘輪只擋新增違規——沒有基準就沒有「有沒有新增」可比。",
+                "example": '"ratchet": 1, "baseline_count": 12',
+            })
+        elif gap == GAP_RULE_WAIVER_NO_EXPIRY:
+            details.append({
+                "field": "waiver_expires_at",
+                "problem": "豁免沒給到期日。",
+                "standard": "豁免必須有期限——無限期豁免等於刪規則。",
+                "example": '"waiver_expires_at": "2026-12-31"',
+            })
+        elif gap == GAP_RULE_WAIVER_NO_APPROVER:
+            details.append({
+                "field": "approved_by",
+                "problem": "豁免沒給批准人。",
+                "standard": "豁免要有人批准；代理不准批准自己的豁免。",
+                "example": '"approved_by": "維護者名字"',
+            })
+        elif gap == GAP_RULE_RETIRE_REASON_MISSING:
+            details.append({
+                "field": "retire_reason",
+                "problem": "退場沒給理由。",
+                "standard": "寫明錯誤為什麼不可能了（改了什麼入口或介面）。",
+                "example": '"retire_reason": "出錯入口已從 API 拿掉"',
+            })
+        elif gap == GAP_RULE_RETIRE_NO_APPROVER:
+            details.append({
+                "field": "approved_by",
+                "problem": "退場沒給批准人。",
+                "standard": "退場要有人批准；代理不准批准自己的退場。",
+                "example": '"approved_by": "維護者名字"',
+            })
+        else:
+            details.append({
+                "field": str(data.get("error_class") or ""),
+                "problem": workflow_gap_hint(gap),
+                "standard": "照缺口代碼的說明補齊。",
+                "example": "",
+            })
+    return details
+
+
+def workflow_gap_hint(gap: str) -> str:
+    """缺口代碼的人可讀說明（`GAP_HINTS` 的同一份）。"""
+    return GAP_HINTS.get(gap, gap)
+
+
+def rule_violations(conn: sqlite3.Connection, error_class: Any) -> int:
+    """這條規則**現在還在的違規數**（棘輪比對用）。
+
+    - 型態原文形狀：帶這個型態、**還有殘留**（`residual_count > 0`）的清除紀錄筆數
+      ——清完就歸零；**本專案的結案總清做過** → 全部算 0（存量清完了）。
+    - 缺口代碼形狀：這條缺口代碼被退件、而那張單**還沒結案**的筆數。
+
+    **基準數只能下降**——它記的是「目前存量」（10.3c）。
+    """
+    text = str(error_class or "")
+    if not text:
+        return 0
+    if _is_gap_code_shape(text):
+        total = 0
+        rows = conn.execute(
+            "SELECT target_kind, target_id, gaps FROM rejection_log").fetchall()
+        for row in rows:
+            try:
+                gaps = json.loads(row["gaps"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(gaps, list) or text not in gaps:
+                continue
+            target = str(row["target_id"] or "")
+            if str(row["target_kind"] or "") == "work" and target and _work_is_closed(conn, target):
+                continue
+            total += 1
+        return total
+    if _cleanup_done(conn):
+        return 0
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM error_cleanups WHERE pattern = ?"
+        " AND residual_count > 0", (text,)).fetchone()
+    return int(row["n"] or 0)
+
+
+def _cleanup_done(conn: sqlite3.Connection) -> bool:
+    """**本專案的結案總清做過了**（7.5c 的完成標記）。"""
+    code = store.get_setting(conn, "project_code", "")
+    if not code:
+        return False
+    return bool(store.get_setting(conn, "error_cleanup_done:%s" % code, ""))
+
+
+def check_ratchet(conn: sqlite3.Connection, row: Any,
+                  violations: Optional[int] = None) -> Dict[str, Any]:
+    """**棘輪檢查**：違規數大於基準 → 擋（新增了違規）。
+
+    等於或小於基準 → 放行（棘輪不要求一次清完存量，只擋新增的）。
+
+    **這是「規則自己的檢查處」**（靜態檢查或守衛的掃描處）用的判定——
+    結案守衛不擋它：擋住 → 不結案 → 違規沒清完 → 基準永遠降不下來（死結）。
+    """
+    data = row if isinstance(row, dict) else {}
+    if not int(data.get("ratchet") or 0):
+        return {"ok": True, "violations": 0, "baseline": data.get("baseline_count"),
+                "reason": ""}
+    baseline = data.get("baseline_count")
+    if baseline is None:
+        return {"ok": False, "violations": 0, "baseline": None,
+                "reason": "棘輪規則缺基準數（baseline_count）"}
+    current = rule_violations(conn, data.get("error_class")) if violations is None else int(violations)
+    if current > int(baseline):
+        return {"ok": False, "violations": current, "baseline": int(baseline),
+                "reason": "違規數 %d 超過基準 %d（新增了違規）" % (current, int(baseline))}
+    return {"ok": True, "violations": current, "baseline": int(baseline), "reason": ""}
+
+
+def rule_status_warnings(conn: sqlite3.Connection, today: str = "") -> Dict[str, Any]:
+    """**狀態警告**（10.3c）：豁免到期 ＋ 退場兩表不一致。
+
+    **引擎不自動改狀態**——到期後是續豁免、恢復生效還是退場，由人決定。
+    警告不清除直到人用指令改狀態（防豁免到期沒人理）。
+    """
+    day = today or time.strftime("%Y-%m-%d")
+    expired: List[Dict[str, Any]] = []
+    for row in conn.execute(
+            "SELECT id, rule_text, error_class, waiver_expires_at, approved_by"
+            " FROM rule_enforcement WHERE status = ? ORDER BY id",
+            (RULE_STATUS_WAIVED,)).fetchall():
+        expires = str(row["waiver_expires_at"] or "")
+        if not expires:
+            continue
+        if expires[:10] < day[:10]:
+            expired.append({
+                "id": int(row["id"]),
+                "rule_text": row["rule_text"] or "",
+                "error_class": row["error_class"] or "",
+                "waiver_expires_at": expires,
+                "approved_by": row["approved_by"] or "",
+            })
+    mismatch: List[Dict[str, Any]] = []
+    ratchet_overrun: List[Dict[str, Any]] = []
+    for row in conn.execute(
+            "SELECT id, rule_text, error_class, enforcer_kind, enforcer_ref,"
+            " ratchet, baseline_count, status FROM rule_enforcement"
+            " WHERE status = 'active' ORDER BY id").fetchall():
+        # **棘輪超出基準**（新增了違規）——人看得見，才有人去清。
+        if not int(row["ratchet"] or 0):
+            continue
+        verdict = check_ratchet(conn, dict(row))
+        if verdict.get("ok"):
+            continue
+        ratchet_overrun.append({
+            "id": int(row["id"]),
+            "rule_text": row["rule_text"] or "",
+            "error_class": row["error_class"] or "",
+            "violations": verdict.get("violations"),
+            "baseline_count": row["baseline_count"],
+            "reason": verdict.get("reason") or "",
+        })
+    for row in conn.execute(
+            "SELECT id, rule_text, error_class, enforcer_ref, status"
+            " FROM rule_enforcement WHERE enforcer_kind = 'lint' ORDER BY id").fetchall():
+        code = str(row["enforcer_ref"] or "")
+        if not code:
+            continue
+        try:
+            lint = conn.execute(
+                "SELECT id, status FROM lint_rules WHERE rule_code = ?",
+                (code,)).fetchone()
+        except sqlite3.DatabaseError:
+            # **`lint_rules` 表還沒建**（9.x 未落地）→ 沒有可比對的另一邊。
+            break
+        if lint is None:
+            continue
+        lint_status = str(lint["status"] or "")
+        if lint_status != str(row["status"] or ""):
+            mismatch.append({
+                "id": int(row["id"]),
+                "rule_text": row["rule_text"] or "",
+                "error_class": row["error_class"] or "",
+                "enforcer_ref": code,
+                "rule_status": str(row["status"] or ""),
+                "lint_status": lint_status,
+            })
+    try:
+        retired_lint = conn.execute(
+            "SELECT id, rule_code, status FROM lint_rules WHERE status <> 'active'"
+            " ORDER BY id").fetchall()
+    except sqlite3.DatabaseError:
+        retired_lint = []
+    for row in retired_lint:
+        code = str(row["rule_code"] or "")
+        mirror = conn.execute(
+            "SELECT id, status FROM rule_enforcement WHERE enforcer_kind = 'lint'"
+            " AND enforcer_ref = ?", (code,)).fetchone()
+        if mirror is not None and str(mirror["status"] or "") != str(row["status"] or ""):
+            mismatch.append({
+                "id": int(mirror["id"]),
+                "rule_text": "",
+                "error_class": "",
+                "enforcer_ref": code,
+                "rule_status": str(mirror["status"] or ""),
+                "lint_status": str(row["status"] or ""),
+            })
+    return {"expired_waivers": expired, "retire_mismatch": mismatch,
+            "ratchet_overrun": ratchet_overrun}
+
+
+def _upgrade_objects(payload: Any) -> List[Dict[str, Any]]:
+    """交件裡的 `enforcement_upgrade`（契約形狀是物件；多型態時可給清單）。"""
+    data = payload if isinstance(payload, dict) else {}
+    raw = data.get("enforcement_upgrade")
+    if isinstance(raw, dict):
+        return [raw] if raw else []
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    return []
+
+
+def _upgrade_field_problems(upgrade: Dict[str, Any],
+                            existing_strength: str) -> List[str]:
+    """升級物件的**形狀**問題：缺欄位／強度不合法／還是文件級／沒比現有最高強一級。"""
+    problems: List[str] = []
+    problems.extend("缺 `%s`" % field for field in RULE_UPGRADE_FIELDS
+                    if not str(upgrade.get(field) or "").strip())
+    strength = str(upgrade.get("strength_level") or "")
+    if strength and strength not in RULE_STRENGTH_LEVELS:
+        problems.append("強度等級 `%s` 不合法" % strength)
+    kind = str(upgrade.get("enforcer_kind") or "")
+    if kind and kind not in RULE_ENFORCER_KINDS:
+        problems.append("強制方式 `%s` 不合法" % kind)
+    if strength == "doc":
+        problems.append("強度還是文件級")
+    elif strength in RULE_STRENGTH_RANK:
+        if RULE_STRENGTH_RANK[strength] <= RULE_STRENGTH_RANK.get(existing_strength, 0):
+            problems.append(
+                "強度沒比現有最高強度（%s）強一級"
+                % (existing_strength or "沒有生效列（視為文件級）"))
+    return problems
+
+
+def enforcement_upgrade_problem(conn: sqlite3.Connection, work: Dict[str, Any],
+                                payload: Any, patterns: Iterable[str]
+                                ) -> Tuple[List[str], List[Dict[str, str]], List[Dict[str, Any]]]:
+    """**第二次出現必須附強制升級**（10.3b）。
+
+    回傳 `(缺口代碼, 逐條解說, 通過的升級物件)`。
+
+    觸發寫死：同型錯誤**計數（含本單這次）至少 2**，而且現有最高強度**還不是架構級**
+    → 結案交件必須附強制升級；現有已是架構級 → 免附（引擎查證屬實才放行）。
+    """
+    gaps: List[str] = []
+    details: List[Dict[str, str]] = []
+    accepted: List[Dict[str, Any]] = []
+    data = payload if isinstance(payload, dict) else {}
+    upgrades = _upgrade_objects(data)
+    work_id = str(work.get("id") or "")
+    claimed_max = bool(data.get("enforcement_max_reached"))
+
+    for pattern in patterns:
+        count = count_error_class(conn, pattern, work_id)
+        if count < RULE_SECOND_OCCURRENCE_THRESHOLD:
+            continue
+        existing = strongest_rule(conn, pattern)
+        existing_strength = str(existing.get("strength_level") or "") if existing else ""
+        if existing_strength == "architecture":
+            # **已達最強 → 免附**（引擎查證屬實才放行：查的就是這張總帳）。
+            continue
+        mine = [item for item in upgrades
+                if str(item.get("error_class") or "") == pattern]
+        if not mine:
+            gaps.append(GAP_RULE_SECOND_OCCURRENCE_NO_UPGRADE)
+            if claimed_max:
+                details.append({
+                    "field": "enforcement_max_reached",
+                    "problem": "你說『已達最強』，但總帳裡同型錯誤最高只到「%s」。"
+                               % (existing_strength or "沒有生效列"),
+                    "standard": "免附只限總帳裡最高強度**真的是架構級**；"
+                                "查 `rule_enforcement` 確認後再宣稱。",
+                    "example": '"enforcement_max_reached": false ＋ 附真正的升級',
+                })
+            else:
+                details.append({
+                    "field": "enforcement_upgrade",
+                    "problem": "同型錯誤**第 %d 次出現**了；現在靠「%s」強制，"
+                               "這次必須往上爬一級並附機制位置。"
+                               % (count, existing_strength or "沒有生效列（文件級）"),
+                    "standard": "附 `enforcement_upgrade`（規則一句話、強度等級、"
+                                "強制方式、機制位置）；強度順序：文件 < 測試 < "
+                                "型別或靜態檢查 < 架構。",
+                    "example": '"enforcement_upgrade": {"error_class": "%s",'
+                               ' "rule_text": "…", "strength_level": "test",'
+                               ' "enforcer_kind": "test", "enforcer_ref": "tests/x.py:test_y"}'
+                               % pattern,
+                })
+            continue
+        for upgrade in mine:
+            problems = _upgrade_field_problems(upgrade, existing_strength)
+            if problems:
+                gaps.append(GAP_RULE_ENFORCEMENT_MISSING)
+                details.append({
+                    "field": "enforcement_upgrade",
+                    "problem": "附了強制升級但%s。" % "、".join(problems),
+                    "standard": "升級要五欄齊全、強度在測試級以上、"
+                                "而且比現有最高強度更強一級。",
+                    "example": '"enforcement_upgrade": {"error_class": "%s",'
+                               ' "rule_text": "…", "strength_level": "type_lint",'
+                               ' "enforcer_kind": "lint", "enforcer_ref": "LNT-001"}'
+                               % pattern,
+                })
+            else:
+                accepted.append(upgrade)
+    return sorted(set(gaps)), details, accepted
+
+
+def explain_rule_enforcement(conn: sqlite3.Connection, work: Dict[str, Any],
+                             payload: Any) -> List[Dict[str, str]]:
+    """退件時**逐條指名**：同型錯誤第幾次出現、現有強制方式是什麼、缺哪一欄。"""
+    data = payload if isinstance(payload, dict) else {}
+    if str(work.get("work_kind") or "") != WORK_KIND_BUGFIX:
+        return []
+    patterns = _work_error_patterns(conn, str(work.get("id") or ""))
+    gaps, details, _ = enforcement_upgrade_problem(conn, work, data, patterns)
+    return details
+
+
+def _work_error_patterns(conn: sqlite3.Connection, work_id: str) -> List[str]:
+    """這張單的清除紀錄裡有哪幾種錯誤型態（逐字沿用的 `pattern`）。"""
+    if not work_id:
+        return []
+    rows = conn.execute(
+        "SELECT DISTINCT pattern FROM error_cleanups WHERE work_id = ? ORDER BY pattern",
+        (work_id,)).fetchall()
+    return [str(row["pattern"] or "") for row in rows if str(row["pattern"] or "")]
+
+
 #: 回執／context 核對缺口代碼。與 `receipts` 模組的理由代碼**同字串**——
 #: 退回時 `GAP_HINTS` 靠這些代碼把「缺哪一項證據、怎麼補齊」講給角色聽。
 GAP_RECEIPT_UNVERIFIED = "receipt.unverified"
@@ -663,8 +1309,95 @@ GAP_RECEIPT_QUERY_FAILED = "receipt.query_failed"
 GAP_RECEIPT_MESSAGE_FALLBACK = "receipt.message_fallback"
 GAP_RECEIPT_MESSAGE_REUSED = "receipt.message_reused"
 GAP_RECEIPT_MESSAGE_ID_MISSING = "receipt.message_id_missing"
-GAP_CONTEXT_QUERY_FAILED = "context.query_failed"
 GAP_WORK_SUPERSEDED = "work.superseded"
+
+# --- 第一期新增的缺口代碼（2026-12-31 完整規劃）---
+
+#: **6.3a**：建議沒有引用證據編號，或引用了不存在的編號。
+GAP_POST_CLOSE_EVIDENCE_REF_MISSING = "post_close.evidence_ref_missing"
+#: **7.3b**：某類沒有建議，也沒有宣告「使用者明確不要」。
+GAP_POST_CLOSE_DECLINED_UNDECLARED = "post_close.declined_undeclared"
+#: **7.5a**：工單種類填了 feature／bugfix／refactor 以外的值。
+GAP_WORK_KIND_INVALID = "work.kind_invalid"
+#: **7.5b**：修錯誤工單結案前沒有交清除紀錄。
+GAP_CLEANUP_MISSING = "cleanup.missing"
+#: **7.5b**：清除紀錄沒給搜尋字串。
+GAP_CLEANUP_SEARCH_TERMS_MISSING = "cleanup.search_terms_missing"
+#: **7.5b**：逐處判定筆數不等於搜到處數。
+GAP_CLEANUP_JUDGMENT_INCOMPLETE = "cleanup.judgment_incomplete"
+#: **7.5b**：清除數加保留數不等於搜到處數。
+GAP_CLEANUP_COUNT_MISMATCH = "cleanup.count_mismatch"
+#: **7.5b**：保留正當用法沒寫理由。
+GAP_CLEANUP_KEEP_REASON_MISSING = "cleanup.keep_reason_missing"
+#: **7.5b**：沒寫永久規則就想結案。
+GAP_CLEANUP_RULE_MISSING = "cleanup.rule_missing"
+#: **7.5b**：清除後重搜仍有殘留。
+GAP_CLEANUP_RESIDUAL_REMAINS = "cleanup.residual_remains"
+#: **7.5c**：結案總清漏了某一種錯誤型態。
+GAP_CLEANUP_PATTERN_UNACCOUNTED = "cleanup.pattern_unaccounted"
+#: **4.3a**：純取消沒給理由。
+GAP_WORK_CANCEL_REASON_MISSING = "work.cancel_reason_missing"
+#: **4.4a**：契約依賴的下游工單沒有被明示承認。
+GAP_WORK_CONTRACT_DEPENDENT_UNACKED = "work.contract_dependent_unacked"
+#: **4.4b**：層歸屬沒有新的接手者。
+GAP_WORK_LAYER_OWNER_MISSING = "work.layer_owner_missing"
+#: **4.5a**：要改的欄位不在允許清單裡。
+GAP_WORK_UPDATE_FIELD_FORBIDDEN = "work.update_field_forbidden"
+#: **4.5a**：不是待辦工單就想原地改。
+GAP_WORK_UPDATE_NOT_BACKLOG = "work.update_not_backlog"
+#: **4.5a**：原地改沒給理由。
+GAP_WORK_UPDATE_REASON_MISSING = "work.update_reason_missing"
+#: **9.3**：施工交件沒填靜態檢查結果。
+GAP_LINT_RESULT_MISSING = "lint.result_missing"
+#: **9.3**：靜態檢查還有違規就交件。
+GAP_LINT_VIOLATIONS_REMAIN = "lint.violations_remain"
+#: **9.3**：驗收重跑的結果與交件宣稱不符。
+GAP_LINT_RESULT_MISMATCH = "lint.result_mismatch"
+#: **9.3**：豁免註解沒附理由。
+GAP_LINT_WAIVER_NO_REASON = "lint.waiver_no_reason"
+#: **10.1b**：高風險工單缺承重事實。
+GAP_WORK_LOAD_BEARING_FACT_MISSING = "work.load_bearing_fact_missing"
+#: **10.1b**：高風險工單的證明等級低於三級又沒標未證明。
+GAP_WORK_PROOF_LEVEL_LOW = "work.proof_level_low"
+#: **10.1b**：證明等級與附的依據對不上。
+GAP_WORK_PROOF_EVIDENCE_MISSING = "work.proof_evidence_missing"
+#: **10.1b**：證明等級不合法（代理不准填五級）。
+GAP_WORK_PROOF_LEVEL_INVALID = "work.proof_level_invalid"
+#: **10.3b**：第二次出現的同型錯誤沒附強制升級。
+GAP_RULE_SECOND_OCCURRENCE_NO_UPGRADE = "rule.second_occurrence_no_upgrade"
+#: **10.3b**：附了升級但欄位缺、強度不足。
+GAP_RULE_ENFORCEMENT_MISSING = "rule.enforcement_missing"
+#: **10.3c**：豁免沒到期日。
+GAP_RULE_WAIVER_NO_EXPIRY = "rule.waiver_no_expiry"
+#: **10.3c**：豁免沒批准人。
+GAP_RULE_WAIVER_NO_APPROVER = "rule.waiver_no_approver"
+#: **10.3c**：退場沒理由。
+GAP_RULE_RETIRE_REASON_MISSING = "rule.retire_reason_missing"
+#: **10.3c**：退場沒批准人。
+GAP_RULE_RETIRE_NO_APPROVER = "rule.retire_no_approver"
+#: **10.3c**：棘輪基準被調高。
+GAP_RULE_RATCHET_BASELINE_RAISE = "rule.ratchet_baseline_raise"
+#: **10.3c**：棘輪列缺基準數。
+GAP_RULE_RATCHET_BASELINE_MISSING = "rule.ratchet_baseline_missing"
+#: **10.5d**：引用的驗證檢查不存在、已過期或沒通過。
+GAP_VERIFICATION_STALE_CITED = "verification.stale_cited"
+#: **10.5d**：改了涵蓋檔案卻沒引用任何檢查。
+GAP_VERIFICATION_REF_MISSING = "verification.ref_missing"
+#: **10.5d**：引用了還沒證明「能抓到壞程式」的檢查。
+GAP_VERIFICATION_CAN_FAIL_MISSING = "verification.can_fail_missing"
+#: **10.5d**：要改弱性質文字但沒附理由或人批准。
+GAP_VERIFICATION_PROPERTY_WEAKENED = "verification.property_weakened"
+#: **10.5a**：驗證檢查的涵蓋範圍超出白名單。
+GAP_VERIFICATION_SCOPE_EXCEEDED = "verification.scope_exceeded"
+#: **10.6b**：紀錄的證據指標解不開。
+GAP_LOG_EVIDENCE_UNRESOLVABLE = "log.evidence_unresolvable"
+#: **10.6b**：取代指向不存在的列、跨輪的列或起始標記列。
+GAP_LOG_SUPERSEDE_UNKNOWN = "log.supersede_unknown"
+#: **10.6c**：結案對帳漏了清單裡的項目。
+GAP_LOG_RECONCILIATION_INCOMPLETE = "log.reconciliation_incomplete"
+#: **10.6d**：結案前沒有跨模型審查列（或最新一列不是通過）。
+GAP_LOG_REVIEW_MISSING = "log.review_missing"
+
 
 
 #: 缺口代碼 → **人／角色看得懂的說明**（含缺哪個欄位與可行下一步）。
@@ -848,6 +1581,161 @@ GAP_HINTS: Dict[str, str] = {
     GAP_RECEIPT_MESSAGE_ID_MISSING: (
         "交件沒帶 message_id，回執無從核對。重交時一定要帶**新的** message_id。"
     ),
+
+    # --- 第一期新增缺口代碼的說明（2026-12-31 完整規劃）---
+
+    GAP_POST_CLOSE_EVIDENCE_REF_MISSING: (
+        "這條建議**沒有引用證據編號**，或引用了本輪證據包裡不存在的編號。"
+        "每條建議都要帶 `evidence_refs` 陣列（至少一筆，例如 [\"E1\"]），"
+        "編號要對得上提示詞裡的證據表。"
+        "如果這條是使用者直接提出、沒有對應證據，`evidence_refs` 填 [\"user\"]，"
+        "並且 `user_words` 要有使用者的原話。"),
+    GAP_POST_CLOSE_DECLINED_UNDECLARED: (
+        "某一類建議你沒有交，但**也沒宣告使用者說不要**——"
+        "分得出「使用者明確不要」與「你沒問」。"
+        "交 `declined` 陣列，元素只能是 mcp_improvements／skill_improvements／new_skill，"
+        "把使用者說不要的那一類列進去。三類全不要就三類全列。"),
+    GAP_WORK_KIND_INVALID: (
+        "工單種類只能是 feature（新功能）／bugfix（修錯誤）／refactor（重構）之一。"
+        "修錯誤的單要宣告 bugfix——結案前必須先清除錯誤示例並寫永久規則。"),
+    GAP_CLEANUP_MISSING: (
+        "這是**修錯誤的工單**，結案前必須先交清除紀錄"
+        "（`fbflow_error_cleanup_report`）：全庫搜尋同型錯誤、逐處判定清或留、"
+        "清除錯誤示例與為錯誤辯護的註解、寫成永久規則。"
+        "順序不可換：**先寫規則、再刪示例**。"),
+    GAP_CLEANUP_SEARCH_TERMS_MISSING: (
+        "清除紀錄的 `search_terms` 是空陣列——沒有搜尋字串就查不出同型錯誤在哪。"
+        "給出你用來搜尋的字串陣列（至少一筆）。"),
+    GAP_CLEANUP_JUDGMENT_INCOMPLETE: (
+        "`judgments` 的筆數不等於 `found_count`——搜到幾處就要逐處判定幾處，"
+        "不准只給總數。每一筆是 {location, verdict, reason}。"),
+    GAP_CLEANUP_COUNT_MISMATCH: (
+        "`cleaned_count` 加 `kept_count` 不等於 `found_count`——"
+        "搜到的每一處都要有去向（清了或保留）。"),
+    GAP_CLEANUP_KEEP_REASON_MISSING: (
+        "判定為保留（`verdict: keep`）的那一處**沒寫理由**——"
+        "保留正當用法必須寫明為什麼正當，否則事後查不出來。"),
+    GAP_CLEANUP_RULE_MISSING: (
+        "沒寫永久規則就想結案——錯誤示例刪掉之後，同型錯誤要寫不出來或一寫就被擋。"
+        "給 `rule_candidate_id`（候選規則編號）或 `rule_location`"
+        "（規則寫在哪：守衛代碼／靜態檢查規則名／測試檔名），兩者至少一項。"),
+    GAP_CLEANUP_RESIDUAL_REMAINS: (
+        "`residual_count` 大於 0——清除後**重搜**還有殘留，先清完。"
+        "（判定保留的不算殘留，但必須已經在 `judgments` 裡標成 keep。）"),
+    GAP_CLEANUP_PATTERN_UNACCOUNTED: (
+        "本輪某一種錯誤型態沒有清除紀錄——結案總清要涵蓋本輪全部修錯誤工單的型態。"
+        "漏了哪一種，補上那一型的清除紀錄再交。"),
+    GAP_WORK_CANCEL_REASON_MISSING: (
+        "純取消（沒有取代者）**必須給理由**——"
+        "取消取代者的理由欄位是空的，寫清楚為什麼不需要這張單。"),
+    GAP_WORK_CONTRACT_DEPENDENT_UNACKED: (
+        "有下游工單的**契約依賴**指向這一張——取代表不硬擋（契約先行是合法用法），"
+        "但必須明示承認：在 `contract_dependents_ack` 陣列裡逐一列出那些下游編號，"
+        "並附處理說明。"),
+    GAP_WORK_LAYER_OWNER_MISSING: (
+        "有工單的**層歸屬**指向這一張——取代或取消之後那個驗證層沒人負責。"
+        "要嘛取代者之中有一張宣告了同一層，要嘛用 `layer_reassign` 指定新的歸屬工單"
+        "（那張單必須存在、未結案、宣告了該層）。"),
+    GAP_WORK_UPDATE_FIELD_FORBIDDEN: (
+        "待辦工單原地修改**只准改四個欄位**：title、content、expected_outputs、"
+        "validation_layers。其他欄位不准從這條路改。"),
+    GAP_WORK_UPDATE_NOT_BACKLOG: (
+        "原地修改只准用在**待辦**工單上（還沒派工、沒交件、沒證據）。"
+        "這一張已經派工或已經走過流程——請改用取代或新開工單。"),
+    GAP_WORK_UPDATE_REASON_MISSING: (
+        "原地修改**必須給理由**——改的是別人寫的東西，事後查得到為什麼改。"),
+    GAP_LINT_RESULT_MISSING: (
+        "施工交件要附**靜態檢查結果**（`lint_result`：跑了什麼指令、違規幾筆）。"
+        "沒填這欄＝沒跑過，引擎不放行。"),
+    GAP_LINT_VIOLATIONS_REMAIN: (
+        "靜態檢查還有違規就交件——先把違規清掉。"
+        "真的該豁免就用該工具的豁免註解格式，並**附理由**（不准為了過關亂豁免）。"),
+    GAP_LINT_RESULT_MISMATCH: (
+        "驗收時重跑靜態檢查的結果**跟交件宣稱的不符**——"
+        "交件說零違規、重跑卻有（或反過來）。以重跑為準，把實情寫進驗收交件。"),
+    GAP_LINT_WAIVER_NO_REASON: (
+        "豁免註解**沒附理由**——豁免必須寫明為什麼這裡可以不管，"
+        "格式是該工具的豁免寫法加 `# 理由：……`。"),
+    GAP_WORK_LOAD_BEARING_FACT_MISSING: (
+        "這張工單被判為**高風險**（跨模組／改狀態機／改資料結構／對外介面），"
+        "結案前必須先寫一句**承重事實**："
+        "「這句話如果是錯的，整張單的成果就垮掉」——"
+        "例如「舊資料的欄位永遠非空」。寫不出來代表還沒想清楚這張單壓在哪。"),
+    GAP_WORK_PROOF_LEVEL_LOW: (
+        "高風險工單的證明等級**低於三級**，又沒標未證明。兩條路選一條："
+        "把證明做到三級（附實際跑過的測試指令與結果），"
+        "或明說未證明（`unproven: true` 加 `unproven_reason` 寫為什麼現在證明不了、"
+        "等什麼條件才能證明）——不准用一、二級蒙混結案。"),
+    GAP_WORK_PROOF_EVIDENCE_MISSING: (
+        "證明等級與附的依據**對不上**："
+        "二級至少要一筆檔案行號或產物路徑，三級至少要一筆測試紀錄，"
+        "四級至少要一筆指向實跑產物的依據。請補對應種類的 `proof_evidence`。"),
+    GAP_WORK_PROOF_LEVEL_INVALID: (
+        "證明等級不合法：只能是 1 到 4。"
+        "**五級（人類確認）只能由人標記**，代理交件填五級一律退回。"),
+    GAP_RULE_SECOND_OCCURRENCE_NO_UPGRADE: (
+        "同型錯誤**第 N 次出現**了——第一次的時候只是寫條規則（文件級），"
+        "這次必須往上爬一級：附 `enforcement_upgrade`（規則一句話、強度等級、"
+        "強制方式、機制位置）。強度順序：文件 < 測試 < 型別或靜態檢查 < 架構。"),
+    GAP_RULE_ENFORCEMENT_MISSING: (
+        "附了強制升級但**欄位缺、強度還是文件級、或強度沒比現有最高強度高一級**。"
+        "文件級不算升級——第二次出現還寫文件，就是文件級失效。"),
+    GAP_RULE_WAIVER_NO_EXPIRY: (
+        "豁免**必須有到期日**——無限期豁免等於刪規則。"
+        "給 `waiver_expires_at`。"),
+    GAP_RULE_WAIVER_NO_APPROVER: (
+        "豁免**必須有批准人**——代理不准批准自己的豁免。給 `approved_by`。"),
+    GAP_RULE_RETIRE_REASON_MISSING: (
+        "退場**必須附理由**——寫明錯誤為什麼不可能了（改了什麼入口或介面）。"),
+    GAP_RULE_RETIRE_NO_APPROVER: (
+        "退場**必須有批准人**——代理不准批准自己的退場。"),
+    GAP_RULE_RATCHET_BASELINE_RAISE: (
+        "棘輪基準**只能下降**——它記的是「目前存量」，"
+        "調高等於把已清掉的量再算回去。要調高必須先真的清掉那些違規。"),
+    GAP_RULE_RATCHET_BASELINE_MISSING: (
+        "棘輪模式的規則**必須有基準數**（`baseline_count`）——"
+        "沒有基準就沒有「有沒有新增」可比。"),
+    GAP_VERIFICATION_STALE_CITED: (
+        "你引用的驗證檢查**不存在、已過期、或上次沒通過**。"
+        "過期＝涵蓋的函式原始碼改變了（雜湊對不上）。"
+        "先用 `fbflow_verification_run` 重跑通過，再引用它。"),
+    GAP_VERIFICATION_REF_MISSING: (
+        "這次交件**改動了驗證檢查涵蓋的檔案**（workflow.py 或 engine.py），"
+        "卻沒有引用任何檢查——改了受檢驗的程式碼就要重跑並引用檢查結果。"
+        "在 `verification_refs` 裡填檢查編號。"),
+    GAP_VERIFICATION_CAN_FAIL_MISSING: (
+        "你引用的檢查**還沒證明「能抓到壞掉的程式」**（缺能失敗示範）。"
+        "先跑 `fbflow_verification_run` 產生示範紀錄（四欄："
+        "variant／counterexample／command／observed_exit），再引用它。"),
+    GAP_VERIFICATION_PROPERTY_WEAKENED: (
+        "要改驗證檢查的性質文字，但**沒附變更理由或沒有人批准**。"
+        "改弱性質讓檢查通過是不准的——請人先跑 "
+        "`fbf.py verification approve-property --id <編號> --reason \"<理由>\"`，"
+        "批准只對這一次、這個文字有效。"),
+    GAP_VERIFICATION_SCOPE_EXCEEDED: (
+        "驗證檢查的涵蓋範圍**超出白名單**——"
+        "本輪只做工單狀態機一處（workflow.py 的 can_transition／dispatchable／"
+        "check_stage／next_state_for，engine.py 的 _dispatch_pending／_apply_work_submission）。"
+        "問題單、里程碑、專案檢視、席位與宿主通道一律不納入。"),
+    GAP_LOG_EVIDENCE_UNRESOLVABLE: (
+        "決策紀錄的**證據指標解不開**——只接受三種格式："
+        "`commit:<提交編號>`、`file:<相對路徑>:<行號>`、`artifact:<相對路徑>`。"
+        "檔案要存在、行號要在範圍內、提交要查得到。"
+        "岔路決定列還要同時有 `reason`（為什麼這樣選）。"),
+    GAP_LOG_SUPERSEDE_UNKNOWN: (
+        "`supersedes_id` 指向的紀錄**不存在、屬別的輪次、或指向起始標記列**。"
+        "只能取代本輪既有的決定列（跨輪更正不准，舊輪的紀錄就留在舊輪）。"),
+    GAP_LOG_RECONCILIATION_INCOMPLETE: (
+        "結案對帳**漏了清單裡的項目**，或某項的狀態／理由不合法——"
+        "每個 key 都要在 `log_reconciliation` 裡對應一筆："
+        "logged（已有紀錄，給 log_id）／backfilled（漏記，現在補）／"
+        "not_a_decision（不是岔路決定，給理由）。"),
+    GAP_LOG_REVIEW_MISSING: (
+        "結案前**沒有跨模型審查列**，或最新一列審查不是通過。"
+        "審查列由另一個模型寫，形狀：stage='review'、"
+        "decision='跨模型審查：<模型名>'、reason 寫需注意段落"
+        "（或恰好「無需注意」四個字）、outcome 只能是 pass／attention。"
+        "審查者模型不能跟目前模型相同。"),
 }
 
 
@@ -915,13 +1803,14 @@ WORK_STATES: Dict[str, Dict[str, Any]] = {
         # **提示詞要列全守衛會看的欄位**（與 `_guard_adjudicate` 同一份定義）。
         # 只列 `action` 時 agent 照提示詞交 → 守衛要 close_reason／rework_* 卻沒有
         # → 退件三次 → 標待人處理（與 ISSUE `answer_or_work` 同型的漂移）。
-        "required_note": "**依 action 只交那組**（其餘交空字串）："
-                         "close→close_reason；rework→rework_reason+rework_type；"
-                         "review→diagnosis+remedy（revise 只限 "
+        #
+        # **長度有硬上限**（裁決棒 1,600 字）——加句子前先看
+        # `tests/test_prompt_budget.py` 的門檻。
+        "required_note": "**依 action 只交那組**（其餘交空字串；revise 只限 "
                          "acceptance／solution／scope，work／resource 只能 halt）。"
-                         "**close 時可交 instructions**"
-                         "（[{problem, solution, tags}]，tags 用專案 SKILL 名或需求 id）："
-                         "這張單的坑與解法，後面同類工單會帶著；沒值得留就不要交。",
+                         "**close 可交 instructions**"
+                         "（[{problem, solution, tags}]）：這張單的坑與解法。"
+                         "**close 另交**承重事實與證明欄位（見 contract.field_specs）。",
         # **偵測是否應該重新分解工單**：
         # 若 solutions 超過 2 件、或者成本/修改範圍都一樣（兩案其實同一案），
         # 就標記為重新分解。
@@ -982,6 +1871,104 @@ WORK_TRANSITIONS: Dict[str, Tuple[str, ...]] = {
     REWORK_BUILD: (VERIFY,),
     CLOSED: (),
 }
+
+
+# ------------------------------------------- 10.5 形式驗證：純函式與白名單
+
+#: **10.5b 的涵蓋白名單**：檔案 → 該檔案裡被檢查的函式。
+#:
+#: **範圍寫死：只涵蓋工單狀態機一處**。問題單、里程碑、專案檢視、
+#: 席位與宿主通道一律不納入——鋪太開只會變成沒人維護的裝飾。
+VERIFICATION_WHITELIST: Dict[str, Tuple[str, ...]] = {
+    "fbf_engine/workflow.py": ("can_transition", "dispatchable",
+                                "check_stage", "next_state_for"),
+    "fbf_engine/engine.py": ("_dispatch_pending", "_apply_work_submission"),
+}
+
+#: **被檢查的檔案**（白名單裡的檔案清單）。
+VERIFICATION_COVERED_FILES: Tuple[str, ...] = tuple(VERIFICATION_WHITELIST.keys())
+
+#: **10.5b 的重跑指令白名單**（一條性質一條；引擎執行前逐字比對）。
+VERIFICATION_RUN_COMMANDS: Tuple[str, ...] = (
+    "python3 tools/verify_work_state_machine.py --check closed_terminal",
+    "python3 tools/verify_work_state_machine.py --check superseded_not_dispatchable",
+    "python3 tools/verify_work_state_machine.py --check one_open_task",
+)
+
+#: **10.5a 的範圍上限固定句**（種子列照抄）。
+VERIFICATION_SCOPE_LIMIT = (
+    "只涵蓋工單狀態機的狀態轉移與守衛，不涵蓋問題單、里程碑、專案檢視、"
+    "席位與宿主通道")
+
+#: **10.5b 的三條種子性質**（性質文字照抄，不可改寫）。
+#:
+#: 每筆 = (性質文字, 重跑指令的性質名)。
+VERIFICATION_SEED_PROPERTIES: Tuple[Tuple[str, str], ...] = (
+    ("工單一旦結案，任何交件都不能再讓它轉移到其他狀態。", "closed_terminal"),
+    ("已被取代的工單永遠不會被派工。", "superseded_not_dispatchable"),
+    ("同一張工單同時最多只有一棒開著。", "one_open_task"),
+)
+
+#: **引用守衛管的三棒**（施工、驗收、裁決）。
+VERIFICATION_GUARD_STAGES: Tuple[str, ...] = (BUILD, REWORK_BUILD, VERIFY, ADJUDICATE)
+
+
+def normalize_property_text(text: Any) -> str:
+    """**性質文字的正規化**（10.5d：正規化空白後比對）。"""
+    return " ".join(_text(text).split())
+
+
+def verification_approval_key(check_id: int, property_text: str) -> str:
+    """**人批准的 settings 鍵**（10.5d 的鍵格式寫死）。
+
+    一次批准只對「這一次、這個文字」有效——**改一個字雜湊就不同**，
+    要重新批准。
+    """
+    digest = hashlib.sha256(
+        normalize_property_text(property_text).encode("utf-8")).hexdigest()
+    return "verification_property_approval:%s:%s" % (int(check_id), digest)
+
+
+def verification_proposal_key(check_id: int) -> str:
+    """**「代理提過的新性質文字」的 settings 鍵**。
+
+    人批准的命令形狀只帶 `--id` 與 `--reason`（不含性質文字），
+    所以引擎要先記下代理提的是哪一句，人批准時才知道要簽哪一個雜湊。
+    """
+    return "verification_property_proposal:%s" % int(check_id)
+
+
+def can_transition(from_state: str, to_state: str) -> bool:
+    """**這個轉移合不合法**（純函式：不讀資料庫、不寫資料庫）。
+
+    查 `WORK_TRANSITIONS`：`to_state` 在 `WORK_TRANSITIONS[from_state]` 裡
+    才回真；**未知狀態回假**。
+
+    **這是「結案就是終點」這條性質的判準**（10.5b）——
+    `CLOSED` 沒有任何合法目標 → 結案後的交件推不動它。
+    """
+    targets = WORK_TRANSITIONS.get(from_state)
+    if not targets:
+        return False
+    return to_state in targets
+
+
+def dispatchable(state: str, superseded_by: str, open_task_count: int) -> bool:
+    """**這張單現在可不可以派工**（純函式：不讀資料庫、不寫資料庫）。
+
+    **三個條件全成立才回真**：
+    1. 狀態不是已結案；
+    2. `superseded_by` 為空（沒被取代）；
+    3. 開著的棒次數為零（同一張單同時最多一棒）。
+
+    **這是「被取代不派工」與「同時最多一棒開著」兩條性質的判準**（10.5b）。
+    """
+    if state == CLOSED:
+        return False
+    if str(superseded_by or "").strip():
+        return False
+    return int(open_task_count) == 0
+
 
 #: ISSUE 六狀態契約（spec 第 4(b) 步：撞三次 → ISSUE 單 → THINKER 出兩解法
 #: → PLANNER 挑一個並填對策 → WORKER 依對策執行 → 生效則關單、未生效重複流程）。
@@ -1107,6 +2094,483 @@ HANDOFF_FIELDS: List[str] = [
     "SPEND",                         # 花掉的資源
 ]
 
+# ------------------------------------------- 9.2b／9.3 靜態檢查接線
+
+#: **專案語言代碼**（9.2b 的語言對照表只有三列）。
+LANG_PYTHON = "python"
+LANG_TYPESCRIPT = "typescript"
+LANG_OTHER = "other"
+
+#: **語言對照表**（2026-12-31 完整規劃 9.2b，照抄；**引擎不准自行選工具**）。
+#:
+#: - `config_file`：這門語言的靜態檢查設定檔（放**專案根目錄**）。
+#: - `initial_rules`：建基礎時要啟用的初始規則。
+#: - `check_command`：**白名單指令**——引擎重跑時**只跑這一條**，
+#:   **不執行交件帶來的 `command` 字串**（那是任意命令執行）。
+LINT_LANGUAGE_TABLE: Dict[str, Dict[str, Any]] = {
+    LANG_PYTHON: {
+        "tool": "ruff",
+        "config_file": "pyproject.toml",
+        # 9.2b：Python 的初始規則＝9.1a 的全表（九組代碼群）。
+        "initial_rules": ("E9", "F", "B", "BLE", "S", "T20", "FIX", "TRY004", "PERF"),
+        "check_command": ("ruff", "check", "--output-format=json", "."),
+    },
+    LANG_TYPESCRIPT: {
+        "tool": "eslint",
+        "config_file": "eslint.config.mjs",
+        # 9.2b：禁止裸 console.log、禁止 any 無理由、禁止未用變數、禁止空的 catch。
+        "initial_rules": ("no-console", "no-explicit-any", "no-unused-vars", "no-empty"),
+        "check_command": ("eslint", "--format", "json", "."),
+    },
+    LANG_OTHER: {
+        # 9.2b：其他語言不建工具，永久規則走測試級。
+        "tool": "none",
+        "config_file": "",
+        "initial_rules": (),
+        "check_command": (),
+    },
+}
+
+#: 副檔名 → 語言（語言偵測用；其餘副檔名不算）。
+LINT_SUFFIX_LANGUAGES: Dict[str, str] = {
+    ".py": LANG_PYTHON,
+    ".ts": LANG_TYPESCRIPT, ".tsx": LANG_TYPESCRIPT,
+    ".js": LANG_TYPESCRIPT, ".jsx": LANG_TYPESCRIPT,
+    ".mjs": LANG_TYPESCRIPT, ".cjs": LANG_TYPESCRIPT,
+}
+
+#: 掃描來源檔時不進的目錄（**隱藏目錄另外排除**）。
+LINT_SCAN_SKIP_DIRS = frozenset({"node_modules", "venv", ".venv", "dist", "build",
+                                 "__pycache__"})
+
+#: 豁免註解的樣式（各語言比照該工具的寫法；**理由必填**）。
+LINT_WAIVER_MARKERS = ("noqa:", "eslint-disable")
+
+#: 各語言的**來源檔副檔名**（豁免只掃來源檔——文件裡的範例不是豁免）。
+LINT_SOURCE_SUFFIXES: Dict[str, Tuple[str, ...]] = {
+    LANG_PYTHON: (".py",),
+    LANG_TYPESCRIPT: (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"),
+}
+
+
+def lint_language_of(project_root: str) -> str:
+    """**這個專案是哪一門語言**（9.2b 的偵測規則寫死）。
+
+    掃專案根目錄與其子目錄（**排除**隱藏目錄、`.git`、`node_modules`、`venv`、
+    `.venv`、`dist`、`build`、`__pycache__`）的來源檔，統計副檔名：
+    `.py` → Python；`.ts/.tsx/.js/.jsx/.mjs/.cjs` → TypeScript／JavaScript；
+    其餘不算。**取數量最多的那一類**；**沒有任何來源檔 → 其他語言**。
+    """
+    counts: Dict[str, int] = {}
+    root = project_root or ""
+    if not root or not os.path.isdir(root):
+        return LANG_OTHER
+    for _dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames
+                       if not name.startswith(".")
+                       and name not in LINT_SCAN_SKIP_DIRS]
+        for name in filenames:
+            suffix = os.path.splitext(name)[1].lower()
+            language = LINT_SUFFIX_LANGUAGES.get(suffix)
+            if not language:
+                continue
+            counts[language] = counts.get(language, 0) + 1
+    best = LANG_OTHER
+    best_count = 0
+    # 順序寫死：數量一樣時 Python 優先（表在前）——判定必須是決定性的。
+    for language in (LANG_PYTHON, LANG_TYPESCRIPT):
+        count = counts.get(language, 0)
+        if count > best_count:
+            best = language
+            best_count = count
+    return best
+
+
+def lint_tool_of(language: str) -> str:
+    """這門語言的檢查工具名（其他語言是 `none`）。"""
+    return str((LINT_LANGUAGE_TABLE.get(language) or
+                LINT_LANGUAGE_TABLE[LANG_OTHER]).get("tool") or "none")
+
+
+def lint_config_file_of(language: str) -> str:
+    """這門語言的靜態檢查設定檔名（其他語言沒有 → 空字串）。"""
+    return str((LINT_LANGUAGE_TABLE.get(language) or
+                LINT_LANGUAGE_TABLE[LANG_OTHER]).get("config_file") or "")
+
+
+def lint_initial_rules_of(language: str) -> List[str]:
+    """建基礎時要啟用的初始規則（9.2b 的對照表）。"""
+    rules = (LINT_LANGUAGE_TABLE.get(language) or
+             LINT_LANGUAGE_TABLE[LANG_OTHER]).get("initial_rules") or ()
+    return [str(rule) for rule in rules]
+
+
+def lint_check_command_of(language: str) -> List[str]:
+    """**白名單檢查指令**（引擎只跑這條；不跑交件帶來的指令）。"""
+    command = (LINT_LANGUAGE_TABLE.get(language) or
+               LINT_LANGUAGE_TABLE[LANG_OTHER]).get("check_command") or ()
+    return [str(part) for part in command]
+
+
+def project_lint_obligation(project_root: str) -> bool:
+    """**這個專案有沒有靜態檢查義務**（9.2b／9.3 的閘門開關）。
+
+    **判定寫死：專案根目錄有對應的設定檔**（Python → `pyproject.toml`；
+    TypeScript／JavaScript → `eslint.config.mjs`）→ 有義務；
+    **其他語言或沒有對應設定檔 → 沒有義務**。
+
+    為什麼這樣定：既有專案與沒有對應工具的語言**不被追溯**——
+    沒有義務 → 三個閘門完全不擋。
+    """
+    language = lint_language_of(project_root)
+    config = lint_config_file_of(language)
+    if not config:
+        return False
+    return os.path.isfile(os.path.join(project_root, config))
+
+
+def lint_result_spec() -> Dict[str, Any]:
+    """**`lint_result` 欄位規格**（9.3 形狀寫死：`{tool, command, violations}`）。"""
+    return {
+        "kind": "object",
+        "item_fields": ["tool", "command", "violations"],
+        "note": ("**靜態檢查結果**（有靜態檢查義務的專案必填）："
+                 "`{tool, command, violations}`——跑了什麼工具、跑了什麼指令、"
+                 "違規幾筆（整數）。"
+                 "指令只准用白名單那條（Python：`ruff check --output-format=json .`；"
+                 "TypeScript／JavaScript：`eslint --format json .`），"
+                 "**在專案根目錄跑全庫**。"
+                 "沒填＝沒跑過，引擎不放行；violations 大於 0 也退件。"
+                 "真的該豁免就用該工具的豁免註解格式並**附理由**"
+                 "（格式見 `docs/lint-rules.md`）"),
+    }
+
+
+def lint_result_value(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """交件裡的 `lint_result`（不是物件就當沒有）。"""
+    raw = payload.get("lint_result")
+    return _as_dict(raw) if isinstance(raw, dict) else {}
+
+
+def lint_result_gaps(payload: Dict[str, Any]) -> List[str]:
+    """**閘門 1 的形狀與違規數守衛**（9.3）。
+
+    - 缺欄位／形狀不對 → `lint.result_missing`
+    - `violations` 大於 0 → `lint.violations_remain`
+    """
+    gaps: List[str] = []
+    result = lint_result_value(payload)
+    if not result:
+        gaps.append(GAP_LINT_RESULT_MISSING)
+        return gaps
+    if not _text(result.get("tool")) or not _text(result.get("command")):
+        gaps.append(GAP_LINT_RESULT_MISSING)
+    violations = result.get("violations")
+    if isinstance(violations, bool) or not isinstance(violations, int):
+        gaps.append(GAP_LINT_RESULT_MISSING)
+    elif violations > 0:
+        gaps.append(GAP_LINT_VIOLATIONS_REMAIN)
+    return gaps
+
+
+def lint_waiver_files(payload: Dict[str, Any]) -> List[str]:
+    """**本次交件涉及哪些檔案**（豁免掃描的範圍）。
+
+    來源寫死：先用交件的 `changed_files`；**沒有就用 `outputs` 裡的路徑**。
+    """
+    files: List[str] = []
+    raw = payload.get("changed_files")
+    if isinstance(raw, list):
+        for item in raw:
+            path = _text(item)
+            if path:
+                files.append(path)
+    if not files:
+        for item in (payload.get("outputs") or []):
+            path = _text(_as_dict(item).get("path"))
+            if path:
+                files.append(path)
+    return files
+
+
+def lint_waiver_problems(project_root: str,
+                          payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """**逐行掃本次交件涉及檔案的豁免註解**（9.3）。
+
+    檔案裡有 `# noqa:`（或該工具的等價寫法）但**那一行沒有理由字樣**
+    → 逐處列出（檔案、行號、原文）→ 守衛退件 `lint.waiver_no_reason`。
+
+    **豁免的是沒啟用的規則 → 不算**（那條註解是空轉的，沒有規則會被它關掉）。
+    """
+    problems: List[Dict[str, Any]] = []
+    root = project_root or ""
+    enabled = lint_enabled_codes(root)
+    for relative in lint_waiver_files(payload):
+        path = os.path.join(root, relative)
+        if not os.path.isfile(path):
+            continue
+        for number, text in _waiver_comments(path):
+            marker = _waiver_marker_in_comment(text)
+            if not marker:
+                continue
+            if "理由" in text:
+                continue
+            codes = _waiver_codes(text, marker)
+            if codes and enabled and not any(
+                    _code_covered(code, enabled) for code in codes):
+                continue
+            problems.append({"file": relative, "line": number,
+                              "text": text.strip()})
+    return problems
+
+
+def lint_build_guard(project_root: str, payload: Dict[str, Any]) -> List[str]:
+    """**閘門 1：施工交件前**（2026-12-31 完整規劃 9.3）。
+
+    **只在有靜態檢查義務的專案啟動**；沒有義務 → **完全不擋**
+    （既有專案、沒有對應工具的語言都不受影響）。
+    """
+    if not project_root or not project_lint_obligation(project_root):
+        return []
+    gaps = lint_result_gaps(payload)
+    if lint_waiver_problems(project_root, payload):
+        gaps.append(GAP_LINT_WAIVER_NO_REASON)
+    return sorted(set(gaps))
+
+
+def explain_lint_gaps(project_root: str, payload: Dict[str, Any]
+                       ) -> List[Dict[str, str]]:
+    """退件時**逐條**說明缺什麼、怎麼補（引擎看得懂、角色也看得懂）。"""
+    details: List[Dict[str, str]] = []
+    result = lint_result_value(payload)
+    if not result:
+        details.append(_explain_detail(
+            GAP_LINT_RESULT_MISSING, "lint_result",
+            "缺漏（沒有這個欄位，或不是物件）",
+            "靜態檢查結果＝{tool, command, violations}；"
+            "tool 是工具名、command 是你跑的那條指令、violations 是違規筆數（整數）",
+            '{"tool": "ruff", "command": "ruff check --output-format=json .",'
+            ' "violations": 0}'))
+    else:
+        violations = result.get("violations")
+        if isinstance(violations, bool) or not isinstance(violations, int):
+            details.append(_explain_detail(
+                GAP_LINT_RESULT_MISSING, "lint_result.violations",
+                "格式不對：標準是整數（違規筆數），你給的是%s" % _typename(violations),
+                "violations ＝違規筆數（整數；沒有違規就填 0）", "0"))
+        elif violations > 0:
+            details.append(_explain_detail(
+                GAP_LINT_VIOLATIONS_REMAIN, "lint_result.violations",
+                "還有 %d 筆違規就交件——先把違規清掉" % int(violations),
+                "violations 必須是 0；真的該豁免就用該工具的豁免註解格式並附理由",
+                "0"))
+    details.extend(
+        _explain_detail(
+            GAP_LINT_WAIVER_NO_REASON,
+            "%s:%d" % (problem["file"], problem["line"]),
+            "這裡的豁免註解**沒附理由**：%s" % problem["text"],
+            "豁免註解必須附理由（格式：該工具的豁免寫法加 `# 理由：……`）",
+            "x = 1  # noqa: E501  # 理由：這一行的長度是既有格式，不在本次改動範圍")
+        for problem in lint_waiver_problems(project_root, payload))
+    return details
+
+
+def _waiver_comments(path: str) -> List[Tuple[int, str]]:
+    """**這支檔案裡的豁免註解**（行號, 文字）。
+
+    **Python 用 `tokenize` 取真正的註解**——字串裡的 `# noqa:`（例如測試
+    裡寫給人看的範例、文件裡的說明）不是豁免。少了這一步，引擎會把
+    自己的說明文字當成違規的豁免。
+    其他語言用行內註解的寫法（`#`／`//`）。
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            source = fh.read()
+    except OSError:
+        return []
+    if path.endswith(".py"):
+        out: List[Tuple[int, str]] = []
+        try:
+            out.extend(
+                (token.start[0], token.string)
+                for token in tokenize.generate_tokens(io.StringIO(source).readline)
+                if token.type == tokenize.COMMENT
+            )
+        except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
+            return []
+        return out
+    out = []
+    for number, line in enumerate(source.splitlines(), start=1):
+        marker = _waiver_marker_in_comment(line)
+        if marker:
+            out.append((number, line.strip()))
+    return out
+
+
+def _waiver_marker_in_comment(line: str) -> str:
+    """**這行有豁免註解嗎**——回傳標記（`noqa:`／`eslint-disable`），沒有就回空字串。
+
+    **只看註解裡的**：程式碼裡的字串（例如「豁免註解長這樣：`noqa:`」）
+    不是豁免。少了這條，引擎會把自己的說明文字當成違規的豁免。
+    """
+    hash_at = line.find("#")
+    if hash_at < 0:
+        return ""
+    comment = line[hash_at:]
+    for marker in LINT_WAIVER_MARKERS:
+        if marker in comment:
+            return marker
+    return ""
+
+
+def _waiver_codes(line: str, marker: str) -> List[str]:
+    """**這條豁免蓋的是哪些規則代碼**（空清單＝裸豁免，蓋全部規則）。"""
+    at = line.find(marker)
+    if at < 0:
+        return []
+    tail = line[at + len(marker):]
+    tail = tail.split("#", 1)[0]
+    codes = []
+    for piece in tail.split(","):
+        code = piece.strip().strip(":`'\"")
+        if code and code.replace(".", "").replace("-", "").isalnum() \
+                and not code.isdigit():
+            codes.append(code)
+    return codes
+
+
+def lint_enabled_codes(project_root: str) -> List[str]:
+    """**這個專案啟用了哪些規則代碼群**（豁免只對啟用中的規則有意義）。
+
+    讀專案自己的靜態檢查設定檔（Python → `pyproject.toml` 的 `select`；
+    TS／JS → `eslint.config.mjs` 的規則名）。讀不到 → 空清單。
+    """
+    language = lint_language_of(project_root)
+    if language == LANG_OTHER:
+        return []
+    return [str(code) for code, _fix in lint_existing_rules(project_root, language)]
+
+
+def _code_covered(code: str, groups: List[str]) -> bool:
+    """**這個代碼是不是某個啟用群蓋得到的**（`BLE001` 被 `BLE` 蓋到）。"""
+    for group in groups:
+        if not group:
+            continue
+        if code == group or code.startswith(group):
+            return True
+    return False
+
+
+def lint_scan_waivers(project_root: str) -> List[Dict[str, Any]]:
+    """**全庫掃豁免註解**（9.3：豁免數與本輪新增豁免數的來源）。
+
+    回傳每筆 `{"key", "file", "line", "text", "reason"}`；
+    `reason` 為空字串＝**這行沒附理由**（會被閘門 1 擋）。
+    """
+    found: List[Dict[str, Any]] = []
+    root = project_root or ""
+    if not root or not os.path.isdir(root):
+        return found
+    enabled = lint_enabled_codes(root)
+    suffixes = LINT_SOURCE_SUFFIXES.get(lint_language_of(root)) or ()
+    if not suffixes:
+        # **其他語言不建工具 → 沒有豁免這回事**（9.2b）→ 不掃。
+        # （少了這條，`or ()` 會讓「沒有對應副檔名」變成「掃所有檔案」，
+        #   文件裡的範例也會被算成豁免。）
+        return found
+    for _dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames
+                       if not name.startswith(".")
+                       and name not in LINT_SCAN_SKIP_DIRS]
+        for name in sorted(filenames):
+            if suffixes and not name.endswith(tuple(suffixes)):
+                continue
+            path = os.path.join(_dirpath, name)
+            relative = os.path.relpath(path, root)
+            for number, text in _waiver_comments(path):
+                marker = _waiver_marker_in_comment(text)
+                if not marker:
+                    continue
+                codes = _waiver_codes(text, marker)
+                # **豁免的是沒啟用的規則 → 不relevant**（那條註解是空轉的，
+                # 沒有規則會被它關掉 → 不該要求它附理由）。
+                if codes and enabled and not any(
+                        _code_covered(code, enabled) for code in codes):
+                    continue
+                reason = ""
+                if "理由" in text:
+                    reason = text.split("理由", 1)[1].lstrip("：:").strip()
+                found.append({"key": "%s:%d" % (relative, number),
+                              "file": relative, "line": number,
+                              "text": text.strip(), "reason": reason})
+    return found
+
+
+def lint_rule_fix_text(project_root: str, rule_code: str) -> str:
+    """**錯誤訊息裡要寫明的修法**（`lint_rules.error_message_fix`）。
+
+    優先取專案自己的 `docs/lint-rules.md`（9.1c）；沒有就給一句 pointers。
+    """
+    doc = os.path.join(project_root or "", "docs", "lint-rules.md")
+    if os.path.isfile(doc):
+        try:
+            with open(doc, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            text = ""
+        for block in re.split(r"^##\s+", text, flags=re.MULTILINE)[1:]:
+            lines = block.splitlines()
+            title = lines[0] if lines else ""
+            head = title.split()
+            if not head or head[0] != rule_code:
+                continue
+            for line in lines[1:]:
+                if "檢查什麼" in line:
+                    return line.strip()[:200]
+    return "照 docs/lint-rules.md 的〈%s〉節寫法改（不要用豁免繞過）" % rule_code
+
+
+def lint_existing_rules(project_root: str, language: str) -> List[Tuple[str, str]]:
+    """**既有設定檔裡讀得到的規則**（9.2b 的登記來源）。
+
+    回傳 `[(rule_code, error_message_fix), ...]`；**讀不到就不編**。
+    """
+    root = project_root or ""
+    if language == LANG_OTHER:
+        # 其他語言：登記表 `tool` 填 `none` 並註明（9.2b 的對照表）。
+        return [("none", "本專案語言不建靜態檢查工具，永久規則走測試級")]
+    config = lint_config_file_of(language)
+    path = os.path.join(root, config)
+    if not config or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    codes: List[str] = []
+    if language == LANG_PYTHON:
+        match = re.search(r"select\s*=\s*\[(.*?)\]", text, re.DOTALL)
+        if match:
+            # **先逐行去掉行內註解，再拆逗號**——註解寫在逗號後面時，
+            # 先拆逗號會把下一個代碼群一起吃掉。
+            body = "\n".join(line.split("#", 1)[0]
+                             for line in match.group(1).splitlines())
+            for raw in body.split(","):
+                item = raw.strip().strip('"').strip("'")
+                if item:
+                    codes.append(item)
+    else:
+        codes.extend(
+            raw for raw in re.findall(r"[\"']([^\"']+)[\"']", text)
+            if re.match(r"^(?:@[\w-]+/)?[a-z][\w-]*[-/][\w-]+$", raw))
+    seen: List[str] = []
+    for code in codes:
+        if code not in seen:
+            seen.append(code)
+    return [(code, lint_rule_fix_text(root, code)) for code in seen]
+
+
 #: 每個階段的**欄位規格**——提示詞直接渲染這份，不另寫一份欄位規則。
 #:
 #: 守衛（`check_stage`）檢的就是這些欄位。**提示詞與守衛共用同一份定義**，
@@ -1149,6 +2613,11 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
         "selfcheck": {"kind": "text", "note": "自檢結果"},
         "cases_ran": {"kind": "number", "note": "實際跑的案例數，不得灌水；"
                                                "純文件／人工檢視自報 execution_kind=review"},
+        # **9.3 閘門 1**：施工交件要附靜態檢查結果。
+        # **不列進 `WORK_STATES["build"]["required"]`**——那會讓沒有靜態檢查
+        # 義務的專案也變成必填（既有交件全部變紅）。改用**守衛擋**：
+        # 有義務的專案沒填 → 退件 `lint.result_missing`。
+        "lint_result": lint_result_spec(),
     },
     VERIFY: {
         "results": {"kind": "list", "min_items": 1,
@@ -1157,6 +2626,9 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
                             "{path, size, sha256}（path 要是專案根內的相對路徑；"
                             "引擎也收清單，取第一個有 path 的）"},
         "cases_ran": {"kind": "number"},
+        # **9.3 閘門 2**：驗收交件也帶靜態檢查結果（驗收者**重跑同一指令**後的結果）。
+        # 引擎自己會重跑並比對（`lint.result_mismatch`）。
+        "lint_result": lint_result_spec(),
     },
     ADJUDICATE: {
         "action": {"kind": "text",
@@ -1180,6 +2652,66 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
             "note": "可選（action=close）：這張單踩過的坑與當時怎麼解的，"
                     "後面同類工單開工時會帶著它。**沒有值得留的就不要交**",
             "item_fields": ["problem", "solution", "tags"],
+        },
+        # **承重事實與確定性階梯**（2026-12-31 完整規劃 10.1b）。
+        # **形狀寫死**；高風險工單結案前必填承重事實與證明依據。
+        "load_bearing_fact": {
+            "kind": "text",
+            "note": "**承重事實**：一句話——「這句話如果是錯的，整張單的成果就垮掉」"
+                    "（例如「舊資料的欄位永遠非空」）。**高風險工單結案前必填**；"
+                    "**理由不准混寫在這裡**，理由另填 `unproven_reason`",
+        },
+        "proof_level": {
+            "kind": "number",
+            "note": "**證明等級** 1 到 4（一自述／二靜態證據／三自動測試／四鏈路實跑）。"
+                    "**五級（人類確認）只能由人標記，代理填五級一律退件**",
+        },
+        "proof_evidence": {
+            "kind": "list",
+            "note": "**證明依據**：每筆 `{kind, ref}`；`kind` 只能是 `file_line`（檔案行號）、"
+                    "`artifact`（產物路徑）、`test_run`（測試指令與結果）、`human`（人類確認紀錄）；"
+                    "`ref` 照 `kind` 對應。二級至少一筆 `file_line` 或 `artifact`、"
+                    "三級至少一筆 `test_run`、四級至少一筆 `artifact`",
+            "item_fields": ["kind", "ref"],
+        },
+        "unproven": {
+            "kind": "boolean",
+            "note": "**證明不到三級又要結案時填真**——不准用一、二級蒙混結案。"
+                    "填了就能結案，但這張單會進**待人類清單**掛著",
+        },
+        "unproven_reason": {
+            "kind": "text",
+            "note": "**為什麼現在證明不了、等什麼條件才能證明**（`unproven` 為真時填）",
+        },
+        "changed_files": {
+            "kind": "list",
+            "note": "**本單實際改動的檔案**（相對路徑）——引擎用它判斷風險",
+        },
+        "changed_symbols": {
+            "kind": "object",
+            "note": "**改了哪些符號**：鍵是檔案路徑、值是該檔改動的函式名或常數名陣列",
+        },
+        # **強制升級**（2026-12-31 完整規劃 10.3b）。
+        # **形狀寫死**：`error_class`／`rule_text`／`strength_level`／
+        # `enforcer_kind`／`enforcer_ref` 五欄；不需要升級時**填空值**，
+        # 不准填空物件充數。
+        "enforcement_upgrade": {
+            "kind": "object",
+            "note": "**強制升級**（同型錯誤第二次出現時必填）："
+                    "`{error_class, rule_text, strength_level, enforcer_kind, enforcer_ref}`。"
+                    "`error_class` 逐字沿用既有清除紀錄的 `pattern`；"
+                    "`strength_level` 只能是 doc／test／type_lint／architecture"
+                    "（文件 < 測試 < 型別或靜態檢查 < 架構），"
+                    "`enforcer_kind` 只能是 architecture／guard／lint／test／doc，"
+                    "`enforcer_ref` 是機制位置（守衛填缺口代碼、靜態檢查填規則代碼、"
+                    "測試填測試檔名加函式名、架構填改掉的入口或介面名、文件填路徑加節名）。"
+                    "**不需要升級時填空值**",
+        },
+        "enforcement_max_reached": {
+            "kind": "boolean",
+            "note": "**已達最強**：現有生效列的強度已經是架構級時免附升級，"
+                    "填真並讓引擎查證——**引擎查證不屬實就退件**。"
+                    "查 `rule_enforcement` 確認最高強度真的是架構級才准填真",
         },
     },
     REWORK_DESIGN: {
@@ -1216,6 +2748,8 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, Any]] = {
         "unfinished": {"kind": "list"},
         "selfcheck": {"kind": "text"},
         "cases_ran": {"kind": "number"},
+        # **9.3 閘門 1**：重工施工交件同樣要附靜態檢查結果。
+        "lint_result": lint_result_spec(),
     },
 }
 
@@ -1546,10 +3080,9 @@ def interview_problem_text(gaps: List[str],
     """
     lines = ["訪談紀錄不合格——照契約改（缺口代碼在前面）："]
     if details:
-        for item in details:
-            lines.append("- [%s] `%s`：%s" % (item.get("code", ""),
+        lines.extend("- [%s] `%s`：%s" % (item.get("code", ""),
                                               item.get("field", "?"),
-                                              item.get("problem", "")))
+                                              item.get("problem", "")) for item in details)
     else:
         lines.append("- %s" % "、".join(gaps))
     lines.append("契約：%s" % INTERVIEW_STANDARD)
@@ -1799,7 +3332,7 @@ def current_round(work: Dict[str, Any]) -> int:
 #: 為什麼要獨立定義：結果狀態（`PASS`）是大寫的 `PASS`，
 #: 總判卻是小寫的 `pass`——兩者混用會讓「總判是 pass」那條判斷永遠不成立
 #: （實測：里程碑續段的「總判 pass」捷徑從來沒走過）。
-VERDICT_PASS = "pass"
+VERDICT_PASS = "pass"  # noqa: S105  # 理由：這是狀態字串或環境變數名，不是密碼
 VERDICT_FAIL = "fail"
 VERDICT_PARTIAL = "partial"
 
@@ -1922,6 +3455,132 @@ def pending_manual_checks(conn: sqlite3.Connection,
     return out
 
 
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    """這張表在不在這個資料庫裡。"""
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,)).fetchone()
+    return row is not None
+
+
+def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    """這張表有沒有這個欄位。"""
+    try:
+        rows = conn.execute("PRAGMA table_info(%s)" % table).fetchall()
+    except sqlite3.DatabaseError:
+        return False
+    return any(row["name"] == column for row in rows)
+
+
+def awaiting_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """**等人裁決的事項**（工單＋問題單）。
+
+    **這是既有等待清單**（引擎的 `awaiting_list` 也呼叫這裡）→
+    狀態查詢與看板都用同一份，不要重複造。
+    """
+    rows = conn.execute(
+        "SELECT id, title, state, awaiting_reason, rework_count, revision_count"
+        " FROM works WHERE awaiting_human = 1 ORDER BY id").fetchall()
+    out: List[Dict[str, Any]] = [dict(r) for r in rows]
+    issues = conn.execute(
+        "SELECT id, state, return_count, awaiting_reason FROM issues"
+        " WHERE awaiting_human = 1 ORDER BY id").fetchall()
+    out.extend({"id": row["id"], "title": "ISSUE", "state": row["state"],
+                    "awaiting_reason": row["awaiting_reason"] or "issue_return",
+                    "return_count": row["return_count"]} for row in issues)
+    return out
+
+
+def pending_human_items(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """**待人事項**（2025-12-31 完整規劃 §5.3a）：三類，逐筆列。
+
+    1. `manual_checks`：**待人測條款**——工單編號、條款編號、`manual_needs`、
+       `manual_how`、引用的手工準備票編號與狀態。
+    2. `input_tickets`：**未解決的手工準備票**——票編號、標題、問題、開票時間、
+       被幾條條款引用。
+    3. `awaiting`：**等人裁決事項**（沿用既有等待清單，不重複造）。
+    4. `unproven`：**未證明**（2026-12-31 完整規劃 10.1c）——工單編號、
+       承重事實、目前證明等級、未證明理由與待證條件、結案時間。
+
+    **排序**：依開立時間由舊到新。
+    **數量為零時給空清單，不省略欄位**（要能一眼看出「真的沒有」）。
+
+    **手工準備票是第二期（3.3a／5.1a）才有的東西** → 這裡照著「有沒有」
+    動態處理：表還沒建、欄位還沒加 → 那兩項就是空清單（不報錯、不猜形狀）。
+    """
+    manual_checks: List[Dict[str, Any]] = []
+    has_ticket_ref = _column_exists(conn, "checks", "input_ticket_id")
+    ticket_status: Dict[str, str] = {}
+    if _table_exists(conn, "decision_tickets"):
+        for row in conn.execute(
+                "SELECT id, status FROM decision_tickets").fetchall():
+            ticket_status[str(row["id"])] = str(row["status"] or "")
+    rows = conn.execute(
+        "SELECT work_id, id, manual_needs, manual_how, created_at FROM checks"
+        " WHERE execution_kind = ? ORDER BY created_at, work_id, id",
+        (EXEC_MANUAL,)).fetchall()
+    for row in rows:
+        item: Dict[str, Any] = {
+            "work_id": row["work_id"] or "",
+            "check_id": row["id"] or "",
+            "manual_needs": row["manual_needs"] or "",
+            "manual_how": row["manual_how"] or "",
+            "input_ticket_id": "",
+            "input_ticket_status": "",
+            "created_at": row["created_at"] or "",
+        }
+        if has_ticket_ref:
+            ref = conn.execute(
+                "SELECT input_ticket_id FROM checks WHERE work_id = ? AND id = ?",
+                (row["work_id"], row["id"])).fetchone()
+            ticket_id = str((ref["input_ticket_id"] if ref else "") or "")
+            item["input_ticket_id"] = ticket_id
+            item["input_ticket_status"] = ticket_status.get(ticket_id, "")
+        manual_checks.append(item)
+
+    input_tickets: List[Dict[str, Any]] = []
+    if _table_exists(conn, "decision_tickets"):
+        ticket_rows = conn.execute(
+            "SELECT id, title, question, status, created_at FROM decision_tickets"
+            " WHERE type = 'task' AND status <> 'resolved' AND status <> 'closed_oos'"
+            " ORDER BY created_at, id").fetchall()
+        for row in ticket_rows:
+            referenced = 0
+            if has_ticket_ref:
+                referenced = int(conn.execute(
+                    "SELECT COUNT(*) AS n FROM checks WHERE input_ticket_id = ?",
+                    (row["id"],)).fetchone()["n"] or 0)
+            input_tickets.append({
+                "ticket_id": row["id"] or "",
+                "title": row["title"] or "",
+                "question": row["question"] or "",
+                "status": row["status"] or "",
+                "opened_at": row["created_at"] or "",
+                "referenced_by": referenced,
+            })
+
+    unproven: List[Dict[str, Any]] = []
+    if _column_exists(conn, "works", "unproven"):
+        rows = conn.execute(
+            "SELECT id, load_bearing_fact, proof_level, updated_at FROM works"
+            " WHERE unproven = 1 AND state = ? ORDER BY updated_at, id",
+            (CLOSED,)).fetchall()
+        unproven.extend({
+            "work_id": row["id"] or "",
+            "load_bearing_fact": row["load_bearing_fact"] or "",
+            "proof_level": row["proof_level"],
+            "unproven_reason": unproven_reason_of(conn, row["id"] or ""),
+            "closed_at": row["updated_at"] or "",
+        } for row in rows)
+
+    return {"manual_checks": manual_checks,
+            "input_tickets": input_tickets,
+            "awaiting": awaiting_items(conn),
+            # **第四類：未證明**（2026-12-31 完整規劃 10.1c）——
+            # 明說未證明卻結案的工單掛在這裡，**不准結案後就消失**。
+            "unproven": unproven}
+
+
 def project_manual_tests(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     """**整個專案**還沒人測的待人測條款（CLI `fbflow manual list`）。"""
     rows = conn.execute(
@@ -1977,7 +3636,8 @@ def resolve_manual_check(conn: sqlite3.Connection, work_id: str, check_id: str,
     conn.execute(
         store.SQL_RESULT_UPSERT,
         (work_id, check_id, round_no, MANUAL_RESOLVE_STATUSES[key],
-         _text(note) or "人測結果：%s" % key, None, store.now()))
+         _text(note) or "人測結果：%s" % key, None, project.current_code(conn),
+         store.now()))
     store.journal(conn, "manual.resolved", work_id, actor=actor,
                   detail={"check_id": check_id, "status": key, "note": _text(note)})
     verdict = compute_verdict(conn, work_id)
@@ -2265,7 +3925,7 @@ def _guard_design(conn: sqlite3.Connection, work: Dict[str, Any],
     priorities = [_text(_as_dict(item).get("priority")) for item in _as_list(payload.get("solutions"))]
     if sorted(priorities) != ["best", "fastest"]:
         gaps.append("solution.priority_invalid")
-    for solution, priority in zip(solutions, priorities):
+    for solution, priority in zip(solutions, priorities, strict=False):
         solution["priority"] = priority
     if not _text(payload.get("design_note")):
         gaps.append(GAP_DESIGN_NOTE_MISSING)
@@ -2421,9 +4081,7 @@ def _guard_acceptance(conn: sqlite3.Connection, work: Dict[str, Any],
         })
 
     # 已有驗收結果的 check 不可刪
-    for check_id in old_checks:
-        if check_id not in seen_ids and check_id in old_results:
-            gaps.append(GAP_CHECK_RESULT_DELETED)
+    gaps.extend(GAP_CHECK_RESULT_DELETED for check_id in old_checks if check_id not in seen_ids and check_id in old_results)
 
     if not prepared:
         gaps.append(GAP_CHECKS_MISSING)
@@ -2535,12 +4193,275 @@ def _guard_verify(conn: sqlite3.Connection, work: Dict[str, Any],
                   "cases_ran": int(cases) if cases is not None else 0}
 
 
+# ------------------------------------------- 10.1 承重事實與確定性階梯
+
+#: **10.1a：風險標記名**（**引擎判定**；交件者自報的一律忽略、不退件）。
+#:
+#: 命中任一類＝**高風險工單** → 結案前必須寫承重事實、給證明等級與依據。
+#:
+#: 為什麼不讓交件者自報：自報風險等於**讓被檢查的人決定要不要被檢查**。
+RISK_CROSS_MODULE = "cross_module"
+RISK_STATE_MACHINE = "state_machine"
+RISK_DATA_STRUCTURE = "data_structure"
+RISK_EXTERNAL_INTERFACE = "external_interface"
+
+#: 判定用到的檔名（**任何路徑下同名都算**）。
+RISK_WORKFLOW_FILE = "workflow.py"
+RISK_STORE_FILE = "store.py"
+RISK_MCP_FILE = "mcp_server.py"
+RISK_CLI_FILE = "fbf.py"
+
+#: **證明依據的種類**（10.1a 寫死）：每筆依據是 `{kind, ref}`。
+PROOF_EVIDENCE_KINDS: Tuple[str, ...] = ("file_line", "artifact", "test_run", "human")
+
+#: 各等級**至少要有一筆**的依據種類（10.1b 寫死）。
+#:
+#: 二級：檔案行號或產物路徑；三級：測試指令與結果；四級：指向實跑產物的產物路徑。
+PROOF_REQUIRED_KINDS: Dict[int, Tuple[str, ...]] = {
+    2: ("file_line", "artifact"),
+    3: ("test_run",),
+    4: ("artifact",),
+}
+
+#: **狀態常數名**——由 `WORK_STATES` 的鍵推導（鍵就是狀態名，常數名是它的大寫）。
+_STATE_CONSTANT_NAMES = frozenset(key.upper() for key in WORK_STATES.keys())
+
+#: **守衛／狀態機函式名**（改了這些就是改狀態機）。
+_GUARD_FUNCTION_NAMES = frozenset((
+    "check_stage", "apply_stage", "next_state_for", "compute_verdict",
+    "WORK_STATES", "WORK_TRANSITIONS",
+))
+
+
+def _risk_top_dir(path: Any) -> str:
+    """一個路徑的**頂層目錄**；根目錄的檔案記為 `.`。"""
+    cleaned = str(path or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    if not cleaned:
+        return ""
+    if "/" not in cleaned:
+        return "."
+    return cleaned.split("/", 1)[0]
+
+
+def _expected_output_paths(expected_outputs: Any) -> List[str]:
+    """預期產出裡的**檔案路徑**。
+
+    **只認 `path`**——引擎自己的契約就是「指定必交檔案時用 `{"path": 相對路徑"}`」
+    （見 `prompts.render_decompose_prompt`）；其餘形狀只是描述，不是路徑。
+    """
+    if isinstance(expected_outputs, str):
+        try:
+            expected_outputs = json.loads(expected_outputs or "[]")
+        except ValueError:
+            expected_outputs = []
+    paths: List[str] = []
+    for item in expected_outputs or []:
+        if isinstance(item, str):
+            if item.strip():
+                paths.append(item)
+        elif isinstance(item, dict):
+            value = item.get("path")
+            if isinstance(value, str) and value.strip():
+                paths.append(value)
+    return paths
+
+
+def _changed_file_paths(changed_files: Any) -> List[str]:
+    """交件裡的**實際改動檔案**（相對路徑）。"""
+    if isinstance(changed_files, str):
+        try:
+            changed_files = json.loads(changed_files or "[]")
+        except ValueError:
+            changed_files = []
+    return [str(item) for item in (changed_files or [])
+            if isinstance(item, str) and item.strip()]
+
+
+def _symbols_of(changed_symbols: Any, path: str) -> Optional[List[str]]:
+    """這個檔案改了哪些符號；**找不到回 None**（＝符號清單沒填這一個檔）。"""
+    if not isinstance(changed_symbols, dict):
+        return None
+    base = path.replace("\\", "/").rsplit("/", 1)[-1]
+    for key, value in changed_symbols.items():
+        key_text = str(key).replace("\\", "/")
+        if key_text == path or key_text.rsplit("/", 1)[-1] == base:
+            names = value if isinstance(value, list) else []
+            return [str(name) for name in names]
+    return None
+
+
+def _is_state_symbol(name: str) -> bool:
+    """這個符號是不是**狀態常數或守衛函式名**。"""
+    if name in _STATE_CONSTANT_NAMES or name in _GUARD_FUNCTION_NAMES:
+        return True
+    return name.startswith("_guard_")
+
+
+def _is_schema_symbol(name: str) -> bool:
+    """**建表或遷移**相關的符號。"""
+    lowered = name.lower()
+    return "schema" in lowered or "migration" in lowered
+
+
+def _is_tool_symbol(name: str) -> bool:
+    """**MCP 工具函式名**（`_tool_*`）。"""
+    return name.startswith("_tool_")
+
+
+def _is_cli_symbol(name: str) -> bool:
+    """**命令列入口的參數定義**（`build_parser` 與 `cmd_*`）。"""
+    return name == "build_parser" or name.startswith("cmd_")
+
+
+def compute_risk_flags(expected_outputs: Any, changed_files: Any,
+                       changed_symbols: Any = None) -> List[str]:
+    """**這張單的風險標記**（2026-12-31 完整規劃 10.1a）。
+
+    **判定邏輯只准在這裡**——提示詞與交件契約都不准再寫一份判準。
+
+    高風險四類（命中任一類即是高風險）：
+    1. `cross_module`：**改動檔案跨 2 個以上頂層目錄**（預期產出一併算）。
+    2. `state_machine`：改了 `workflow.py`，且符號清單含**狀態常數或守衛函式名**。
+    3. `data_structure`：改了 `store.py`，且符號清單含**建表或遷移**相關符號。
+    4. `external_interface`：改了 `mcp_server.py`（**工具函式名**）
+       或 `fbf.py`（**參數定義**）。
+
+    **符號清單沒填或填空時，保守判定為命中**——寧可多標，不准漏標。
+    """
+    outputs = _expected_output_paths(expected_outputs)
+    changed = _changed_file_paths(changed_files)
+
+    flags: List[str] = []
+
+    # 1. 跨模組：頂層目錄（根目錄的檔案記 `.`，與任一目錄並存即算跨）。
+    tops = set(_risk_top_dir(path) for path in outputs + changed)
+    tops.discard("")
+    if len(tops) > 1:
+        flags.append(RISK_CROSS_MODULE)
+
+    # 2~4：改了哪個檔 ＋ 改了什麼符號。
+    for path in changed:
+        base = path.replace("\\", "/").rsplit("/", 1)[-1]
+        names = _symbols_of(changed_symbols, path)
+        if base == RISK_WORKFLOW_FILE:
+            if names is None or any(_is_state_symbol(name) for name in names):
+                flags.append(RISK_STATE_MACHINE)
+        elif base == RISK_STORE_FILE:
+            if names is None or any(_is_schema_symbol(name) for name in names):
+                flags.append(RISK_DATA_STRUCTURE)
+        elif base == RISK_MCP_FILE:
+            if names is None or any(_is_tool_symbol(name) for name in names):
+                flags.append(RISK_EXTERNAL_INTERFACE)
+        elif base == RISK_CLI_FILE:
+            if names is None or any(_is_cli_symbol(name) for name in names):
+                flags.append(RISK_EXTERNAL_INTERFACE)
+
+    return sorted(set(flags))
+
+
+def merge_risk_flags(*groups: Any) -> List[str]:
+    """把幾次判定結果**取聯集**——後一次**不准洗掉**前一次的標記。"""
+    out = set()
+    for group in groups:
+        for item in group or []:
+            out.add(str(item))
+    return sorted(out)
+
+
+def stored_risk_flags(work: Dict[str, Any]) -> List[str]:
+    """這張單**已經記在正本上**的風險標記。"""
+    raw = work.get("risk_flags")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "[]")
+        except ValueError:
+            raw = []
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw]
+
+
+def proof_level_problem(payload: Dict[str, Any]) -> Tuple[Optional[int], bool]:
+    """**(證明等級, 是否不合法)**。
+
+    **不合法**＝五級或超出 1 至 5（**代理不准填五級**——五級保留給人）。
+    沒填回 `(None, False)`（那是「還沒交證明」，不是「填錯」）。
+    """
+    raw = payload.get("proof_level")
+    if raw is None or raw == "":
+        return None, False
+    if isinstance(raw, bool):
+        return None, True
+    try:
+        level = int(raw)
+    except (TypeError, ValueError):
+        return None, True
+    if level < 1 or level > 4:
+        return None, True
+    return level, False
+
+
+def proof_evidence_ok(level: int, evidence: Any) -> bool:
+    """這一級的依據**齊不齊**（守衛只查形狀：種類對不對得上等級）。"""
+    required = PROOF_REQUIRED_KINDS.get(level)
+    if not required:
+        return True
+    items = evidence if isinstance(evidence, list) else []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "")
+        ref = str(item.get("ref") or "").strip()
+        if kind in required and ref:
+            return True
+    return False
+
+
+#: 日誌代碼：結案時**明說未證明**（理由寫在 `detail`）。
+JOURNAL_UNPROVEN = "work.unproven"
+
+#: 日誌代碼：**人確認**解除未證明（記確認方式）。
+JOURNAL_UNPROVEN_RESOLVED = "work.unproven_resolved"
+
+
+def unproven_reason_of(conn: sqlite3.Connection, work_id: str) -> str:
+    """這張單**明說未證明的理由**（結案時寫進日誌的那筆）。"""
+    row = conn.execute(
+        "SELECT detail FROM journal WHERE op = ? AND target_id = ?"
+        " ORDER BY seq DESC LIMIT 1",
+        (JOURNAL_UNPROVEN, work_id)).fetchone()
+    if row is None or not row["detail"]:
+        return ""
+    try:
+        detail = json.loads(row["detail"])
+    except ValueError:
+        return ""
+    if not isinstance(detail, dict):
+        return ""
+    return str(detail.get("unproven_reason") or "")
+
+
 def _guard_adjudicate(conn: sqlite3.Connection, work: Dict[str, Any],
                       payload: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any]]:
     """結案中：close 要程式算出 pass；rework 不到上限；達上限必走重新檢討。"""
     gaps: List[str] = []
     action = _text(payload.get("action")).lower()
     max_rework = store.limit_of(conn, "max_rework", 2)
+    # **強制升級**（10.3b）：通過形狀檢查的升級物件——引擎照這幾筆落表建列。
+    enforcement_upgrades: List[Dict[str, Any]] = []
+
+    # **承重事實與確定性階梯**（2026-12-31 完整規劃 10.1b）：
+    # 等級與依據的判定**不依賴 action**——低風險工單不受前兩條守衛擋，
+    # 但填了等級就要附依據（不准填好看的數字）。
+    level, invalid_level = proof_level_problem(payload)
+    risk_flags = merge_risk_flags(
+        stored_risk_flags(work),
+        compute_risk_flags(work.get("expected_outputs"),
+                          payload.get("changed_files"),
+                          payload.get("changed_symbols")))
 
     if action not in ("close", "rework", "review"):
         gaps.append(GAP_ACTION_INVALID if action else GAP_ACTION_MISSING)
@@ -2552,6 +4473,52 @@ def _guard_adjudicate(conn: sqlite3.Connection, work: Dict[str, Any],
             gaps.append("verdict.%s" % verdict)
         if not _text(payload.get("close_reason")):
             gaps.append(GAP_ACTION_MISSING)
+        # **修錯誤的工單結案前必須先清除錯誤示例**（2026-12-31 完整規劃 7.5b）。
+        #
+        # 理由：代理會把庫裡現成的寫法當樣板抄襲——錯誤修法若留在庫裡，
+        # 五週後可能被複製到上百處。**先寫規則、再刪示例**，順序不可換。
+        if _text(work.get("work_kind")) == WORK_KIND_BUGFIX:
+            cleaned = conn.execute(
+                "SELECT COUNT(*) AS n FROM error_cleanups WHERE work_id = ?",
+                (work["id"],)).fetchone()["n"]
+            if not int(cleaned):
+                gaps.append(GAP_CLEANUP_MISSING)
+
+        # **第二次出現必須附強制升級**（2026-12-31 完整規劃 10.3b）。
+        #
+        # **只有修錯誤的工單管這條**：同型錯誤第二次出現就必須往上爬一級強制方式，
+        # 不准再寫一條文件了事。守衛只查**形狀**（有沒有附、欄位齊不齊、
+        # 強度夠不夠強），不判斷內容好壞。
+        enforcement_upgrades = []
+        if _text(work.get("work_kind")) == WORK_KIND_BUGFIX:
+            up_gaps, _up_details, enforcement_upgrades = enforcement_upgrade_problem(
+                conn, work, payload, _work_error_patterns(conn, _text(work.get("id"))))
+            gaps.extend(up_gaps)
+            # **棘輪**（10.3c）**不在這裡擋結案**——棘輪擋的是「新增的違規」，
+            # 那是**規則自己的檢查處**的事（靜態檢查或守衛的掃描處，見
+            # `check_ratchet`）。結案守衛擋它會造成死結：擋住 → 不結案 →
+            # 違規一直沒清完 → 基準永遠降不下來。
+
+        # **承重事實與確定性階梯**（2026-12-31 完整規劃 10.1b）。
+        #
+        # **高風險的兩條**（低風險不受這兩條擋）：
+        # - 缺承重事實 → `work.load_bearing_fact_missing`。
+        # - 證明等級低於三級又沒標未證明 → `work.proof_level_low`。
+        #
+        # **兩條對所有工單都管**（填了就要附依據，不准填好看的數字）：
+        # - 證明等級與依據對不上 → `work.proof_evidence_missing`。
+        # - 等級不合法（代理填五級）→ `work.proof_level_invalid`。
+        high_risk = bool(risk_flags)
+        if invalid_level:
+            gaps.append(GAP_WORK_PROOF_LEVEL_INVALID)
+        elif level is not None and level >= 2:
+            if not proof_evidence_ok(level, payload.get("proof_evidence")):
+                gaps.append(GAP_WORK_PROOF_EVIDENCE_MISSING)
+        if high_risk:
+            if not _text(payload.get("load_bearing_fact")):
+                gaps.append(GAP_WORK_LOAD_BEARING_FACT_MISSING)
+            if (level is None or level < 3) and not payload.get("unproven"):
+                gaps.append(GAP_WORK_PROOF_LEVEL_LOW)
 
     elif action == "rework":
         if int(work.get("rework_count") or 0) >= max_rework:
@@ -2586,6 +4553,19 @@ def _guard_adjudicate(conn: sqlite3.Connection, work: Dict[str, Any],
         "diagnosis": _text(payload.get("diagnosis")),
         "remedy": _text(payload.get("remedy")),
         "instructions": normalize_instructions(payload.get("instructions")),
+        # **承重事實與確定性階梯**（10.1b）：交件裡的這幾欄原樣帶回去，
+        # 讓 `engine` 落表（`works` 的五個新欄位）。
+        "load_bearing_fact": _text(payload.get("load_bearing_fact")),
+        "proof_level": level,
+        "proof_evidence": (payload.get("proof_evidence")
+                           if isinstance(payload.get("proof_evidence"), list) else []),
+        "unproven": 1 if payload.get("unproven") else 0,
+        "unproven_reason": _text(payload.get("unproven_reason")),
+        "changed_files": _changed_file_paths(payload.get("changed_files")),
+        "changed_symbols": (payload.get("changed_symbols")
+                            if isinstance(payload.get("changed_symbols"), dict) else {}),
+        # **強制升級**（10.3b）：通過形狀檢查的升級物件——引擎照這幾筆落表建列。
+        "enforcement_upgrades": enforcement_upgrades,
     }
 
 
@@ -2785,6 +4765,221 @@ _GUARDS = {
 }
 
 
+# ------------------------------------------- 10.5d 引用守衛
+
+#: **能失敗示範的四欄**（10.5b 寫死；缺任何一欄＝沒有示範）。
+VERIFICATION_DEMO_FIELDS = ("variant", "counterexample", "command", "observed_exit")
+
+
+def _relative_paths(payload: Dict[str, Any]) -> List[str]:
+    """**這次交件動到哪些檔案**（相對路徑、正斜線）。
+
+    來源有兩個：施工棒的 `outputs`（產物路徑），
+    其他棒交件裡宣告的 `changed_files`（本單實際改動的檔案）。
+    """
+    paths: List[str] = []
+    for item in _as_list(payload.get("outputs")):
+        data = _as_dict(item)
+        path = _text(data.get("path"))
+        if path:
+            paths.append(path)
+    paths.extend(_changed_file_paths(payload.get("changed_files")))
+    normalized = []
+    for path in paths:
+        text = path.replace("\\", "/").strip()
+        while text.startswith("./"):
+            text = text[2:]
+        if text:
+            normalized.append(text)
+    return normalized
+
+
+def verification_demo_complete(demo: Any) -> bool:
+    """**能失敗示範齊不齊**（四欄齊全，且示範的結束碼非零）。
+
+    **缺任何一欄或結束碼為零，視同沒有示範**（10.5b）。
+    """
+    if not demo:
+        return False
+    if isinstance(demo, str):
+        try:
+            demo = json.loads(demo)
+        except ValueError:
+            return False
+    if not isinstance(demo, dict):
+        return False
+    if any(field not in demo for field in VERIFICATION_DEMO_FIELDS):
+        return False
+    try:
+        observed = int(demo.get("observed_exit"))
+    except (TypeError, ValueError):
+        return False
+    if observed == 0:
+        return False
+    if not str(demo.get("counterexample") or "").strip():
+        return False
+    if not str(demo.get("variant") or "").strip():
+        return False
+    if "--can-fail-demo" not in str(demo.get("command") or ""):
+        return False
+    return True
+
+
+def verification_scope_problem(covered_files: Any) -> str:
+    """**涵蓋範圍有沒有超出白名單**（沒問題回空字串；有問題回一句話說明）。
+
+    **範圍寫死：只涵蓋工單狀態機一處**（10.5b 的白名單）。
+    """
+    if isinstance(covered_files, str):
+        try:
+            covered_files = json.loads(covered_files or "[]")
+        except ValueError:
+            return "涵蓋範圍不是合法的 JSON 陣列。"
+    if not isinstance(covered_files, list):
+        return "涵蓋範圍必須是陣列（每筆是 {\"path\":…, \"functions\":[…]}）。"
+    for item in covered_files:
+        if not isinstance(item, dict):
+            return "涵蓋範圍的每一筆都必須是物件（{\"path\":…, \"functions\":[…]}）。"
+        path = str(item.get("path") or "")
+        functions = item.get("functions") or []
+        if path not in VERIFICATION_WHITELIST:
+            return ("涵蓋範圍超出白名單：檔案「%s」不在本輪範圍內"
+                    "（只准工單狀態機一處）。" % path)
+        allowed = VERIFICATION_WHITELIST[path]
+        if not isinstance(functions, list):
+            return "涵蓋範圍的 functions 必須是陣列。"
+        for name in functions:
+            if str(name) not in allowed:
+                return ("涵蓋範圍超出白名單：%s 的函式「%s」不在本輪範圍內"
+                        "（這一檔准的是：%s）。"
+                        % (path, name, "、".join(allowed)))
+    return ""
+
+
+def _demo_is_complete(row: sqlite3.Row) -> bool:
+    """**這一列的能失敗示範齊不齊**。"""
+    return verification_demo_complete(row["can_fail_demo"])
+
+
+def _verification_guard(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
+                        payload: Dict[str, Any], project_root: str) -> List[str]:
+    """**引用守衛**（10.5d）：改了受檢驗的程式碼 → 交件必須引用檢查結果。
+
+    **只在這個專案有登記檢查時才管**——沒登記就沒有東西可引用，
+    不該把不相干的專案擋下來（錨點是給「引擎自己在改的那個專案」用的）。
+
+    **判定期（寫死）**：引用時**先判能失敗示範、再判過期**——
+    兩條都中時只回能失敗示範那條，避免退件訊息互相矛盾。
+    """
+    rows = conn.execute(
+        "SELECT * FROM verification_checks ORDER BY id").fetchall()
+    if not rows:
+        return []
+
+    touched = [path for path in _relative_paths(payload)
+               if path in VERIFICATION_COVERED_FILES]
+    refs = payload.get("verification_refs")
+    ref_ids: List[int] = []
+    if isinstance(refs, list):
+        for item in refs:
+            if isinstance(item, bool):
+                continue
+            try:
+                ref_ids.append(int(item))
+            except (TypeError, ValueError):
+                continue
+
+    if not touched and not ref_ids:
+        return []
+
+    if not ref_ids:
+        # **改了涵蓋檔案卻沒引用任何檢查**。
+        return [GAP_VERIFICATION_REF_MISSING]
+
+    # **過期偵測先跑**（10.5c）：引用當下重算雜湊，程式改了就是過期。
+    if project_root:
+        from fbf_engine import engine as _engine
+        _engine.refresh_verification_staleness(conn, project_root)
+
+    gaps: List[str] = []
+    for ref_id in ref_ids:
+        row = conn.execute("SELECT * FROM verification_checks WHERE id = ?",
+                           (ref_id,)).fetchone()
+        if row is None:
+            gaps.append(GAP_VERIFICATION_STALE_CITED)
+            continue
+        # **先判能失敗示範**（寫死的判定期：兩條都中時只回這條）。
+        if not _demo_is_complete(row):
+            gaps.append(GAP_VERIFICATION_CAN_FAIL_MISSING)
+            continue
+        if row["status"] != "active" or (row["last_result"] or "") != "pass":
+            gaps.append(GAP_VERIFICATION_STALE_CITED)
+            continue
+        # **引用當下重算雜湊**：與存著的不同就是過期。
+        if project_root:
+            from fbf_engine import engine as _engine
+            current = _engine.verification_covered_hashes(
+                project_root, json.loads(row["covered_files"] or "[]"))
+            stored = json.loads(row["covered_hashes"] or "{}")
+            if any(stored.get(key) != value for key, value in current.items()):
+                gaps.append(GAP_VERIFICATION_STALE_CITED)
+                continue
+    return gaps
+
+
+def explain_verification(conn: sqlite3.Connection, payload: Dict[str, Any],
+                          project_root: str = "") -> List[Dict[str, str]]:
+    """**引用守衛的逐條說明**（退件時唸給角色聽）。
+
+    **只回引擎既有的 detail 形狀**（code／field／problem／standard／example）——
+    退件 LOG 照那個形狀寫；回別的形狀會讓寫檔的地方壞掉。
+
+    只在真的有驗證缺口時才說——沒缺口不要印空段落。
+    """
+    gaps = _verification_guard(conn, {"id": ""}, "", payload, project_root)
+    if not gaps:
+        return []
+    refs = payload.get("verification_refs")
+    ref_ids: List[int] = []
+    if isinstance(refs, list):
+        ref_ids.extend(int(item) for item in refs
+                       if isinstance(item, int) and not isinstance(item, bool))
+    details: List[Dict[str, str]] = []
+    for ref_id in ref_ids:
+        row = conn.execute("SELECT * FROM verification_checks WHERE id = ?",
+                           (ref_id,)).fetchone()
+        if row is None:
+            details.append(_explain_detail(
+                GAP_VERIFICATION_STALE_CITED, "verification_refs",
+                "檢查 #%d 這筆編號不存在。" % ref_id,
+                "只能引用 `verification_checks` 裡真的有的編號。",
+                "先跑 `fbflow_verification_run` 看有哪些檢查可用。"))
+        elif not _demo_is_complete(row):
+            details.append(_explain_detail(
+                GAP_VERIFICATION_CAN_FAIL_MISSING, "verification_refs",
+                "檢查 #%d 還沒證明抓得到壞掉的程式（缺能失敗示範四欄）。" % ref_id,
+                "能失敗示範四欄：variant／counterexample／command／observed_exit，"
+                "而且 observed_exit 必須非零。",
+                "先跑 `fbflow_verification_run` 產生示範紀錄，再引用它。"))
+        else:
+            details.append(_explain_detail(
+                GAP_VERIFICATION_STALE_CITED, "verification_refs",
+                "檢查 #%d 不可用：狀態=%s、上次結果=%s%s。"
+                % (ref_id, row["status"], row["last_result"] or "(沒跑過)",
+                   "（涵蓋的函式原始碼改過 → 已過期）"
+                   if row["status"] != "active" else ""),
+                "只能引用 `active` 且上次重跑通過的檢查。",
+                "先跑 `fbflow_verification_run` 重跑通過，再引用它。"))
+    if GAP_VERIFICATION_REF_MISSING in gaps:
+        details.append(_explain_detail(
+            GAP_VERIFICATION_REF_MISSING, "verification_refs",
+            "這次交件改動了受檢驗的檔案（%s），但沒有引用任何檢查。"
+            % "、".join(VERIFICATION_COVERED_FILES),
+            "改了受檢驗的檔案 → `verification_refs` 至少要有一筆。",
+            "跑 `fbflow_verification_run` 重跑通過，把檢查編號填進 `verification_refs`。"))
+    return details
+
+
 def check_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
                 payload: Dict[str, Any],
                 project_root: str = "",
@@ -2821,6 +5016,17 @@ def check_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
             gaps.extend(GAP_RESULT_EVIDENCE_MISSING if gap == GAP_EVIDENCE_MISSING else gap
                         for gap in evidence_gaps)
             item["evidence"] = registered[0] if registered else {}
+
+    # **9.3 閘門 1**：施工交件前的靜態檢查結果（**只在有義務的專案擋**）。
+    #
+    # 沒有靜態檢查義務的專案（其他語言、還沒建設定檔）→ **完全不擋**，
+    # 既有交件不受影響。
+    if stage in (BUILD, REWORK_BUILD) and project_root:
+        gaps.extend(lint_build_guard(project_root, payload))
+
+    # **引用守衛**（10.5d）：交件改了受檢驗的檔案 → 必須引用檢查結果。
+    if stage in VERIFICATION_GUARD_STAGES:
+        gaps.extend(_verification_guard(conn, work, stage, payload, project_root))
 
     # 交接檔必備（規格第 9 節：狀態變更時未提供 handoff，守衛退件）
     if WORK_STATES.get(stage, {}).get("handoff_required"):
@@ -3313,12 +5519,10 @@ def explain_form(stage: str, payload: Dict[str, Any],
             item_code = ITEM_GAP_CODES.get(field, code)
             for index, item in enumerate(value):
                 data = _as_dict(item)
-                for sub in ITEM_REQUIRED.get(field, list(spec.get("item_fields") or [])):
-                    if _is_empty(data.get(sub)):
-                        details.append(_explain_detail(
+                details.extend(_explain_detail(
                             item_code, "%s[%d].%s" % (field, index, sub),
                             "缺漏（這一項沒有這個欄位，或值是空的）",
-                            standard_of(sub, {}), example_of(sub)))
+                            standard_of(sub, {}), example_of(sub)) for sub in ITEM_REQUIRED.get(field, list(spec.get("item_fields") or [])) if _is_empty(data.get(sub)))
         elif kind == "object":
             if not isinstance(value, dict):
                 details.append(_explain_detail(
@@ -3326,11 +5530,9 @@ def explain_form(stage: str, payload: Dict[str, Any],
                     "格式不對：標準是物件（key: value），你給的是%s" % _typename(value),
                     standard, example))
                 continue
-            for sub in OBJECT_REQUIRED.get(field, list(spec.get("item_fields") or [])):
-                if _is_empty(value.get(sub)):
-                    details.append(_explain_detail(
+            details.extend(_explain_detail(
                         code, "%s.%s" % (field, sub), "缺漏（沒有這個欄位，或值是空的）",
-                        standard_of(sub, {}), example_of(sub)))
+                        standard_of(sub, {}), example_of(sub)) for sub in OBJECT_REQUIRED.get(field, list(spec.get("item_fields") or [])) if _is_empty(value.get(sub)))
         elif kind == "number":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 details.append(_explain_detail(
@@ -3494,6 +5696,12 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
                                   "approved_by": approval.get("approved_by") or "",
                                   "old_threshold": (old.get(check_id) or {}).get("threshold"),
                                   "new_threshold": new_threshold})
+            # **10.6b：門檻修訂核准被使用 → 自動記一列**
+            # （這是一次「放寬門檻」的岔路決定，事後要查得到誰核准、為什麼）。
+            log_auto_decision(conn, work, stage, "門檻修訂核准被使用",
+                              "人已核准的門檻修訂在這一棒被使用"
+                              "（check %s；核准理由：%s）"
+                              % (check_id, approval.get("reason") or "未寫"))
         selection = data.get("selection", {})
         conn.execute(
             "UPDATE works SET selection = ?, updated_at = ? WHERE id = ?",
@@ -3511,13 +5719,14 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
 
     elif stage == VERIFY:
         round_no = current_round(work)
+        code = project.current_code(conn)
         for item in data.get("results", []):
             ev = item.get("evidence") or {}
             evidence_id = ev.get("id") or None
             conn.execute(
                 store.SQL_RESULT_UPSERT,
                 (work_id, item["id"], round_no, item["status"], item["reason"],
-                 evidence_id, store.now()))
+                 evidence_id, code, store.now()))
 
     elif stage == ADJUDICATE:
         if data.get("action") == "close":
@@ -3526,6 +5735,10 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
             # **結案時把可重用的經驗寫進 WI 表**（2026-11-26 使用者裁決）。
             # 沒有就完全不寫——不製造噪音是這張表能被信任的前提。
             store_instructions(conn, work_id, data.get("instructions") or [])
+            # **10.6b：裁決分支自動記一列**（結案這一邊）。
+            log_auto_decision(conn, work, stage, "裁決：結案",
+                              "這一棒驗收通過，裁決結案（理由：%s）"
+                              % (_text(data.get("close_reason")) or "未寫理由"))
         else:
             # **寫 payload 的值**（不是讀 work 裡的舊值）。
             # 原本是 `(_text(work.get("rework_reason")) or None, work.get("rework_type"), ...)`
@@ -3537,6 +5750,11 @@ def apply_stage(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
                 (_text(data.get("rework_reason")) or None,
                  _text(data.get("rework_type")) or None,
                  store.now(), work_id))
+            # **10.6b：裁決分支自動記一列**（退回重工這一邊）。
+            log_auto_decision(conn, work, stage, "裁決：退回重工",
+                              "這一棒驗收沒過，退回重工（%s；理由：%s）"
+                              % (_text(data.get("rework_type")) or "未寫類型",
+                                 _text(data.get("rework_reason")) or "未寫理由"))
 
 
 # ---------------------------------------------------------------- 門檻比較
@@ -3822,10 +6040,16 @@ def next_state_for(conn: sqlite3.Connection, work: Dict[str, Any],
     if stage == ADJUDICATE:
         action = data.get("action")
         if action == "close":
+            if not can_transition(ADJUDICATE, CLOSED):
+                return None, {}
             return CLOSED, {}
         if action == "rework":
+            if not can_transition(ADJUDICATE, REWORK_DESIGN):
+                return None, {}
             return REWORK_DESIGN, {"rework_count": int(work.get("rework_count") or 0) + 1}
         # review
+        # **review 的退回目標（設計／驗收方式設計）不在 `WORK_TRANSITIONS` 裡**——
+        # 那是「重新檢討」這條路，不是表上的轉移；拿表去擋它會擋掉既有行為。
         remedy = _text(data.get("remedy")).lower()
         diagnosis = _text(data.get("diagnosis")).lower()
         if remedy == REMEDY_HALT:
@@ -3841,6 +6065,10 @@ def next_state_for(conn: sqlite3.Connection, work: Dict[str, Any],
             "rework_count": 0,
         }
     target = WORK_STATES.get(stage, {}).get("next")
+    # **轉移判定改呼叫 `can_transition`**（10.5b）：不合法就不推進
+    # （回空目標＝工單停在原狀態，**不改既有合法轉移的行為**）。
+    if target and not can_transition(stage, target):
+        return None, {}
     return target, {}
 
 
@@ -3904,6 +6132,154 @@ def issue_stage_contract(state: str) -> Dict[str, Any]:
     }
 
 
+def check_post_close_answers(answers: Any, evidence_ids: List[str]
+                             ) -> List[str]:
+    """**結案後復盤交件的守衛**（2026-12-31 完整規劃 6.3a、7.3a、7.3b）。
+
+    **兩條規則**：
+
+    1. **每條建議都要引用證據編號**（`evidence_refs` 至少一筆）。
+       引用不存在的編號 → 退件。例外：**使用者原話直接提出的建議**
+       免引用，但 `evidence_refs` **必須填 `["user"]`** 且 `user_words` 有內容
+       ——「免引用」是免掉**指向證據編號**，不是免掉整個欄位
+       （免掉整個欄位就分不出「這條有證據」與「這條沒證據」）。
+    2. **空答案要分得出「使用者明確不要」與「沒問」**：
+       某類沒有建議又沒宣告不要 → 退件 `post_close.declined_undeclared`。
+       `declined` 的元素只能是那三個合法值，寫別的也是退件。
+
+    回傳缺口代碼清單（空清單＝通過）。
+    """
+    gaps: List[str] = []
+    payload = answers if isinstance(answers, dict) else {}
+    valid_ids = set(evidence_ids or [])
+
+    def _check_refs(item: Dict[str, Any], label: str) -> None:
+        refs_raw = item.get("evidence_refs")
+        refs = [str(x).strip() for x in (refs_raw if isinstance(refs_raw, list) else [])
+                if str(x).strip()]
+        words = _text(item.get("user_words"))
+        if not refs:
+            # **原話直接提出的也必須明示來源**——填 `["user"]`。
+            gaps.append(GAP_POST_CLOSE_EVIDENCE_REF_MISSING)
+            return
+        if refs == ["user"]:
+            if not words:
+                gaps.append(GAP_POST_CLOSE_EVIDENCE_REF_MISSING)
+            return
+        gaps.extend(GAP_POST_CLOSE_EVIDENCE_REF_MISSING for ref in refs if ref not in valid_ids)
+
+    for key in (PCR_MCP, PCR_SKILL):
+        items = payload.get(key)
+        if isinstance(items, dict):
+            items = [items]
+        for item in (items if isinstance(items, list) else []):
+            if isinstance(item, dict):
+                _check_refs(item, key)
+
+    new_skill = payload.get(PCR_NEW_SKILL)
+    if isinstance(new_skill, dict):
+        new_skill = [new_skill]
+    for item in (new_skill if isinstance(new_skill, list) else []):
+        if isinstance(item, dict):
+            _check_refs(item, PCR_NEW_SKILL)
+
+    # **空答案區分**：某類沒建議，必須在 `declined` 裡宣告使用者說不要。
+    declined_raw = payload.get("declined")
+    declined = [str(x).strip() for x in (declined_raw if isinstance(declined_raw, list)
+                                         else []) if str(x).strip()]
+    gaps.extend(GAP_POST_CLOSE_DECLINED_UNDECLARED for name in declined if name not in PCR_ANSWERS)
+    for key in PCR_ANSWERS:
+        items = payload.get(key)
+        if isinstance(items, dict):
+            items = [items]
+        has_items = bool(isinstance(items, list) and items)
+        if not has_items and key not in declined:
+            gaps.append(GAP_POST_CLOSE_DECLINED_UNDECLARED)
+    return sorted(set(gaps))
+
+
+def explain_post_close_gaps(answers: Any, evidence_ids: List[str]) -> List[Dict[str, str]]:
+    """**逐條指名**：哪條建議、哪個編號不存在（6.3a 的說明要求）。
+
+    回傳一串 `{field, problem, standard, example}`——
+    與既有退件說明同一個形狀（見 `explain_form`）。
+    """
+    details: List[Dict[str, str]] = []
+    payload = answers if isinstance(answers, dict) else {}
+    valid_ids = set(evidence_ids or [])
+
+    def _describe(key: str, index: int, item: Dict[str, Any]) -> None:
+        refs_raw = item.get("evidence_refs")
+        refs = [str(x).strip() for x in (refs_raw if isinstance(refs_raw, list) else [])
+                if str(x).strip()]
+        words = _text(item.get("user_words"))
+        label = "%s[%d]" % (key, index)
+        if not refs:
+            details.append({
+                "field": label,
+                "problem": "這條建議沒有 evidence_refs（引用證據編號）。",
+                "standard": "每條建議都要帶證據編號（例如 [\"E1\"]）；"
+                            "使用者原話直接提出的填 [\"user\"] 並附 user_words。",
+                "example": '{"suggestion": "…", "evidence_refs": ["E1"],'
+                           ' "user_words": "使用者原話"}',
+            })
+            return
+        unknown = [ref for ref in refs if ref != "user" and ref not in valid_ids]
+        if unknown:
+            details.append({
+                "field": label,
+                "problem": "引用了不存在的證據編號：%s。" % "、".join(unknown),
+                "standard": "evidence_refs 的每個編號都要是本輪證據包裡存在的編號。",
+                "example": '{"evidence_refs": ["E1", "E4"]}',
+            })
+        if refs == ["user"] and not words:
+            details.append({
+                "field": label,
+                "problem": "填了 [\"user\"] 卻沒有 user_words（使用者的原話）。",
+                "standard": "來源是使用者時要附上使用者對這條的原話。",
+                "example": '{"evidence_refs": ["user"], "user_words": "同意"}',
+            })
+
+    for key in (PCR_MCP, PCR_SKILL):
+        items = payload.get(key)
+        if isinstance(items, dict):
+            items = [items]
+        for index, item in enumerate(items if isinstance(items, list) else []):
+            if isinstance(item, dict):
+                _describe(key, index, item)
+
+    new_skill = payload.get(PCR_NEW_SKILL)
+    if isinstance(new_skill, dict):
+        new_skill = [new_skill]
+    for index, item in enumerate(new_skill if isinstance(new_skill, list) else []):
+        if isinstance(item, dict):
+            _describe(PCR_NEW_SKILL, index, item)
+
+    declined_raw = payload.get("declined")
+    declined = [str(x).strip() for x in (declined_raw if isinstance(declined_raw, list)
+                                         else []) if str(x).strip()]
+    details.extend({
+                "field": "declined",
+                "problem": "declined 裡有不合法的值：%s。" % name,
+                "standard": "只能填 %s。" % "／".join(PCR_ANSWERS),
+                "example": '["mcp_improvements", "new_skill"]',
+            } for name in declined if name not in PCR_ANSWERS)
+    for key in PCR_ANSWERS:
+        items = payload.get(key)
+        if isinstance(items, dict):
+            items = [items]
+        has_items = bool(isinstance(items, list) and items)
+        if not has_items and key not in declined:
+            details.append({
+                "field": "declined",
+                "problem": "%s 沒有建議，也沒宣告使用者說不要。" % key,
+                "standard": "沒有建議的類別必須在 declined 裡列出"
+                            "（分得出「使用者明確不要」與「沒問」）。",
+                "example": '["mcp_improvements", "skill_improvements", "new_skill"]',
+            })
+    return details
+
+
 def last_rejection(conn: sqlite3.Connection, kind: str,
                    target_id: str) -> Dict[str, Any]:
     """最近一次退件（退件之後還沒重交並通過的）——**結構化**。
@@ -3916,13 +6292,13 @@ def last_rejection(conn: sqlite3.Connection, kind: str,
     """
     column = "work_id" if kind == "work" else "issue_id"
     row = conn.execute(
-        "SELECT id, stage, gaps FROM submissions"
+        "SELECT id, stage, gaps FROM submissions"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
         " WHERE %s = ? AND status = 'rejected' ORDER BY id DESC LIMIT 1" % column,
         (target_id,)).fetchone()
     if row is None:
         return {}
     later = conn.execute(
-        "SELECT COUNT(*) AS n FROM submissions WHERE %s = ? AND status = 'applied'"
+        "SELECT COUNT(*) AS n FROM submissions WHERE %s = ? AND status = 'applied'"  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
         " AND id > ?" % column, (target_id, row["id"])).fetchone()["n"]
     if later:
         return {}   # 退件之後已經重交並通過 → 不用再提
@@ -3947,3 +6323,504 @@ def last_rejection(conn: sqlite3.Connection, kind: str,
                 gap_details = [d for d in raw_details if isinstance(d, dict)]
     return {"submission_id": row["id"], "stage": row["stage"],
             "gaps": gaps, "error": detail, "gap_details": gap_details}
+
+
+# ---------------------------------------------------------------- 只追加決策紀錄（10.6）
+#
+# **只追加是硬規則**：寫錯了不准改、不准刪，補一列新的取代舊列，舊列留著。
+# 資料庫層有兩個觸發器擋著（`store.py` 的 `execution_log_no_update`／
+# `execution_log_no_delete`），引擎層**只有這一個寫入入口**
+# （`append_execution_log`）——沒有更新、沒有刪除的函式、沒有後門。
+#
+# **這張表是證據，不是狀態正本**：工單狀態仍以 `works` 表為準。
+
+#: **本輪執行標記**存在 `settings` 的哪個鍵（規格 10.6a）。
+LOG_RUN_MARKER_KEY = "execution_run_marker"
+
+#: **起始標記列**的固定形狀（規格 10.6a 寫死，不要發明別的值）。
+LOG_STAGE_RUN_START = "run_start"
+LOG_START_DECISION = "本輪執行開始"
+#: 起始列的 `reason`：**新專案代碼**（輪次換了）或**標記遺失**（標記不見了）。
+LOG_START_REASON_NEW_CODE = "新專案代碼"
+LOG_START_REASON_MARKER_LOST = "標記遺失"
+
+#: **審查列**的固定形狀（規格 10.6d）。
+LOG_STAGE_REVIEW = "review"
+LOG_REVIEW_DECISION_PREFIX = "跨模型審查："
+#: 「無需注意」**只有這四個字**才算（多一個字少一個字都不算）。
+LOG_REVIEW_NO_ATTENTION = "無需注意"
+LOG_REVIEW_PASS = "pass"  # noqa: S105  # 理由：這是審查列的狀態字串，不是密碼
+LOG_REVIEW_ATTENTION = "attention"
+#: 目前模型名在 `settings` 的哪個鍵——**該鍵不存在時跳過**「同一模型自審」那一判。
+LOG_CURRENT_MODEL_KEY = "current_model"
+
+#: **對帳補記列**的固定形狀（規格 10.6c）。
+LOG_STAGE_RECONCILIATION = "reconciliation"
+LOG_RECONCILIATION_OUTCOME = "backfilled"
+#: 補記的 `reason` 必須寫上這四個字（外加原決定時間）。
+LOG_RECONCILIATION_REASON_MARK = "結案對帳補記"
+
+#: **岔路決定列**＝`stage` 不是這三個的列（其餘都要證據指標與理由）。
+LOG_SPECIAL_STAGES = (LOG_STAGE_RUN_START, LOG_STAGE_REVIEW, LOG_STAGE_RECONCILIATION)
+
+#: 交件時 `log_reconciliation` 每筆的 `status` 三選一（規格 10.6c）。
+LOG_RECONCILIATION_STATUSES = ("logged", "backfilled", "not_a_decision")
+
+#: 對帳清單帶進提示詞時，**最多帶幾列本輪紀錄**（超過就帶最近的並註明截斷）。
+LOG_PROMPT_ROW_LIMIT = 100
+
+
+def execution_log_project_root(conn: sqlite3.Connection) -> str:
+    """這條連線的**專案根**（`store.connect` 記在連線上）。"""
+    return store.project_root_of(conn)
+
+
+def current_execution_marker(conn: sqlite3.Connection) -> str:
+    """**本輪執行標記**（沒有就空字串）。"""
+    return store.get_setting(conn, LOG_RUN_MARKER_KEY, "")
+
+
+def _log_safe_path(project_root: str, rel: str) -> Optional[str]:
+    """把相對路徑接在專案根底下。
+
+    **絕對路徑或含上層目錄符號 → None**（規格 10.6b：路徑安全規則）。
+    """
+    text = str(rel or "").strip().replace("\\", "/")
+    if not text or text.startswith("/"):
+        return None
+    if re.match(r"^[A-Za-z]:", text):
+        return None            # Windows 的絕對路徑（磁碟代號開頭）
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return os.path.join(project_root, *parts)
+
+
+def _log_file_lines(path: str) -> int:
+    """這個檔案有幾行（讀不到 → 0）。"""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return 0
+    if not data:
+        return 0
+    count = data.count(b"\n")
+    if not data.endswith(b"\n"):
+        count += 1
+    return count
+
+
+def _log_git_dir(project_root: str) -> str:
+    """這個專案是不是**版本庫**（回 .git 目錄；不是 → 空字串）。"""
+    if not project_root or not os.path.isdir(project_root):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", project_root, "rev-parse", "--git-dir"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def _log_commit_exists(project_root: str, sha: str) -> bool:
+    """**這個提交真的存在嗎**（`git cat-file -e`）。"""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", project_root, "cat-file", "-e", sha],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _log_head_commit(project_root: str) -> str:
+    """目前 HEAD 的提交編號（不是版本庫 → 空字串）。"""
+    if not _log_git_dir(project_root):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", project_root, "rev-parse", "HEAD"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def execution_log_evidence_problem(project_root: str, evidence_ref: str) -> str:
+    """**證據指標解不開的原因**（空字串＝解得開）。
+
+    三種格式（規格 10.6b 寫死，其他一律不收）：
+    1. `commit:<提交編號>`——7 到 40 個十六進位字元；版本庫要**實查**。
+    2. `file:<相對路徑>:<行號>`——檔案存在、行號是正整數且不超過總行數。
+    3. `artifact:<相對路徑>`——檔案存在且大小大於零。
+    """
+    ref = str(evidence_ref or "").strip()
+    if not ref:
+        return "證據指標是空的"
+    if ref.startswith("commit:"):
+        sha = ref[len("commit:"):].strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+            return ("commit:%s 不是合法的提交編號"
+                    "（要 7 到 40 個十六進位字元）" % sha)
+        if not _log_git_dir(project_root):
+            # **不是版本庫 → 只驗格式**（引擎會在 outcome 註明「提交未驗證（非版本庫）」）。
+            return ""
+        if not _log_commit_exists(project_root, sha):
+            return "commit:%s 查不到這個提交（git cat-file -e 失敗）" % sha
+        return ""
+    if ref.startswith("file:"):
+        rest = ref[len("file:"):]
+        if ":" not in rest:
+            return "file: 指標要寫成「file:<相對路徑>:<行號>」"
+        path_text, line_text = rest.rsplit(":", 1)
+        full = _log_safe_path(project_root, path_text)
+        if full is None:
+            return ("file:%s 的路徑不合法——要相對路徑，"
+                    "不准絕對路徑、不准有上層目錄符號" % path_text)
+        if not line_text.isdigit() or int(line_text) <= 0:
+            return "file:%s:%s 的行號不是正整數" % (path_text, line_text)
+        if not os.path.isfile(full):
+            return "file:%s 找不到這個檔案" % path_text
+        lines = _log_file_lines(full)
+        if int(line_text) > lines:
+            return ("file:%s:%s 超出檔案總行數（這個檔案只有 %d 行）"
+                    % (path_text, line_text, lines))
+        return ""
+    if ref.startswith("artifact:"):
+        path_text = ref[len("artifact:"):].strip()
+        full = _log_safe_path(project_root, path_text)
+        if full is None:
+            return ("artifact:%s 的路徑不合法——要相對路徑，"
+                    "不准絕對路徑、不准有上層目錄符號" % path_text)
+        if not os.path.isfile(full):
+            return "artifact:%s 找不到這個檔案" % path_text
+        if os.path.getsize(full) <= 0:
+            return "artifact:%s 是空檔案（大小要大於零）" % path_text
+        return ""
+    return ("證據指標「%s」格式不對——只能用 commit:<提交編號>、"
+            "file:<相對路徑>:<行號>、artifact:<相對路徑> 三種" % ref)
+
+
+def _execution_log_check(conn: sqlite3.Connection, project_root: str,
+                         payload: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """**這一列能不能寫**——回傳 `[(缺口代碼, 人看得懂的說明)]`（空＝可以寫）。"""
+    data = payload if isinstance(payload, dict) else {}
+    stage = str(data.get("stage") or "").strip()
+    reason = str(data.get("reason") or "").strip()
+    evidence_ref = str(data.get("evidence_ref") or "").strip()
+    problems: List[Tuple[str, str]] = []
+
+    if stage not in LOG_SPECIAL_STAGES:
+        # **岔路決定列**：證據指標與理由都是必填。
+        if not evidence_ref:
+            problems.append((GAP_LOG_EVIDENCE_UNRESOLVABLE,
+                             "這一列是岔路決定（stage=%s），缺 evidence_ref"
+                             % (stage or "（未標）")))
+        if not reason:
+            problems.append((GAP_LOG_EVIDENCE_UNRESOLVABLE,
+                             "這一列是岔路決定（stage=%s），缺 reason（為什麼這樣選）"
+                             % (stage or "（未標）")))
+
+    if evidence_ref:
+        problem = execution_log_evidence_problem(project_root, evidence_ref)
+        if problem:
+            problems.append((GAP_LOG_EVIDENCE_UNRESOLVABLE, problem))
+
+    supersedes_id = data.get("supersedes_id")
+    if supersedes_id not in (None, ""):
+        try:
+            target_id = int(supersedes_id)
+        except (TypeError, ValueError):
+            target_id = 0
+        row = conn.execute(
+            "SELECT id, run_marker, stage FROM execution_log WHERE id = ?",
+            (target_id,)).fetchone()
+        if row is None:
+            problems.append((GAP_LOG_SUPERSEDE_UNKNOWN,
+                             "supersedes_id=%s 指向的紀錄列不存在" % target_id))
+        else:
+            marker = str(data.get("run_marker") or "")
+            if marker and str(row["run_marker"] or "") != marker:
+                problems.append((GAP_LOG_SUPERSEDE_UNKNOWN,
+                                 "supersedes_id=%s 屬於別輪（%s）——"
+                                 "不准跨輪取代舊輪紀錄"
+                                 % (target_id, row["run_marker"])))
+            if str(row["stage"] or "") == LOG_STAGE_RUN_START:
+                problems.append((GAP_LOG_SUPERSEDE_UNKNOWN,
+                                 "supersedes_id=%s 指向本輪的起始標記列——"
+                                 "起始列不可被取代" % target_id))
+    return problems
+
+
+def execution_log_gaps(conn: sqlite3.Connection, project_root: str,
+                       payload: Dict[str, Any]) -> List[str]:
+    """**這一列能不能寫**——回傳缺口代碼清單（空＝可以寫）。
+
+    規格 10.6b：`append_execution_log` 寫入前先跑它，不過就整列拒寫。
+    """
+    codes: List[str] = []
+    for code, _text in _execution_log_check(conn, project_root, payload):
+        if code not in codes:
+            codes.append(code)
+    return codes
+
+
+def _log_write_row(conn: sqlite3.Connection, marker: str, stage: str,
+                   work_id: Optional[str], decision: str, reason: str,
+                   evidence_ref: str, outcome: str,
+                   supersedes_id: Optional[int]) -> int:
+    """**寫一列**（`ts` 引擎自己填——交件不准帶時間）。"""
+    cur = conn.execute(
+        "INSERT INTO execution_log(ts, run_marker, stage, work_id, decision, reason,"
+        " evidence_ref, outcome, supersedes_id) VALUES (?,?,?,?,?,?,?,?,?)",
+        (store.now(), marker, stage or None, work_id or None, decision,
+         reason or None, evidence_ref or None, outcome or None,
+         None if supersedes_id in (None, "") else int(supersedes_id)))
+    return int(cur.lastrowid)
+
+
+def _log_has_start_row(conn: sqlite3.Connection, marker: str) -> bool:
+    """本輪的**起始標記列**寫過了嗎。"""
+    row = conn.execute(
+        "SELECT id FROM execution_log WHERE run_marker = ? AND stage = ? LIMIT 1",
+        (marker, LOG_STAGE_RUN_START)).fetchone()
+    return row is not None
+
+
+def ensure_execution_run(conn: sqlite3.Connection) -> str:
+    """**確保本輪有起始標記列**——回傳本輪標記。
+
+    規格 10.6a：每一輪執行開始時，引擎先寫一列起始標記，才准寫其他列。
+    - 專案代碼變更或標記不存在 → 產生新標記 `<專案代碼>@<起始時間>` 並寫起始列。
+    - 標記還在但起始列不見了 → 補回起始列（同一輪不重複寫）。
+    """
+    # **先看有沒有既有的專案代碼**——全新專案（第一次跑）算「新專案代碼」，
+    # 已經有代碼卻不見標記才算「標記遺失」。
+    previous_code = store.get_setting(conn, "project_code", "")
+    code = project.current_code(conn)
+    marker = current_execution_marker(conn)
+    reason = ""
+    if not marker:
+        reason = (LOG_START_REASON_NEW_CODE if not previous_code
+                  else LOG_START_REASON_MARKER_LOST)
+    elif not marker.startswith(code + "@"):
+        reason = LOG_START_REASON_NEW_CODE
+    if reason:
+        marker = "%s@%s" % (code, store.now())
+        store.set_setting(conn, LOG_RUN_MARKER_KEY, marker)
+        _log_write_row(conn, marker, LOG_STAGE_RUN_START, None, LOG_START_DECISION,
+                       reason, "", "", None)
+        return marker
+    if not _log_has_start_row(conn, marker):
+        _log_write_row(conn, marker, LOG_STAGE_RUN_START, None, LOG_START_DECISION,
+                       LOG_START_REASON_MARKER_LOST, "", "", None)
+    return marker
+
+
+def append_execution_log(conn: sqlite3.Connection, stage: str, decision: str,
+                         reason: str = "", evidence_ref: str = "",
+                         work_id: Optional[str] = None, outcome: str = "",
+                         supersedes_id: Optional[int] = None) -> int:
+    """**全引擎唯一的紀錄寫入入口**——回傳新列的編號。
+
+    規格 10.6a／10.6b：
+    - `ts` 與 `run_marker` **引擎自己填**（交件不准帶時間、不准帶標記）。
+    - 寫任何列之前先確保本輪起始標記列已寫（沒有就**自動補**）。
+    - 寫入前先跑 `execution_log_gaps`；不過就**整列拒寫**並回缺口代碼
+      （以 `ValueError` 帶出缺口代碼，與本專案其他守衛同一套）。
+    """
+    decision_text = str(decision or "").strip()
+    if not decision_text:
+        raise ValueError("decision 不能空白（一句話寫明決定了什麼）")
+    stage_text = str(stage or "").strip()
+    reason_text = str(reason or "").strip()
+    evidence_text = str(evidence_ref or "").strip()
+    work_text = str(work_id or "").strip() or None
+    outcome_text = str(outcome or "").strip()
+    supersedes: Optional[int] = None
+    if supersedes_id not in (None, ""):
+        supersedes = int(supersedes_id)
+
+    # 1. 本輪標記（沒有就先補起始列——不要讓呼叫端自己記得）。
+    marker = ensure_execution_run(conn)
+    project_root = execution_log_project_root(conn)
+
+    # 2. **非版本庫的提交要註明沒驗過**（不要假裝驗過）。
+    if evidence_text.startswith("commit:") and not _log_git_dir(project_root):
+        outcome_text = ("%s 提交未驗證（非版本庫）" % outcome_text).strip()
+
+    payload: Dict[str, Any] = {
+        "stage": stage_text, "decision": decision_text, "reason": reason_text,
+        "evidence_ref": evidence_text, "work_id": work_text,
+        "outcome": outcome_text, "supersedes_id": supersedes,
+        "run_marker": marker,
+    }
+    # 3. 守衛：不過就**整列拒寫**。
+    problems = _execution_log_check(conn, project_root, payload)
+    if problems:
+        raise ValueError("%s：%s" % (problems[0][0],
+                                     "；".join(text for _code, text in problems)))
+
+    # 4. 落表。
+    return _log_write_row(conn, marker, stage_text, work_text, decision_text,
+                          reason_text, evidence_text, outcome_text, supersedes)
+
+
+def execution_log_review_problem(conn: sqlite3.Connection, reviewer_model: str,
+                                 reason: str, outcome: str) -> str:
+    """**審查列形狀對不對**——回傳問題說明（空字串＝可以寫）。
+
+    規格 10.6d：
+    - `decision` 固定「跨模型審查：<審查者模型名>」。
+    - `reason` 寫需注意段落清單，或**恰好**等於「無需注意」四個字。
+    - `outcome` 只能 `pass`／`attention`；reason 是「無需注意」→ 必須 pass；
+      outcome 是 attention → reason 不准是「無需注意」。
+    - 審查者模型名不准與 `settings` 鍵 `current_model` 相同
+      （**該鍵不存在時跳過這一判**）。
+    """
+    model = str(reviewer_model or "").strip()
+    reason_text = str(reason or "").strip()
+    outcome_text = str(outcome or "").strip()
+    if not model:
+        return "審查列要寫審查者模型名（decision 固定「跨模型審查：<審查者模型名>」）"
+    if not reason_text:
+        return ("審查列的 reason 要寫需注意段落清單，"
+                "或恰好「無需注意」四個字")
+    if outcome_text not in (LOG_REVIEW_PASS, LOG_REVIEW_ATTENTION):
+        return ("審查列的 outcome 只能是 pass（無需注意）或 attention（有需注意段落）")
+    if outcome_text == LOG_REVIEW_PASS and reason_text != LOG_REVIEW_NO_ATTENTION:
+        return ("outcome 是 pass 時，reason 必須**恰好**是「無需注意」四個字"
+                "（多一個字少一個字都不算）")
+    if outcome_text == LOG_REVIEW_ATTENTION and reason_text == LOG_REVIEW_NO_ATTENTION:
+        return "outcome 是 attention 時，reason 不准是「無需注意」——要寫清楚哪一段要注意什麼"
+    current_model = store.get_setting(conn, LOG_CURRENT_MODEL_KEY, "")
+    if current_model and model == current_model:
+        return ("審查者模型「%s」跟目前模型相同——不准自己審自己，"
+                "要找另一個模型審" % model)
+    return ""
+
+
+def execution_log_rows(conn: sqlite3.Connection, project_code: str = "",
+                       limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    """**本輪未被取代的紀錄列**（由舊到新）。
+
+    被取代的列**不刪**，但對帳與審查只看**未被取代**的列
+    （同一列被取代多次時以最新一列為準）。
+
+    `project_code` 給了 → 取**這一輪**（專案代碼）的紀錄；
+    沒給 → 取**當前標記**那一輪。
+    """
+    rows = conn.execute(
+        "SELECT id, ts, run_marker, stage, work_id, decision, reason, evidence_ref,"
+        " outcome FROM execution_log ORDER BY id").fetchall()
+    superseded = {int(row["supersedes_id"]) for row in conn.execute(
+        "SELECT supersedes_id FROM execution_log WHERE supersedes_id IS NOT NULL")
+        if row["supersedes_id"] is not None}
+    if project_code:
+        prefix = project_code + "@"
+    else:
+        prefix = current_execution_marker(conn)
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        marker = str(row["run_marker"] or "")
+        if prefix and not marker.startswith(prefix):
+            continue
+        if int(row["id"]) in superseded:
+            continue          # 被取代的列：留著，但不算數
+        out.append(dict(row))
+    if limit is not None and len(out) > int(limit):
+        out = out[-int(limit):]
+    return out
+
+
+def log_candidate_paths(conn: sqlite3.Connection, work_id: str) -> List[str]:
+    """這張單**可能拿來當證據的相對路徑**（產物優先）。"""
+    paths: List[str] = []
+    if not work_id:
+        return paths
+    row = conn.execute(
+        "SELECT expected_outputs, build_result FROM works WHERE id = ?",
+        (work_id,)).fetchone()
+    if row is not None:
+        for raw in (row["expected_outputs"], row["build_result"]):
+            try:
+                data = json.loads(raw or "[]")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(data, dict):
+                data = data.get("outputs") or []
+            if not isinstance(data, list):
+                continue
+            for item in data:
+                if isinstance(item, dict) and item.get("path"):
+                    paths.append(str(item["path"]))
+                elif isinstance(item, str) and item:
+                    paths.append(item)
+    for check in conn.execute(
+            "SELECT evidence FROM checks WHERE work_id = ?", (work_id,)).fetchall():
+        raw = check["evidence"]
+        if isinstance(raw, str) and raw:
+            paths.append(raw)
+        else:
+            try:
+                data = json.loads(raw or "{}")
+            except (TypeError, ValueError):
+                data = {}
+            if isinstance(data, dict) and data.get("path"):
+                paths.append(str(data["path"]))
+    return paths
+
+
+def log_evidence_ref(project_root: str, conn: sqlite3.Connection,
+                     work_id: str = "",
+                     extra_paths: Optional[List[str]] = None) -> str:
+    """**當下最具體的證據指標**（提交 > 產物 > 檔案加行號）。
+
+    三者都給不出時回**空字串**——那時**不記列**（不要編造指標）。
+    """
+    commit = _log_head_commit(project_root)
+    if commit:
+        return "commit:%s" % commit
+    paths = list(extra_paths or []) + log_candidate_paths(conn, work_id)
+    for path in paths:
+        full = _log_safe_path(project_root, path)
+        if full and os.path.isfile(full) and os.path.getsize(full) > 0:
+            return "artifact:%s" % path
+    for path in paths:
+        full = _log_safe_path(project_root, path)
+        if full and os.path.isfile(full):
+            return "file:%s:1" % path
+    return ""
+
+
+def log_auto_decision(conn: sqlite3.Connection, work: Dict[str, Any], stage: str,
+                      decision: str, reason: str,
+                      extra_paths: Optional[List[str]] = None) -> Optional[int]:
+    """**引擎自動記一列**（規格 10.6b 的記列時機）。
+
+    三者都給不出證據指標時**不記列**，並在 `journal` 註明——不要編造指標。
+    記不下來（守衛擋）也不讓整條工作流停擺：同樣記在 `journal`，
+    對帳清單會把這一項列成「未記」→ 結案時補記。
+    """
+    work_id = str((work or {}).get("id") or "")
+    project_root = execution_log_project_root(conn)
+    evidence = log_evidence_ref(project_root, conn, work_id, extra_paths)
+    if not evidence:
+        store.journal(conn, "execution_log.skipped", work_id,
+                      detail={"stage": stage, "decision": decision,
+                              "reason": "當下沒有可用的證據指標"
+                                        "（提交／產物／檔案都給不出）"})
+        return None
+    try:
+        return append_execution_log(conn, stage, decision, reason=reason,
+                                     evidence_ref=evidence, work_id=work_id or None)
+    except ValueError as exc:
+        store.journal(conn, "execution_log.rejected", work_id,
+                      detail={"stage": stage, "decision": decision, "error": str(exc)})
+        return None

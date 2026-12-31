@@ -23,8 +23,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fbf_engine import coordinator as coordinator_module  # noqa: E402
-from fbf_engine import (compact, engine, hostact, platform, prompts, receipts,  # noqa: E402
-                         store, workflow)
+from fbf_engine import (compact, engine, hostact, platform, project, prompts,  # noqa: E402
+                         receipts, store, workflow)
 
 
 #: 合法訪談紀錄（2026-12-29 DEC-062）——
@@ -170,6 +170,32 @@ class Harness(unittest.TestCase):
                 "UPDATE requirements SET interview = ? WHERE id = ?",
                 (json.dumps(interview if interview is not None else INTERVIEW,
                             ensure_ascii=False), requirement_id))
+
+    # ------------------------------------------- 結案判定的前置（10.6c／10.6d）
+
+    def seed_log_review(self, model="test-model"):
+        """寫一列**跨模型審查**（`outcome='pass'`）。
+
+        規格 10.6d：動作是 `complete`（結案）時，本輪紀錄裡必須已有
+        **未被取代的審查列**，且最新一列是 `pass` → 沒有它就結不了案。
+        """
+        return workflow.append_execution_log(
+            self.conn, stage=workflow.LOG_STAGE_REVIEW,
+            decision="跨模型審查：%s" % model,
+            reason=workflow.LOG_REVIEW_NO_ATTENTION,
+            outcome=workflow.LOG_REVIEW_PASS)
+
+    def log_reconciliation_payload(self):
+        """依**本輪的對帳清單**產生一份交件（測試用：全部標 `not_a_decision`）。
+
+        規格 10.6c：交件要逐項對應清單的每一個 `key`，
+        每筆三選一（`logged`／`backfilled`／`not_a_decision`）。
+        測試情境裡這些都不是岔路決定 → 一律用 `not_a_decision` 並寫明理由。
+        """
+        items = engine.build_log_reconciliation(
+            self.conn, project.current_code(self.conn))
+        return [{"key": item["key"], "status": "not_a_decision",
+                 "reason": "測試情境：這不是岔路決定"} for item in items]
 
     def make_work(self, work_id="W-001", milestone_id=""):
         return self.coordinator.create_work("測試工單", "R-001", "把東西做出來",
@@ -396,7 +422,7 @@ class TestStateMachine(Harness):
         with store.tx(self.conn):
             self.conn.execute(
                 "UPDATE requirements SET confirmed_at = NULL, interview = ''")
-        report = self.coordinator.tick()
+        self.coordinator.tick()
         grill = self.conn.execute(
             "SELECT * FROM tasks WHERE stage = ?", (workflow.STAGE_GRILL,)).fetchone()
         self.assertIsNotNone(grill, "應派一張 grill task")
@@ -603,7 +629,8 @@ class TestGuards(Harness):
         row = self.conn.execute("SELECT gaps FROM submissions WHERE id = 'S-000001'").fetchone()
         self.assertIn(workflow.GAP_SOLUTIONS_COUNT, row["gaps"])
 
-    def test_two_identical_solutions_rejected(self):
+    def test_two_solutions_with_same_cost_and_scope_rejected(self):
+        """**成本與修改範圍都一樣** → 視為同一案（前者從來沒跑過：同名被蓋掉）。"""
         self.make_work()
         self.coordinator.tick()
         payload = self.design_payload()
@@ -944,7 +971,7 @@ class TestSubmissionSemantics(Harness):
                                               "ses_thinker", workflow.DESIGN, payload, "m1")
         self.assertEqual(first["submission_id"], second["submission_id"])
         self.assertTrue(second["idempotent"])
-        report = self.coordinator.tick()
+        self.coordinator.tick()
         self.coordinator.tick()
         rows = self.conn.execute(
             "SELECT COUNT(*) AS n FROM decisions WHERE action = 'applied'"
@@ -1220,7 +1247,7 @@ class TestDispatch(Harness):
         self.coordinator.create_work("第一段", "R-001", "c", [], "MS-001")
         self.coordinator.create_work("第二段", "R-001", "c", [], "MS-002")
         self.coordinator.tick()
-        dispatched = [d["work"] for d in self.coordinator.tick()["dispatched"]]
+        [d["work"] for d in self.coordinator.tick()["dispatched"]]
         # 第二段的單不該被派出
         rows = self.conn.execute(
             "SELECT work_id FROM tasks ORDER BY created_at").fetchall()
@@ -2058,7 +2085,7 @@ class TestEveryDispatchCarriesTaskId(Harness):
         **每一棒**的 ISSUE 提示詞都要把那一棒的必交欄位講出來。
         """
         work_id = self.make_work()
-        issue_id = self.coordinator.create_issue(
+        self.coordinator.create_issue(
             work_id, "ses_worker", "WORKER", "work_blocked",
             "卡住", "build", "試過三次", "停工", "怎麼辦", "能重跑一次就過")
         self.coordinator.tick()
@@ -2075,7 +2102,7 @@ class TestEveryDispatchCarriesTaskId(Harness):
 
     def test_milestone_dispatch_carries_task_id_and_read_hint(self):
         ms = self.coordinator.create_milestone(1, "A", "第一段成果", ["R-001"])
-        work_id = self.make_work(milestone_id=ms)
+        self.make_work(milestone_id=ms)
         self.coordinator.tick()
         for stage, payload, session in (
                 (workflow.DESIGN, self.design_payload(), "ses_thinker"),
@@ -2248,7 +2275,7 @@ class TestNeverStartsOpenCodeServer(unittest.TestCase):
         self._fake_require()
         try:
             receipts._api("", "/api/session/active", "opencode")
-        except Exception:
+        except Exception:  # noqa: BLE001  # 理由：測試用：清掉殘留的收件匣狀態
             pass
         self.assertTrue(self.calls)
         for argv in self.calls:

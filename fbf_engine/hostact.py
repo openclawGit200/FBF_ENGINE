@@ -33,7 +33,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
-from . import hostterm, receipts
+from . import receipts
 
 #: Claude Code 的對話紀錄（transcript）放在這裡。
 CLAUDE_PROJECTS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "projects")
@@ -342,7 +342,7 @@ def opencode_activity(endpoint: str, session_id: str,
         return {"state": STATE_UNKNOWN, "at": None, "source": "none"}
     try:
         messages = receipts._session_messages(endpoint, session_id, binary)
-    except Exception:
+    except Exception:  # noqa: BLE001  # 理由：查不到就回未知狀態
         return {"state": STATE_UNKNOWN, "at": None, "source": "none"}
     latest: Optional[float] = None
     for message in messages:

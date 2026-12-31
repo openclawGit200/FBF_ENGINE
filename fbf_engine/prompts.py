@@ -38,8 +38,7 @@ def rule_sources() -> List[str]:
 def rule_lines() -> List[str]:
     """提示詞裡的「規則正本」段落。"""
     lines = ["## 規則正本（動工前先讀，不用問、也不用翻程式碼）"]
-    for path in rule_sources():
-        lines.append("- %s" % path)
+    lines.extend("- %s" % path for path in rule_sources())
     lines.append("- 這兩份是**唯一**的規則來源；提示詞與交接檔都只是摘要，"
                  "有衝突以規則正本為準。")
     return lines
@@ -279,7 +278,11 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "產出放在**你自己的簡稱資料夾**裡，不要放進別人的資料夾。",
     ],
     workflow.VERIFY: [
-        "對抗式驗收：主動找「其實沒做對」的地方，而不是照著工單複誦。",
+        "對抗式驗收：主動找「其實沒做對」的地方，而不是照著工單複誦。"
+        # **承重事實與確定性階梯**（2026-12-31 完整規劃 10.1b 的驗收段）：
+        # 守衛只查形狀 → 「依據有沒有真的碰到承重事實」靠驗收者逐筆核對。
+        "**逐筆核對證明依據真的碰到承重事實**（行號打開看、測試指令重跑），"
+        "核對結果寫進驗收交件；依據與事實無關時退回（走既有驗收退回路徑）。",
         "**每個發現都要跑出來證明**；跑不出來的不算發現。",
         "兩路並行：一路查缺陷與安全性，一路查品質與可維護性，再綜合。",
         "不可驗自己在本工單的施工——自驗不算數。",
@@ -290,6 +293,17 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "——寫成別的形狀會被判 `result.evidence_missing`（2026-12-26 DEC-060）。",
     ],
     workflow.ADJUDICATE: [
+        # **承重事實與確定性階梯**（2026-12-31 完整規劃 10.1b）：
+        # 高風險工單結案前要說清「壓在哪一個事實上、證明到什麼程度」。
+        # **強制升級**（2026-12-31 完整規劃 10.3b 的裁決段）：
+        # 同型錯誤第二次出現就必須往上爬一級強制方式，不准再寫一條文件了事。
+        #
+        # **這一段的長度有硬上限**（裁決棒 1,600 字，`tests/test_prompt_budget.py`
+        # 守著）——所以這裡的字數是算出來的，別隨手加句子。
+        "高風險工單結案前寫承重事實一句話＋證明等級與依據；"
+        "不到三級就明說未證明並寫理由與待證條件，不准把自述寫成證明。"
+        "修錯誤工單先查同型錯誤次數與現有強制方式；"
+        "第二次起必附 `enforcement_upgrade`，型態逐字沿用既有寫法。",
         "把驗收條件翻成**最小足夠的證明集合**：重用仍然有效的結果，"
         "先跑聚焦檢查再跑寬的閘門。",
         "分清楚四種結果：pass／fail／unavailable／blocked——"
@@ -349,6 +363,158 @@ ISSUE_METHOD_NOTES: Dict[str, List[str]] = {
 def method_note(stage: str) -> List[str]:
     """某一棒的方法精神（沒有就回空清單）。"""
     return list(METHOD_NOTES.get(stage) or [])
+
+
+#: **規則審查段**（2026-12-31 完整規劃 10.3b 的提示詞要求）。
+#:
+#: **8.2a 的規則審查棒還沒實作**（`rule_candidates` 表都還沒落地）→
+#: 這段先以**可渲染的常數**落地，棒次一落地就直接掛上去；
+#: 不為它新增棒次（規劃 10.3 的禁止事項：不准新增棒次）。
+RULE_REVIEW_NOTES: List[str] = [
+    "審查候選時**對照強制機制總帳**（`rule_enforcement`）：候選若與生效列"
+    "**同錯誤類別**，判定必須說明是**取代**還是**並存**，不准靜默重複建列。",
+    "總帳只登記規則靠什麼強制、豁免到何時、該不該退場；"
+    "**不複製**候選的證據與次數。",
+]
+
+
+def render_error_patterns(conn: sqlite3.Connection, limit: int = 50,
+                           max_chars: int = 400) -> str:
+    """**本專案既有的錯誤型態清單**（10.3b 的裁決提示詞要用）。
+
+    **逐字沿用既有寫法**——填法寫進提示詞，代理就不會自己改寫型態躲計數。
+
+    **最多 50 條**；超過只註明總數。字數另有上限（派工提示詞有硬上限，
+    裁決棒尤其緊）——列到用完為止，剩下的只留總數。
+    """
+    rows = conn.execute(
+        "SELECT DISTINCT pattern FROM error_cleanups ORDER BY id DESC").fetchall()
+    patterns = [str(row["pattern"] or "") for row in rows if str(row["pattern"] or "")]
+    if not patterns:
+        return ""
+    lines = ["## 本專案既有的錯誤型態（逐字沿用，不要改寫）"]
+    used = len(lines[0])
+    shown = 0
+    for pattern in patterns[:limit]:
+        line = "- %s" % pattern
+        if used + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        shown += 1
+    if len(patterns) > shown:
+        lines.append("- （共 %d 條，這裡只列 %d 條）" % (len(patterns), shown))
+    return "\n".join(lines)
+
+
+def render_verification_prompt(checks: List[Dict[str, Any]]) -> str:
+    """**驗證段落**（10.5e）：工單狀態機的形式驗證檢查。
+
+    **回傳一段文字，不是整棒提示詞**——由 `engine._create_task_for_state`
+    在施工、驗收、裁決三棒的派工提示詞裡插入。
+
+    **沒有任何檢查列時回空字串**——整段不出現，不要印空段落。
+    """
+    if not checks:
+        return ""
+    lines = ["## 驗證檢查（改了受檢驗的程式碼就要引用）"]
+    lines.extend(
+        "- #%s %s（狀態=%s，上次結果=%s）"
+        % (item.get("id", ""),
+           str(item.get("property_text") or ""),
+           str(item.get("status") or ""),
+           str(item.get("last_result") or "（沒跑過）"))
+        for item in checks)
+    lines.append("")
+    lines.append("- 改了 `fbf_engine/workflow.py` 或 `fbf_engine/engine.py` 的交件，"
+                 "**必須**在 `verification_refs` 引用相關檢查編號。")
+    lines.append("- 過期（stale）或還沒示範能失敗的檢查**不准引用**；"
+                 "先跑 `fbflow_verification_run` 重跑通過再引用。")
+    lines.append("- **不准為了讓檢查通過而改弱性質文字**；改性質要人批准："
+                 "`fbf.py verification approve-property --id <編號> --reason \"<理由>\"`。")
+    lines.append("- 範圍只到**工單狀態機**；不要自己新增其他模組的檢查。")
+    return "\n".join(lines)
+
+
+#: **岔路記列固定句**（2026-12-31 完整規劃 10.6e 逐字照抄）。
+#:
+#: 設計、施工、裁決三棒的派工提示詞**各加這一句**（其他段落不要動）。
+LOG_DECISION_REMINDER = (
+    "遇到岔路決定（選案、改範圍、放棄某條路）時，先用 "
+    "`fbflow_execution_log_append` 記一列：決定、理由、證據指標；"
+    "證據指標只能用 `commit:`、`file:路徑:行號`、`artifact:路徑` 三種格式。")
+
+
+def render_execution_log_prompt(reconciliation: List[Dict[str, Any]],
+                                log_rows: List[Dict[str, Any]]) -> str:
+    """**結案判定棒的紀錄段落**（2026-12-31 完整規劃 10.6e）。
+
+    內容順序寫死（規格 10.6e）：
+    1. 本輪紀錄全文（未被取代的列；超過 100 列帶最近 100 列並註明總數與截斷）。
+    2. 對帳清單逐項帶入（編號、事項、已記判定與近似註明）。
+    3. 交件 `log_reconciliation` 欄位格式與三選一定義。
+    4. 漏記補列的寫法。
+    5. 跨模型審查要求與「無需注意」合法值。
+    6. 只追加提醒。
+    """
+    rows = list(log_rows or [])
+    lines = ["## 本輪決策紀錄（只追加）"]
+    total = len(rows)
+    shown = rows[-workflow.LOG_PROMPT_ROW_LIMIT:] if total > workflow.LOG_PROMPT_ROW_LIMIT else rows
+    if not shown:
+        lines.append("（本輪還沒有任何紀錄列）")
+    lines.extend(
+        "- #%s｜%s｜工單：%s｜決定：%s｜理由：%s｜證據：%s｜結果：%s"
+        % (row.get("id", ""), row.get("stage") or "（未標）",
+           row.get("work_id") or "-", row.get("decision") or "-",
+           row.get("reason") or "-", row.get("evidence_ref") or "-",
+           row.get("outcome") or "-")
+        for row in shown)
+    if total > len(shown):
+        lines.append("- （本輪紀錄共 %d 列，這裡只帶最近 %d 列——**已截斷**，"
+                     "前面 %d 列沒帶）" % (total, len(shown), total - len(shown)))
+
+    lines += ["", "## 結案對帳（漏記的岔路要補記）"]
+    if not reconciliation:
+        lines.append("（本輪沒有要對帳的事項）")
+    for item in reconciliation:
+        lines.append("- %s｜%s｜%s｜已記判定：%s"
+                     % (item.get("key", ""), item.get("title", ""),
+                        item.get("detail", ""),
+                        "是" if item.get("logged") else "否"))
+    lines.append("「已記判定」是**近似判定**（引擎用工單編號與決定關鍵字比對）"
+                 "——**逐項確認**，不要照抄。")
+
+    lines += [
+        "",
+        "## 交件欄位：log_reconciliation（結案必填）",
+        "陣列**逐項對應上面每一個 key**，每筆 {key, status, log_id, backfill, reason}：",
+        "  status=\"logged\"：已有紀錄 → log_id 填那一列編號。",
+        "  status=\"backfilled\"：漏記，現在補 → backfill 物件 "
+        "{stage, work_id, decision, reason, evidence_ref}。",
+        "  status=\"not_a_decision\"：這一項不是岔路決定 → reason 必填（寫為什麼不是）。",
+        "",
+        "**漏記怎麼補**：backfill 的 reason 要寫「結案對帳補記」並附上**原決定時間**；"
+        "證據指標照常驗（`commit:`／`file:路徑:行號`／`artifact:路徑`），"
+        "不准因為是補記就放寬。引擎會把 stage 改寫成 `reconciliation`、"
+        "outcome 寫 `backfilled`。",
+        "",
+        "## 跨模型審查（結案前必做）",
+        "- **找另一個模型**審本輪紀錄（不准自己審自己）。",
+        "- 審查列形狀：stage='review'、work_id 留空、"
+        "decision='跨模型審查：<審查者模型名>'、reason 寫需注意段落清單、"
+        "outcome 只能是 pass／attention。",
+        "- reason 沒有要注意的段落時要**恰好**寫「無需注意」四個字"
+        "（多一個字少一個字都不算），outcome 寫 pass。",
+        "- **最新一列審查必須是 pass 才准結案**；發現要注重的地方先處理，"
+        "再寫一列新的 pass 審查列（不要改舊的）。",
+        "- 用 `fbflow_execution_log_review` 寫審查列。",
+        "",
+        "## 只追加提醒",
+        "紀錄寫錯了**不准改、不准刪** → 補一列新的（`supersedes_id` 指向舊列），"
+        "舊列留著。紀錄**永久留存可查**，造假也查得到。",
+    ]
+    return "\n".join(lines)
 
 
 def issue_method_note(state: str) -> List[str]:
@@ -522,8 +688,7 @@ def render_session_prompt(conn: sqlite3.Connection, session_id: str,
     lines.append("")
     lines.append(workflow.SESSION_IDLE_RULE)
     lines.append("## 角色規則")
-    for rule in ROLE_RULES.get(role, []):
-        lines.append("- %s" % rule)
+    lines.extend("- %s" % rule for rule in ROLE_RULES.get(role, []))
     lines.append("")
     lines.extend(rule_lines())
     lines.append("")
@@ -553,8 +718,7 @@ def render_session_prompt(conn: sqlite3.Connection, session_id: str,
                      "（`contract` → `field_specs`）——不要靠猜，交件前照它填。")
         lines.append("")
         lines.append("### 交接檔（交件時要附上，欄位固定八欄）")
-        for field in HANDOFF_FIELDS:
-            lines.append("- %s" % field)
+        lines.extend("- %s" % field for field in HANDOFF_FIELDS)
         lines.append("")
         lines.append("### 怎麼交")
         lines.append("用 MCP 工具回報，不要用 CLI：")
@@ -597,9 +761,7 @@ def render_grill_prompt(task_id: str, project_root: str = "",
     """
     documents = []
     if project_root:
-        for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md"):
-            if os.path.isfile(os.path.join(project_root, name)):
-                documents.append(name)
+        documents.extend(name for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md") if os.path.isfile(os.path.join(project_root, name)))
     lines = [
         "【FBF ENGINE 專案啟動 · GRILL ME 派工】",
         "task_id: %s" % task_id,
@@ -734,9 +896,39 @@ def render_grill_prompt(task_id: str, project_root: str = "",
     return "\n".join(lines)
 
 
+def design_notes_stalled_warning(
+        stalled: Optional[List[Dict[str, Any]]] = None) -> List[str]:
+    """**設計決策回報卡住的警告段**（規劃 §2.4c）。
+
+    **由引擎組裝，不寫死在提示詞裡**：卡住的是哪幾條需求、派了幾次，
+    都是當下的事實 → 寫死只會寫出一個過期的數字。
+
+    沒有卡住的需求 → 回傳空清單 → **呼叫端不要插這一段**
+    （不要印空段落）。
+    """
+    items = list(stalled or [])
+    if not items:
+        return []
+    lines = [
+        "## ⚠ 設計決策回報未完成（卡住）",
+        "**下面這些需求的設計決策回報一直沒完成**（引擎已停止重派，"
+        "免得無限迴圈）：",
+    ]
+    for item in items:
+        rid = item.get("requirement_id") or ""
+        count = item.get("dispatches") or 0
+        lines.append(
+            "- 需求 %s 的設計決策回報未完成（已派 %d 次），"
+            "拆單時自行留意未決事項，工單內容要標明假設。" % (rid, count))
+    lines.append("**不要自己猜那些需求的設計決策是什麼**——"
+                 "照上面的未決事項處理，並在工單的 content 寫明你假設了什麼。")
+    return lines
+
+
 def render_design_notes_prompt(task_id: str, project_root: str = "",
                                requirements: Optional[List[str]] = None,
-                               late: Optional[List[str]] = None) -> str:
+                               late: Optional[List[str]] = None,
+                               stalled: Optional[List[Dict[str, Any]]] = None) -> str:
     """**設計決策回報**關卡（給 PLANNER）——GRILL ME 之後、拆單之前。
 
     使用者指示（2026-12-29）：「不要動 GRILL ME，在 GRILL ME 完成後、
@@ -747,12 +939,13 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
 
     `requirements` ＝ 這一棒處理哪幾條需求；`late` ＝ 裡面哪些是
     **事後補報**（需求已經拆成工單了，但設計決策還沒回報過）。
+
+    `stalled` ＝ **別的需求卡在這一關**（派太多次沒回報，規劃 §2.4a）→
+    這裡帶警告段，讓 PLANNER 知道那些需求的設計決策還沒有人回報。
     """
     documents = []
     if project_root:
-        for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md"):
-            if os.path.isfile(os.path.join(project_root, name)):
-                documents.append(name)
+        documents.extend(name for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md") if os.path.isfile(os.path.join(project_root, name)))
     requirements = list(requirements or [])
     late = set(late or [])
     lines = [
@@ -781,6 +974,10 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
             lines.append("其中 %s 是**事後補報**：%s" % ("、".join(late_ids), body))
     else:
         lines.append("（沒有指定 → 把這個專案已確認的需求都看一次。）")
+    warning = design_notes_stalled_warning(stalled)
+    if warning:
+        lines.append("")
+        lines.extend(warning)
     lines += [
         "",
         "## 你要做的事",
@@ -821,7 +1018,8 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
     return "\n".join(lines)
 
 
-def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
+def render_decompose_prompt(task_id: str, project_root: str = "",
+                            stalled_design_notes: Optional[List[Dict[str, Any]]] = None) -> str:
     """四段啟動的第 4 段（給 PLANNER）：人類已同意 → 開始分解並生成工單。
 
     這一段在 grill 收掉、需求已確認之後派：PLANNER 照三句話原則把
@@ -831,6 +1029,9 @@ def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
     實測踩過的坑：模型讀完 `fbflow_status` 看到「目前沒有任務」就收工，
     回頭問人類「標題要什麼」。因此本段**明確禁止**回頭問人，也禁止
     在工單建完前結束回合。
+
+    `stalled_design_notes` ＝ **卡在設計決策回報的需求**（規劃 §2.4c）
+    → 有就帶警告段：拆單放行了，但那些需求的未決事項要標明假設。
     """
     confirmed = _confirmed_requirements(project_root)
     lines = [
@@ -853,6 +1054,10 @@ def render_decompose_prompt(task_id: str, project_root: str = "") -> str:
     else:
         lines.append("⚠️ 目前查不到已確認需求；請先呼叫 fbflow_status() 確認，若仍為空，")
         lines.append("   表示人類尚未 requirement confirm——回報這個狀況並結束，不要自己補需求。")
+        lines.append("")
+    warning = design_notes_stalled_warning(stalled_design_notes)
+    if warning:
+        lines.extend(warning)
         lines.append("")
     lines += [
         "本輪你必須自己完成下面三件事，不准回頭問人類"
@@ -1010,4 +1215,159 @@ def render_contract_markdown() -> str:
     lines.append("```json")
     lines.append(workflow.INTERVIEW_CONTRACT["example"])
     lines.append("```")
+    return "\n".join(lines)
+
+
+#: **靜態檢查固定句**（2026-12-31 完整規劃 9.1c 逐字照抄）。
+#:
+#: **只加在施工棒**（其他段落不要動）：靜態檢查不過時先查修法文件，
+#: 不要用豁免繞過。
+LINT_RULE_REMINDER = (
+    "靜態檢查不過時先查 `docs/lint-rules.md` 對應代碼的修法，不要用豁免繞過。")
+
+
+def render_lint_setup_prompt(task_id: str, project_root: str = "",
+                             language: str = "", tool: str = "",
+                             config_file: str = "",
+                             rules: Optional[List[str]] = None
+                             ) -> str:
+    """**建靜態檢查基礎**（2026-12-31 完整規劃 9.2b）——給施工者（WORKER）。
+
+    **這是 task-only 棒**（有 task、沒有 work）：形狀比照 `design_notes`／
+    `error_cleanup`。**完成判定由引擎看檔案**（設定檔出現了就把這棒收掉），
+    所以**不需要回報工具**。
+    """
+    lines = [
+        "【FBF ENGINE 建靜態檢查基礎】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_LINT_SETUP,
+        "role: WORKER",
+        "",
+        "這個專案還沒有靜態檢查設定檔。**在第一張施工單開工之前，"
+        "先把它建好**——",
+        "沒有這道底線，代理寫錯的程式碼會直接留在專案裡。",
+        "",
+        "## 這一支要做的事",
+        "",
+        "1. 在專案根目錄（%s）建立靜態檢查設定檔：**%s**"
+        % (project_root or "專案根目錄", config_file or "（依語言對照表）"),
+        "2. 啟用下列初始規則（**逐條**啟用，不要自己改選工具）：",
+    ]
+    lines.extend("   - %s" % rule for rule in (rules or []))
+    if not rules:
+        lines.append("   - （依語言對照表；這個語言不建工具）")
+    lines += [
+        "3. 用那個工具跑一次全庫檢查，**清到零違規**。",
+        "   清不掉的逐處判定：真的該留的就用該工具的豁免寫法並**附理由**。",
+        "",
+        "## 語言與工具（寫死，不准自己選）",
+        "",
+        "- 語言：%s" % (language or "（引擎判定）"),
+        "- 工具：%s" % (tool or "（依語言對照表）"),
+        "- 設定檔：%s" % (config_file or "（這個語言不建工具）"),
+        "",
+        "## 怎麼算完成",
+        "",
+        "**引擎看設定檔有沒有出現**——建立好就會把這棒收掉，"
+        "不用另外回報完成。",
+        "設定檔沒建好之前，第一張施工單**不會派出去**。",
+        "",
+        LINT_RULE_REMINDER,
+    ]
+    return "\n".join(lines)
+
+
+def render_error_cleanup_prompt(task_id: str, project_root: str = "",
+                                patterns: Optional[List[str]] = None,
+                                work_patterns: Optional[List[str]] = None,
+                                waivers: Optional[List[Dict[str, Any]]] = None
+                                ) -> str:
+    """**結案總清**（2026-12-31 完整規劃 7.5c）——給施工者（WARKER）。
+
+    **清除是動手活，不派規劃者**：代理會把庫裡現成的寫法當樣板抄襲，
+    錯誤修法若留在庫裡，五週後可能被複製到上百處。
+
+    **順序不可換：先寫規則、再刪示例。** 錯誤示例刪掉之後，
+    同型錯誤要寫不出來或一寫就被擋——否則錯誤只是換個寫法回來。
+    """
+    lines = [
+        "【FBF ENGINE 結案總清】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_ERROR_CLEANUP,
+        "role: WORKER",
+        "",
+        "這個專案要結案了。**在結案復盤之前，先做一次全庫總清**：",
+        "把這一輪修過的錯誤，**在整個專案裡的同型錯誤用法清乾淨**。",
+        "",
+        "## 為什麼要做（不是整理，是防擴散）",
+        "",
+        "代理會把庫裡現成的寫法當樣板抄襲。錯誤修法若留在庫裡，",
+        "五週後可能被複製到上百處（已有團隊實例：一個定時器的錯誤修法",
+        "被複製到 183 個定時器）。**清除不是整理，是防擴散**。",
+        "",
+        "## 順序不可換",
+        "",
+        "**先寫規則、再刪示例。** 規則不是文件——是讓同型錯誤寫不出來",
+        "或一寫就被擋的東西。只刪示例不寫規則，錯誤換個寫法就回來。",
+        "",
+        "## 本輪要清的錯誤型態",
+        "",
+    ]
+    if patterns:
+        for index, pattern in enumerate(patterns, start=1):
+            lines.append("%d. %s" % (index, pattern))
+    else:
+        lines.append("（引擎沒給清單——把本輪所有修錯誤工單的錯誤型態列出來。）")
+    if work_patterns:
+        lines += ["", "各型態出自哪些工單："]
+        for item in work_patterns:
+            lines.append("  - %s" % item)
+
+    lines += [
+        "",
+        "## 每一種型態要做的（交件格式）",
+        "",
+        "每一種型態交一筆清除紀錄：",
+        "  pattern             錯誤型態一句話（**逐字沿用上面的寫法**）",
+        "  search_terms        你用來搜尋的字串陣列（至少一筆）",
+        "  search_scope        搜尋範圍（寫明目錄或全庫）",
+        "  found_count         搜到幾處",
+        "  cleaned_count       清了幾處",
+        "  kept_count          判定為正當用法保留幾處",
+        "  judgments           逐處判定，每筆 {location, verdict, reason}；",
+        "                      verdict 只能是 clean（清）或 keep（保留）；",
+        "                      **保留必須寫理由**（為什麼這裡是正當用法）",
+        "                      **筆數必須等於 found_count**（不准只給總數）",
+        "  rule_candidate_id   候選規則編號（跟 rule_location 二擇一）",
+        "  rule_location       永久規則寫在哪：守衛代碼／靜態檢查規則名／測試檔名",
+        "  comment_removed_count  刪掉的辯護註解數（**為錯誤辯護的註解一併刪**）",
+        "  comment_before / comment_after  清除前後全庫註解總數",
+        "  residual_count      清除後**重搜**仍殘留的數（必須是重搜結果，不准用減法推算）",
+        "",
+        "**清除後一定要重搜確認殘留為零**——殘留不為零不准交件。",
+        "（判定保留的不算殘留，但必須已經在 judgments 裡標 keep。）",
+    ]
+    if waivers:
+        lines += [
+            "",
+            "## 本輪新增的豁免（逐筆判定）",
+            "",
+            "**豁免過期複查**（9.3）：下面這幾處是這一輪**新增**的豁免。"
+            "逐筆判定**保留或清除**，判定形狀比照清除判定"
+            "（{location, verdict, reason}），寫進某一筆清除紀錄的 `judgments` 裡。",
+            "**保留必須寫理由**——為什麼這裡可以不管。",
+            "",
+        ]
+        for item in waivers:
+            lines.append("- %s｜%s" % (item.get("key") or item.get("file") or "",
+                                       item.get("text") or ""))
+    lines += [
+        "",
+        "## 額外交付：加總覽",
+        "",
+        "本輪錯誤型態數、總清除處數、總保留處數、註解前後總數、永久規則清單。",
+        "",
+        "交件用 MCP 工具：",
+        "  fbflow_error_cleanup_complete(task_id, expected_version, records, summary, session_uuid)",
+    ]
     return "\n".join(lines)

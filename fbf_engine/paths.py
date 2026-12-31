@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Tuple
 
 #: MCP 伺服器的名稱（OpenCode 設定裡的 key）
 SERVER_NAME = "fbf-engine"

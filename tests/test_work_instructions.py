@@ -270,7 +270,6 @@ class TestInstructionsStayThin(Harness):
 
     def test_the_cli_can_read_them(self):
         """CLI 可讀——不然資料寫進去就沒人看得到。"""
-        import subprocess
         cli = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                            "fbf.py")
         env = dict(os.environ, FBF_PROJECT_ROOT=self.tmp)
