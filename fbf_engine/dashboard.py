@@ -426,7 +426,50 @@ def collect_state(conn: sqlite3.Connection) -> Dict[str, Any]:
         # 豁免到期、退場兩表不一致、棘輪超出基準——**引擎不自動改狀態**，
         # 警告不清除直到人用指令改狀態。
         "rule_warnings": workflow.rule_status_warnings(conn),
+        # **功能地圖的現況**（2026-12-31 完整規劃 10.4d）：
+        # 逐狀態列數、過期列、到不了／被擋住的列、上次維護時間。
+        "feature_map": collect_feature_map(conn),
     }
+
+
+def collect_feature_map(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """**功能地圖的現況**（規格 §10.4d）。
+
+    **逐狀態列數四個都要給**（數量為零也要給）——看板要能一眼看出
+    「有多少功能還沒實走驗證過」。
+
+    `last_maintenance_at` 讀的是 `settings` 鍵
+    `feature_map_last_maintenance_at`（引擎組裝，見 `engine.py`）。
+
+    **只算本輪**（規格 §10.4a：`project_code` 是「哪一輪專案的地圖」）——
+    別輪的地圖列不混進本輪的計數與清單。
+    """
+    counts: Dict[str, int] = {"verified": 0, "stale": 0,
+                              "unreachable": 0, "blocked": 0}
+    stale: List[Dict[str, Any]] = []
+    unreachable: List[Dict[str, Any]] = []
+    blocked: List[Dict[str, Any]] = []
+    code = store.get_setting(conn, "project_code", "")
+    for row in conn.execute(
+            "SELECT id, feature, status, last_verified_at, unreachable_reason"
+            " FROM feature_map WHERE project_code = ? ORDER BY id",
+            (code,)).fetchall():
+        status = row["status"] or ""
+        if status in counts:
+            counts[status] += 1
+        if status == "stale":
+            stale.append({"id": row["id"], "feature": row["feature"] or "",
+                          "last_verified_at": row["last_verified_at"] or ""})
+        elif status == "unreachable":
+            unreachable.append({"id": row["id"], "feature": row["feature"] or "",
+                                "reason": row["unreachable_reason"] or ""})
+        elif status == "blocked":
+            blocked.append({"id": row["id"], "feature": row["feature"] or "",
+                            "reason": row["unreachable_reason"] or ""})
+    return {"counts": counts, "stale": stale, "unreachable": unreachable,
+            "blocked": blocked,
+            "last_maintenance_at": store.get_setting(
+                conn, "feature_map_last_maintenance_at", "")}
 
 
 # ---------------------------------------------------------------- 頁面
@@ -597,6 +640,10 @@ PAGE_HTML = """<!DOCTYPE html>
   <section>
     <h2>規則總帳警告（豁免到期／退場不一致／棘輪超出基準）</h2>
     <ul class="feed" id="rule-warnings"></ul>
+  </section>
+  <section>
+    <h2>功能地圖（維護時逐項實走的清單）</h2>
+    <ul class="feed" id="feature-map"></ul>
   </section>
   <section>
     <h2>退件紀錄（每一次退件都留 LOG）</h2>
@@ -846,6 +893,46 @@ PAGE_HTML = """<!DOCTYPE html>
       rw.appendChild(li);
     });
     if (!rwAny) rw.appendChild(el('li', 'empty', '（目前沒有規則總帳警告）'));
+
+    // 功能地圖（2026-12-31 完整規劃 10.4d）：
+    // 逐狀態列數、過期列、到不了／被擋住的列、上次維護時間。
+    var fm = document.getElementById('feature-map');
+    fm.innerHTML = '';
+    var map = state.feature_map || {counts: {}, stale: [], unreachable: [], blocked: [], last_maintenance_at: ''};
+    var counts = map.counts || {};
+    var li0 = el('li');
+    li0.appendChild(el('span', 'f-target', '逐狀態列數'));
+    li0.appendChild(el('span', 'f-detail',
+      'verified ' + (counts.verified || 0) + '／stale ' + (counts.stale || 0) +
+      '／unreachable ' + (counts.unreachable || 0) + '／blocked ' + (counts.blocked || 0)));
+    li0.appendChild(el('span', 'f-std', '上次維護：' +
+      ((map.last_maintenance_at || '（從未維護過）').replace('T', ' '))));
+    fm.appendChild(li0);
+    (map.stale || []).forEach(function (i) {
+      var li = el('li');
+      li.appendChild(el('span', 'f-target', '#' + i.id));
+      li.appendChild(el('span', 'tag t-wait', '過期'));
+      li.appendChild(el('span', 'f-field', i.feature || ''));
+      li.appendChild(el('span', 'f-detail', '上次驗證：' +
+        ((i.last_verified_at || '（從沒驗過）').replace('T', ' '))));
+      fm.appendChild(li);
+    });
+    (map.unreachable || []).forEach(function (i) {
+      var li = el('li');
+      li.appendChild(el('span', 'f-target', '#' + i.id));
+      li.appendChild(el('span', 'tag t-wait', '到不了'));
+      li.appendChild(el('span', 'f-field', i.feature || ''));
+      li.appendChild(el('span', 'f-detail', i.reason || ''));
+      fm.appendChild(li);
+    });
+    (map.blocked || []).forEach(function (i) {
+      var li = el('li');
+      li.appendChild(el('span', 'f-target', '#' + i.id));
+      li.appendChild(el('span', 'tag t-rej', '被擋住'));
+      li.appendChild(el('span', 'f-field', i.feature || ''));
+      li.appendChild(el('span', 'f-detail', i.reason || ''));
+      fm.appendChild(li);
+    });
 
     // 退件紀錄
     var rj = document.getElementById('rejections');

@@ -347,7 +347,11 @@ class TestSupersedeRules(LogHarness):
 
 
 class TestEngineAutoLogging(Harness):
-    """**引擎自動記列的時機**（規格 10.6b 五處，重規劃那一處未施工）。"""
+    """**引擎自動記列的時機**（規格 10.6b 五處）。
+
+    **第五處（重規劃動作套用）已啟用**——第 4.2 節（重規劃棒）施工後
+    依規格「現在要加」。
+    """
 
     def _rows(self, stage=""):
         if stage:
@@ -470,11 +474,35 @@ class TestEngineAutoLogging(Harness):
         rows = self._rows(workflow.STAGE_PROJECT_REVIEW)
         self.assertTrue(rows, "專案結案判定要自動記一列")
 
-    @unittest.skip("規格 10.6b 的第五處（重規劃動作套用）依賴第 4.2 節，"
-                   "該節尚未施工 → 依規格「未施工前先不加」")
     def test_the_replan_action_is_logged(self):
-        """**重規劃動作套用 → 自動記一列**（第 4.2 節施工後才啟用）。"""
-        self.fail("第 4.2 節（重規劃）還沒施工 → 這一處依規格先不加")
+        """**重規劃動作套用 → 自動記一列**（規格 §10.6b 第五處）。
+
+        第 4.2 節（重規劃棒）已施工 → 依規格「重規劃動作套用」這一處
+        **現在要加**（先前依規格「未施工前先不加」而跳過）。
+
+        **要有一個拿得出來的證據指標**（提交／產物／檔案）——不然引擎
+        按規格「不記列並在 journal 註明」，不會編造指標。
+        """
+        path = os.path.join(self.tmp, "out.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("產物\n")
+        with store.tx(self.conn):
+            task_id = store.next_id(self.conn, "tasks", "T", 6)
+            self.conn.execute(
+                store.SQL_TASK_INSERT_WORK_ONLY,
+                (task_id, None, workflow.STAGE_REPLAN,
+                 "ses_planner", "PLANNER", store.now(), store.now()))
+        result = self.coordinator.complete_replan(
+            task_id, "ses_planner", {
+                "actions": [{"kind": "create", "title": "補一張工單",
+                             "requirement_id": "R-001", "content": "做出來",
+                             "expected_outputs": [{"path": "out.txt"}]}],
+                "reason": "剛結案的內容顯示還缺一張"})
+        self.assertEqual(1, result["action_count"])
+        rows = self._rows(workflow.STAGE_REPLAN)
+        self.assertTrue(rows, "重規劃動作套用要自動記一列")
+        self.assertIn("重規劃", rows[-1]["decision"])
+        self.assertTrue(rows[-1]["evidence_ref"], "紀錄列要帶證據指標")
 
 
 # ---------------------------------------------------------------- C. 10.6c

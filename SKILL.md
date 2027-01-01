@@ -550,6 +550,113 @@ answers: {
 
 ---
 
+## 第二期／第三期新增：棒次、資料表、交件欄位 {#stage-phase23-stages}
+
+> 這一節是 2026-12-31 完整規劃第二期（§10.4／10.7／10.8／10.9）與第三期（§8）施工後的結果。
+> 引擎擋的欄位缺了會被退件；退件訊息會講明缺什麼、怎麼補。
+
+### 新棒次（task-only，跟「設計決策回報」「結案總清」同型）
+
+| 棒次 | 誰做 | 什麼時候派 | 怎麼算完成 |
+|---|---|---|---|
+| `feature_map_scan`（功能地圖掃描） | THINKER | 專案結案後滿 **30 天**（或人工觸發） | **唯讀**：回報這張單的地圖有沒有漂移；**不准改地圖、不准改產品** |
+| `feature_map_maintenance`（功能地圖維護） | PLANNER | 掃描波之後（**掃描棒一棒都沒派成就不派**） | 回報維護結果：`outcome` 三選一（`clean`／`changed`／`unreachable`）＋ 改了哪些檔案 |
+| `rule_review`（規則審查） | PLANNER | 結案後復盤完成、且有 `status='candidate'` 的候選規則 | **逐條判定**候選：判 `guard`／`skill`／`reject`；**漏判任一筆 → 退件** |
+
+### 新資料表（正本裡多了這兩張；`fbflow_read` 讀得到）
+
+| 表 | 記什麼 |
+|---|---|
+| `rule_candidates` | **未落地的候選規則管線**：從退件／經驗提醒／復盤建議自動聚合的候選，以及規則審查的判定結果（判守衛／判技能／否決、強度階梯、反例、信心、安全類） |
+| `reusable_tools` | **復用工具登記表**：名稱／介面／位置／是否已驗證／使用次數。**切單或設計前先查這張表**——有現成工具能涵蓋的，工單寫成接上既有工具，不要重寫 |
+
+### 新交件欄位
+
+| 哪一棒 | 欄位 | 什麼時候必填 |
+|---|---|---|
+| 建單（`fbflow_work_create`） | `shared_files` | 這張單會寫、而且**可能與別張單重疊**的檔案（相對路徑陣列）。**切單時先把檔案範圍分開**；分不開的檔案要宣告 → 引擎會讓寫同一檔案的施工棒**串行**。**不准漏報共享檔案來換取平行** |
+| GRILL ME 訪談（每題） | `question_kind` | 每題必填：`experiment`（實驗題：能靠跑實驗、做原型、量測數據定案）／`preference`（偏好題：取決於人的品味與取捨）。**拿不準的歸偏好題問人**——不准把偏好偽裝成實驗 |
+| 設計決策回報（`fbflow_design_notes_complete`） | `design_decisions` | 每筆四鍵全必填：`title`／`state_owner`（狀態歸誰管）／`one_way`（是不是單向門）／`caller_knowledge`（呼叫者必須知道什麼）。**缺任一鍵 → 退件** |
+| 裁決結案 | `reusable_tools` | 產出可復用工具時：每筆 `{name, interface, location}`。**`verified` 由引擎依驗收結果決定，交件者不准自己填**；介面超過 200 字退件 |
+| 規則審查（每筆判定） | `counterexample`／`confidence`／`category` | **判升級（`guard`／`skill`）必填**：`counterexample`（這條規則會誤擋什麼正當情況，一句話）、`confidence`（0 至 1 的小數）、`category`（`general`／`safety`）。**判否決不要求**（理由照舊必填） |
+| 驗收設計（每條 check） | `human_doc` | 條款**要人拍板**（`needs_user` 非空或待人測）→ 必填決策文件（見下）。**不涉及人的條款不要求，附了也照預算驗** |
+| 清除申報（每筆刪除判定） | `enforcement_id` | **刪的是文件**（`.md`／`.txt`）→ 附上對應的強制機制編號（缺口代碼／靜態檢查規則編號／測試檔案路徑三選一）。**沒有強制機制的文件不准刪** |
+
+### 給人看的決策文件（§10.9.12：字數預算寫死）
+
+要人拍板的文件寫太長，人就不看；不看就亂拍。所以引擎**算字數並退件**。
+
+| 項目 | 規定 |
+|---|---|
+| 模板 | `ask`（要人做什麼決定）、`decisions`（**至少 1 筆**，每筆 `title`／`detail`／`recommendation` 三鍵必填非空）、`risks`（可空，每筆 `title`／`detail`）、`charts`（可空，每筆 `title`／`kind`，**至多 2 個**） |
+| 字數怎麼算 | `ask` ＋ 每筆決策三欄 ＋ 每筆風險兩欄 ＋ 條款 `needs_user` 自由文字（**圖表標題不計**）；用字元數，空白與標點都算 |
+| 預算 | **決策筆數 × 300 ＋ 風險筆數 × 100，總上限 2000 字** |
+| 超標 | 退件 `human_doc.over_budget`（會寫明實際字數、預算字數、超多少、圖表幾個）；缺整份或缺鍵 → `human_doc.missing`（會指名缺哪個鍵） |
+| 禁 | **不准把長文塞進 `needs_user` 自由文字繞過預算**（那段也算字數）；**不准用圖表代替文字說明** |
+
+### 反例、信心與安全類（§10.9.11）
+
+- 規則是從錯誤長出來的，但**規則也會誤擋** → 每條要升級的候選都要寫
+  **反例**（會誤擋什麼正當情況）與**信心**（0 至 1）；寫不出反例就把信心填低並說明，
+  **不准編反例充數**。
+- **安全類**（權限、刪除、對外發送、付款、憑證）**不自動跳過任何一段**：
+  影子回放誤擋大於 0 → 停在 `validating` 並進**待人類清單**（不自動退回、不自動放行）；
+  要升級成守衛**必須有人裁示**（`fbf.py rule promote`），**信心再高也不豁免**。
+
+### 靜態檢查規則的生長與退場（§9.4）
+
+判成 `type_lint`（型別或靜態檢查）級別時，**施工五步寫死、順序不准換**：
+
+1. **先選現成規則**——查檢查工具內建規則；有就啟用加自訂訊息說明，
+   **不准自己寫自訂規則**（弱模型寫自訂規則正確率低）。
+2. **證明抓得到**——來源錯誤的原始代碼片段跑檢查必須報違規；修好的寫法必須零違規；
+   **兩條都寫成回歸測試**。
+3. **清全庫殘留**——全庫跑一次，違規逐處判定（清掉或豁免附理由）。
+4. **登記**——`fbf.py rule add --enforcer-kind lint --enforcer-ref <規則代碼>
+   --source-candidate-id N --source-work-id W-001`；
+   來源工單、來源候選、**錯誤訊息修法**都會寫進 `lint_rules`。
+5. **註解同步刪除**——原本靠註解提醒的同件事，註解刪掉（規則取代註解）。
+
+只有現成規則抓不到、且候選已達門檻（≥3 次且跨 ≥2 單）時才准寫自訂規則；
+**寫不出來或證明不過 → 降級寫測試**，不准降到文件級就結案。
+
+**觸發次數不靠代理自報**：由引擎自己跑的違規清單（驗收重跑、結案總清）累計。
+**連續 3 輪零觸發 → 退場候選**（進規則審查棒）；**退場要人批准**，
+退場後**設定檔要移除該規則**、登記表標 `retired` 並附理由。
+
+### 規則審查的強度階梯（每條候選都必須走，由強到弱）
+
+`architecture` 架構 → `type_lint` 型別或靜態檢查 → `test` 測試 → `doc` 文件一行。
+
+- 判 `guard` 或 `skill` **必須**給 `strength_level`；選的不是最強的一級 →
+  `weaker_reasons` 要**逐級涵蓋所有更強級別**（每級一句理由，缺一級 → 退件）。
+- `type_lint` 級的 `error_message_fix` 必填，且**必須含修法動詞**（`改用`／`改成`／`不要用`）。
+- 判 `skill` → `strength_level` **只能是 `doc`**（能做更強就應該判 `guard`）。
+- 判 `guard` → 必須 `occurrences` **至少 3** 且 `work_count` **至少 2**，或人已裁示。
+- **分界判準**：這條錯誤能不能用程式判定有沒有犯？能 → 走前三級，**不准放進筆記**；
+  不能（品味、取捨、脈絡判斷）→ 才進經驗筆記。
+
+### 升級守衛的固定流程（§8.3b，**流程規定**）
+
+1. 候選判定 `guard` 且門檻通過。
+2. 寫守衛函式與缺口代碼三件套（常數 ＋ 說明 ＋ 觸發處）。
+3. **影子回放**：誤擋筆數必須為 0；不為 0 就修守衛或放棄升級，**不准帶誤擋上線**。
+   （回放的**過程**跑在**資料庫副本**上，正本零寫入；
+   唯一的例外是 §10.9.11 的「誤擋大於 0 → 候選狀態要變」——那個寫在正本。）
+4. 接進正式交件路徑，補回歸測試。
+5. 候選狀態改 `promoted_guard`；引擎自動草擬決策紀錄（病根等於證據、裁決等於規則、驗證等於影子回放結果），**人確認後**才寫入 `decision_records`。
+
+**退場不是自動刪守衛**：連續 3 輪零觸發的代碼只列為**退場候選**，由規則審查棒判定、人批准後才動程式。
+
+### 人的出口（**只有人能跑**）
+
+| 指令 | 用途 |
+|---|---|
+| `fbf.py feature-map skip --reason "…"` | 宣告本次跳過功能地圖維護（理由記 journal） |
+| `fbf.py rule promote --candidate-id N --reason "…"` | 人裁示：把候選升級成守衛（`human_override=1`） |
+
+---
+
 ## 附錄：工具清單
 
 所有工具回覆同一外殼：成功 `{"ok":true,"data":{...}}`，
@@ -583,6 +690,25 @@ answers: {
 | `fbflow_execution_log_append` | 任何 session | **記一列岔路決定**（決定、理由、證據指標）——紀錄只追加，寫錯要補新列取代 |
 | `fbflow_execution_log_review` | 任何 session | **寫一列跨模型審查**（另一個模型審本輪紀錄的結果）——結案前最新一列必須是 `pass` |
 | `fbflow_report_project_review` | PLANNER | **專案結案檢視**：把產出跟任務目標比一比（`complete`／`add_work`／`await_human`） |
+| `fbflow_rule_review_complete` | PLANNER | **交規則審查結果**（第三期 §8.2a）：逐條候選判定 `guard`／`skill`／`reject` |
+| `fbflow_glossary_revise` | PLANNER | 修訂詞彙表裡某個術語的定義 |
+| `fbflow_decision_record` | 任何 session | 寫一筆給人看的決策紀錄 |
+| `fbflow_ticket_create` | 任何 session | 開一張決策票 |
+| `fbflow_input_ticket_create` | 任何 session | 開一張手工準備票（要人給資料） |
+| `fbflow_ticket_claim` | 任何 session | 領一張決策票 |
+| `fbflow_ticket_resolve` | 任何 session | 解決一張決策票 |
+| `fbflow_ticket_close_oos` | 任何 session | 把一張決策票超界關閉 |
+| `fbflow_reverify_complete` | THINKER | 交補驗結果 |
+| `fbflow_chart_map_complete` | PLANNER | 交畫地圖結果 |
+| `fbflow_rechart_complete` | PLANNER | 交畢業迷霧結果 |
+| `fbflow_map_abandon` | PLANNER | 放棄這張地圖 |
+| `fbflow_replan_complete` | PLANNER | 交重規劃結果 |
+| `fbflow_feature_map_scan_complete` | THINKER | **交功能地圖掃描結果**（§10.4b，**唯讀**那一棒） |
+| `fbflow_feature_map_complete` | PLANNER | **交功能地圖維護結果**（§10.4b，第二波） |
+| `fbflow_feature_map_skip` | PLANNER | **宣告跳過本輪功能地圖維護**（§10.4c 的人的出口） |
+| `fbflow_arena_open` | PLANNER | **開一場設計競賽**（§10.7）：三名候選各自提案 → 一名評判者評分 → 合成結論 |
+| `fbflow_arena_candidate_complete` | PLANNER／THINKER／WORKER | 交出競賽候選方案 |
+| `fbflow_arena_judge_complete` | PLANNER／THINKER／WORKER | 交出競賽評判結論 |
 
 **第一步：`fbflow_project_join`（還沒加入這個專案的話）→ 接著 `fbflow_register`**：
 

@@ -12,12 +12,13 @@ UUID 只出現在**該 session 自己的提示詞**裡；資料庫只存雜湊�
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import paths, store, workflow
+from . import paths, rule_pipeline, store, workflow
 
 
 def rule_sources() -> List[str]:
@@ -266,6 +267,28 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "**每條 check 都要填 `needs_user`**（2026-12-25 DEC-058，**必答**）："
         "需不需要「人給的關鍵資料」才能跑？不需要填空字串（並在 method 說明資料從哪來）；"
         "需要就寫清楚要什麼——而且那一條的 `execution_kind` 必須是 `manual`。",
+        "**要人給資料的條款要掛手工準備票**（2025-12-31 完整規劃 5.1a）："
+        "`needs_user` 非空的條款必須填 `input_ticket_id`——"
+        "先用 `fbflow_input_ticket_create`（需求沒地圖時引擎會自動建一張）"
+        "開一張手工準備票，把票編號填進去"
+        "（**一張票可以給多條條款用**）。"
+        "票不存在或型別不對 → 退件 `check.input_ticket_missing`。",
+        "**要宣告假資料**（2025-12-31 完整規劃 5.2a）："
+        "邏輯層／產出層的**自動測試**條款要填 `fixture_kind`——"
+        "`synthetic`（自製假資料）或 `sample`（去識別化真實樣本，"
+        "再填 `fixture_source` 寫樣本路徑或來源）；"
+        "**鏈路層不准填**（鏈路層要嘛真打、要嘛歸屬整合驗收單）。",
+        "**自製假資料必須涵蓋邊界案例**（2025-12-31 完整規劃 5.2b）："
+        "空值、超長、特殊字元、重複、亂序。在條款的 `method` 裡"
+        "**逐項寫明涵蓋了哪幾項**，沒涵蓋的寫明為什麼不適用。",
+        "**要人拍板就附決策文件**（2027-01-01 完整規劃 10.9.12）："
+        "條款宣告需要人（`needs_user` 非空或待人測）→ 必須附 `human_doc`："
+        "`ask`（要人做什麼決定）、`decisions`（至少 1 筆，每筆要有 "
+        "`title`／`detail`／`recommendation`）、`risks`（每筆要有 "
+        "`title`／`detail`）、`charts`（至多 2 個）。"
+        "**每項決策 300 字、每項風險 100 字、總上限 2000 字**；"
+        "寫不下就刪重點，**不要把長文塞進需要人說明欄位**"
+        "（那段自由文字也算字數）。",
     ],
     workflow.BUILD: [
         "交出來之前先自檢：把壞的行為變成可執行的檢查，"
@@ -282,7 +305,12 @@ METHOD_NOTES: Dict[str, List[str]] = {
         # **承重事實與確定性階梯**（2026-12-31 完整規劃 10.1b 的驗收段）：
         # 守衛只查形狀 → 「依據有沒有真的碰到承重事實」靠驗收者逐筆核對。
         "**逐筆核對證明依據真的碰到承重事實**（行號打開看、測試指令重跑），"
-        "核對結果寫進驗收交件；依據與事實無關時退回（走既有驗收退回路徑）。",
+        "核對結果寫進驗收交件；依據與事實無關時退回（走既有驗收退回路徑）。"
+        # **量測紀錄的核對**（2026-12-31 完整規劃 10.2b 的驗收段）：
+        # 守衛只查量測紀錄的**形狀** → 「瓶頸證據是不是真的、錯誤數是不是真的」
+        # 靠驗收者逐筆核對。宣稱與紀錄對不上時**退回**（走既有驗收退回路徑）。
+        "**核對量測紀錄的瓶頸證據與錯誤數**：宣稱與紀錄對不上就退回"
+        "（走既有驗收退回路徑，不新增代碼）。",
         "**每個發現都要跑出來證明**；跑不出來的不算發現。",
         "兩路並行：一路查缺陷與安全性，一路查品質與可維護性，再綜合。",
         "不可驗自己在本工單的施工——自驗不算數。",
@@ -300,10 +328,16 @@ METHOD_NOTES: Dict[str, List[str]] = {
         #
         # **這一段的長度有硬上限**（裁決棒 1,600 字，`tests/test_prompt_budget.py`
         # 守著）——所以這裡的字數是算出來的，別隨手加句子。
-        "高風險工單結案前寫承重事實一句話＋證明等級與依據；"
+        #
+        # **效能數字七問**（2026-12-31 完整規劃 10.2b 的裁決段）：
+        # 交件含效能宣稱時必須附量測紀錄，七問逐項答；答不了的結論直接寫
+        # 無法判定，**不要先宣稱變快等引擎降級**。
+        "高風險工單結案前寫承重事實＋證明等級與依據；"
         "不到三級就明說未證明並寫理由與待證條件，不准把自述寫成證明。"
-        "修錯誤工單先查同型錯誤次數與現有強制方式；"
-        "第二次起必附 `enforcement_upgrade`，型態逐字沿用既有寫法。",
+        "修錯誤工單先查同型錯誤次數；"
+        "第二次起必附 `enforcement_upgrade`，型態逐字沿用。"
+        "**效能宣稱必附量測紀錄 `measurements`、填 `lower_is_better`；"
+        "七問逐項答，答不了就寫無法判定，不要先宣稱變快等引擎降級。**",
         "把驗收條件翻成**最小足夠的證明集合**：重用仍然有效的結果，"
         "先跑聚焦檢查再跑寬的閘門。",
         "分清楚四種結果：pass／fail／unavailable／blocked——"
@@ -329,6 +363,19 @@ METHOD_NOTES: Dict[str, List[str]] = {
         "上一輪那條要人給端點／資料的 → `needs_user` 寫清楚要什麼、"
         "`execution_kind` 改 `manual` → 它進待人測清單，**開發流程不再卡住**。"
         "自己造得出資料的（本地 mock／暫存 DB／不可連的本地端口）→ 填空字串。",
+        "**要人給資料的條款要掛手工準備票**（2025-12-31 完整規劃 5.1a）："
+        "`needs_user` 非空的條款必須填 `input_ticket_id`"
+        "（`fbflow_input_ticket_create`；一張票可給多條條款用）。",
+        "**要宣告假資料**（2025-12-31 完整規劃 5.2a／5.2b）："
+        "邏輯層／產出層的自動測試條款填 `fixture_kind`"
+        "（`synthetic`／`sample`）；`synthetic` 的 `method` 要逐項寫明"
+        "涵蓋了哪些邊界案例（空值／超長／特殊字元／重複／亂序）。",
+        "**要人拍板就附決策文件**（2027-01-01 完整規劃 10.9.12）："
+        "條款宣告需要人（`needs_user` 非空或待人測）→ 必須附 `human_doc`："
+        "`ask`、`decisions`（至少 1 筆，每筆 `title`／`detail`／"
+        "`recommendation`）、`risks`、`charts`（至多 2 個）；"
+        "**每項決策 300 字、每項風險 100 字、總上限 2000 字**，"
+        "寫不下就刪重點，不要把長文塞進需要人說明欄位。",
     ],
     workflow.REWORK_BUILD: [
         "同施工：依對策與這一輪的驗收方式做，先自檢再交。",
@@ -375,7 +422,145 @@ RULE_REVIEW_NOTES: List[str] = [
     "**同錯誤類別**，判定必須說明是**取代**還是**並存**，不准靜默重複建列。",
     "總帳只登記規則靠什麼強制、豁免到何時、該不該退場；"
     "**不複製**候選的證據與次數。",
+    # **8.6a：註解能變規則就刪掉變規則**——禁令註解是還沒變成規則的經驗。
+    "**檢查同型錯誤周邊有沒有禁令註解**（寫著「不要這樣寫」「這裡很危險」"
+    "「以前踩過的坑」那種）：有就把**註解內容轉成這筆候選的陳述**，"
+    "並把該處註解刪掉；**刪除數記進清除紀錄的 `comment_removed_count`**。",
+    "**不准為了壓數字刪『為什麼』的註解**——講清楚為什麼那樣寫的註解要留著。",
 ]
+
+
+#: **審查清單最多列幾筆候選**（提示詞有硬上限 `workflow.PROMPT_LIMIT`）。
+RULE_REVIEW_CANDIDATE_LIMIT = 20
+#: **審查清單最多列幾筆長期沒投遞的經驗**。
+RULE_REVIEW_NOTE_LIMIT = 20
+
+
+def render_rule_review_prompt(conn: sqlite3.Connection, project_code: str = "",
+                              task_id: str = "") -> str:
+    """**規則審查棒**（2027-01-01 完整規劃 8.2a）——給規劃者逐筆判定候選。
+
+    **排序寫死**（8.2a 的優先序）：`recurrence_after_doc` 大於 0 的排最前
+    （已寫進文件還重犯的優先升級），其餘依 `occurrences` 由大到小。
+
+    **三個指示寫死**：
+
+    - **8.7a 分界判準**：先問「這條錯誤能不能用程式判定有沒有犯？」
+    - **8.7a 筆記複查**：長期沒投遞的經驗要逐筆判定保留或退場。
+    - **8.5c 衝突明示**：矛盾要明示並請人裁決，不准靜默並存。
+    """
+    candidates = rule_pipeline.pending_candidates(conn, project_code)
+    notes = rule_pipeline.stale_notes(conn, project_code)
+    lines = [
+        "【FBF ENGINE 規則審查】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_RULE_REVIEW,
+        "role: PLANNER",
+        "",
+        "候選規則要**逐筆**判定：升級成守衛（機械可判）、判成技能（判斷題）、"
+        "還是判否決（單一事故或已過時，**附理由**）。**漏一筆就退件**。",
+        "",
+        "## 強度階梯（由強到弱，每條候選都要走）",
+        "1. architecture 架構：讓錯誤寫不出來（改介面、改型別形狀、拿掉出錯的入口）",
+        "2. type_lint 型別或靜態檢查：一寫就被擋，錯誤訊息必須寫明修法",
+        "3. test 測試：跑了才知道，但自動跑、紅了就擋",
+        "4. doc 文件一行：最弱，靠讀的人自覺",
+        "選了較弱的一級 → `weaker_reasons` 要**逐級**寫明更上面每一級為什麼做不到。",
+        "",
+        "## 先回答這一問（能不能靜態化）",
+        "「這條錯誤能不能用程式判定有沒有犯？」",
+        "能 → 走前三級，**不准放進筆記**；",
+        "不能（品味、取捨、脈絡判斷）→ 才進經驗筆記（`strength_level='doc'`），",
+        "並在 `weaker_reasons` 逐級寫明前三級為什麼做不到。",
+        "",
+        "## 每條要升級的候選都要寫反例與信心（10.9.11）",
+        "- `counterexample`：這條規則**會誤擋什麼正當情況**（一句話）。"
+        "寫不出反例就把信心填低並說明，**不准編反例充數**。",
+        "- `confidence`：0 至 1 的小數（你有多確定）。",
+        "- 涉及**安全**（權限、刪除、對外發送、付款、憑證）的標 `category='safety'`；"
+        "**安全類升級必須經人裁示，不要自己放行**（信心再高也不豁免）。",
+        "- 判否決（`reject`）不要求反例與信心，但**理由必填**。",
+        "",
+        "## 判成「型別或靜態檢查」級別時，施工步驟寫死五步（9.4）",
+        "1. **先選現成規則**：查檢查工具內建規則有沒有現成的；有就啟用加自訂訊息"
+        "說明，**不准自己寫自訂規則**。",
+        "2. **證明抓得到**：拿來源錯誤的原始代碼片段當測試輸入，跑檢查必須報違規；"
+        "拿修好的寫法跑必須零違規——**兩條都寫成回歸測試**。",
+        "3. **清全庫殘留**：啟用新規則後全庫跑一次，違規逐處判定（清掉或豁免附理由）。",
+        "4. **登記**：寫入 `lint_rules`（來源工單與候選編號必填、錯誤訊息修法必填）。",
+        "5. **註解同步刪除**：原本靠註解提醒的同件事，註解刪掉（規則取代註解）。",
+        "只有現成規則抓不到、且候選已達門檻時才准寫自訂規則；"
+        "寫不出來或證明不過 → **降級寫測試**，不准降到文件級就結案。",
+        "",
+    ]
+    lines.extend("- %s" % note for note in RULE_REVIEW_NOTES)
+    lines += ["", "## 候選清單（文件重犯的排最前，其餘依出現次數由大到小）"]
+    if not candidates:
+        lines.append("（沒有候選——這棒不該被派來；如果派來了，回報「沒有候選」即可。）")
+    for index, row in enumerate(candidates[:RULE_REVIEW_CANDIDATE_LIMIT], start=1):
+        refs = rule_pipeline.json_list(row["evidence_refs"])
+        lines.append(
+            "%d. #%s｜出現 %s 次、跨 %s 單｜%s" % (
+                index, row["id"], row["occurrences"], row["work_count"],
+                row["statement"]))
+        if refs:
+            lines.append("   證據：%s" % "、".join(refs[:10]))
+    if len(candidates) > RULE_REVIEW_CANDIDATE_LIMIT:
+        lines.append("（共 %d 筆候選，這裡只列 %d 筆；剩下的請自己查 `rule_candidates`。）"
+                     % (len(candidates), RULE_REVIEW_CANDIDATE_LIMIT))
+    # **8.4a：同主題的既有技能改善要帶出來**——讓規劃者決定合併，**不准自動合併**。
+    improvements = conn.execute(
+        "SELECT id, skill, target, suggestion FROM skill_improvements"
+        " WHERE status = 'open' ORDER BY id DESC LIMIT 10").fetchall()
+    if improvements:
+        lines += ["", "## 判技能前先看這幾筆未處理的技能改善（同主題要自己決定要不要合併）"]
+        for row in improvements:
+            lines.append("- #%s｜%s｜%s" % (row["id"], row["target"] or row["skill"] or "（未指定）",
+                                             row["suggestion"]))
+    # **8.7a 筆記複查**：長期沒投遞的經驗要逐筆判定保留或退場。
+    if notes:
+        lines += ["", "## 長期沒投遞的經驗（逐筆判定保留或退場，漏判就退件）"]
+        for note in notes[:RULE_REVIEW_NOTE_LIMIT]:
+            lines.append("- #%s｜%s｜%s" % (note["id"],
+                                           "、".join(note["tags"]),
+                                           note["problem"]))
+        if len(notes) > RULE_REVIEW_NOTE_LIMIT:
+            lines.append("（共 %d 條，這裡只列 %d 條。）"
+                         % (len(notes), RULE_REVIEW_NOTE_LIMIT))
+    # **8.8a：復用工具退場候選**——連續 3 輪沒用到、而且建立超過 3 輪的工具
+    # → 逐筆判定保留或退場（退場只改狀態、不刪列）。
+    tools = rule_pipeline.tool_retirement_candidates(conn)
+    if tools:
+        lines += ["", "## 復用工具退場候選（逐筆判定保留或退場，漏判就退件）"]
+        for tool in tools:
+            lines.append("- #%s｜%s｜用過 %s 次｜最後一次使用：%s"
+                         % (tool["id"], tool["name"], tool["use_count"],
+                            tool["last_used_at"] or "（從沒被用過）"))
+        lines.append("判 `retire` → 只把狀態改成退場（**不刪那一列**）；"
+                     "判 `keep` → 留著並記理由。")
+    lines += [
+        "",
+        "## 交件格式（逐筆；`candidate_id` 指名候選）",
+        '{"candidate_id": 1, "verdict": "guard|skill|reject",',
+        ' "strength_level": "architecture|type_lint|test|doc",',
+        ' "weaker_reasons": {"architecture": "為什麼做不到"},',
+        ' "error_message_fix": "型別或靜態檢查級必填：要寫改用什麼",',
+        ' "reject_reason": "判否決必填", "counterexample": "",',
+        ' "confidence": 0.8, "category": "general", "conflicts": []}',
+        "",
+        "- 判 `guard`：出現要 ≥3 次且跨 ≥2 張工單（或人裁示過），否則退件。",
+        "- 判 `skill`：`strength_level` 只能是 `doc`；文件級已失效兩次的候選不准判技能。",
+        "- **新候選若與既有守衛或經驗提醒矛盾，必須在 `conflicts` 裡明示衝突點"
+        "並請人裁決，不准靜默並存。**",
+        "- 長期沒投遞的經驗也要交判定："
+        '{"note_id": 1, "verdict": "keep|retire"}。',
+        "復用工具退場候選也要交判定："
+        '{"tool_id": 1, "verdict": "keep|retire"}。',
+        "",
+        "交件用 MCP 工具：",
+        "  fbflow_rule_review_complete(task_id, expected_version, judgments, session_uuid)",
+    ]
+    return "\n".join(lines)
 
 
 def render_error_patterns(conn: sqlite3.Connection, limit: int = 50,
@@ -404,6 +589,64 @@ def render_error_patterns(conn: sqlite3.Connection, limit: int = 50,
         shown += 1
     if len(patterns) > shown:
         lines.append("- （共 %d 條，這裡只列 %d 條）" % (len(patterns), shown))
+    return "\n".join(lines)
+
+
+#: **詞彙表（glossary）的術語條數上限**（2026-12-31 完整規劃 2.2d）。
+#: **50 是規格寫死的**——超過只列最近更新的 50 條並註明總數。
+GLOSSARY_TERM_LIMIT = 50
+#: 術語段的**字數上限**（派工提示詞有硬上限 `workflow.PROMPT_LIMIT`）。
+#:
+#: **為什麼還要一層字數上限**（比照 `render_error_patterns` 的做法）：
+#: 50 條術語照抄可能上千字 → 設計／驗收設計兩棒本來就快滿了
+#: → 提示詞爆掉＝整段被安全篩選擋下、角色什麼都收不到。
+#: → 列到用完為止，**剩下的只留總數**（人查得到還有多少）。
+#:
+#: **520 是這樣來的**：術語行最省字（術語 4 字＋定義 4 字）時，
+#: 50 行加上標題剛好 512 → 520 剛好容得下**規格要的那 50 條**；
+#: 再多就會把設計／驗收設計兩棒擠出上限（2200）。
+GLOSSARY_MAX_CHARS = 520
+#: **術語的權威句**（規格逐字照抄，2.2d）。
+GLOSSARY_AUTHORITY_NOTE = (
+    "工單內容與驗收條款使用術語時，意思以此表為準；"
+    "需要新術語或改定義，先走詞彙修訂，不要自行換義。")
+
+
+def render_glossary_terms(conn: sqlite3.Connection, limit: int = GLOSSARY_TERM_LIMIT,
+                          max_chars: int = GLOSSARY_MAX_CHARS) -> str:
+    """**本專案的詞彙表**（2026-12-31 完整規劃 2.2d 的詞彙投遞）。
+
+    **形狀比照 `render_error_patterns`**：最多 `limit`（**50 是規格寫死的**），
+    超過只列**最近更新**的那些並註明總數；字數另有上限（派工提示詞有硬上限）→
+    列到用完為止，剩下的只留總數。
+
+    **每行「術語：定義」**（規格的排版）＋一句權威句：
+    工單內容與驗收條款用術語時意思以此表為準。
+
+    **沒有生效中的術語 → 回空字串**——整段不出現，不要印空段落。
+    """
+    rows = conn.execute(
+        "SELECT term, definition FROM glossary WHERE status = 'active'"
+        " ORDER BY updated_at DESC, id DESC LIMIT ?", (limit,)).fetchall()
+    total = conn.execute(
+        "SELECT COUNT(*) AS n FROM glossary WHERE status = 'active'"
+    ).fetchone()["n"]
+    if not total:
+        return ""
+    lines = ["## 術語表（以此表為準）"]
+    used = len(lines[0])
+    shown = 0
+    for row in rows:
+        line = "%s：%s" % (row["term"], row["definition"])
+        if used + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        shown += 1
+    if total > shown:
+        lines.append("（共 %d 條，這裡只列最近更新的 %d 條；"
+                     "全部在正本 `glossary` 表）" % (total, shown))
+    lines.append(GLOSSARY_AUTHORITY_NOTE)
     return "\n".join(lines)
 
 
@@ -743,7 +986,8 @@ def render_session_prompt(conn: sqlite3.Connection, session_id: str,
 
 def render_grill_prompt(task_id: str, project_root: str = "",
                         pending_requirements: Optional[List[str]] = None,
-                        target_requirement: str = "") -> str:
+                        target_requirement: str = "",
+                        arena_context: str = "") -> str:
     """專案啟動 → 生成工單前的 GRILL ME 派工提示詞（給 PLANNER）。
 
     四段中的第 2 段：分析專案文件 → **事前驗尸（倒推 3 個死因）** →
@@ -758,6 +1002,10 @@ def render_grill_prompt(task_id: str, project_root: str = "",
     → 提示詞要明講「這一棒就是為了訪談它，請在 `covers` 裡涵蓋它」
     （漏了它 → 那一條需求會被再派一棒；連續 3 次沒涵蓋 → 引擎停止重派、
     等人手動補訪談紀錄）。
+
+    `arena_context`＝**競賽分歧段**（2026-12-31 完整規劃 10.7e）：
+    這一棒是為了問清楚某一場競賽的分歧 → 帶分歧紀錄、候選摘要與分數、
+    合成結論。**空字串 → 整段不出現**（不要印空段落）。
     """
     documents = []
     if project_root:
@@ -768,6 +1016,10 @@ def render_grill_prompt(task_id: str, project_root: str = "",
         "stage: %s" % workflow.STAGE_GRILL,
         "role: PLANNER",
         "",
+    ]
+    if arena_context:
+        lines += [arena_context, ""]
+    lines += [
         "這是專案啟動的第 2 段（共 4 段）。**還不能生成工單。**",
         "",
         "## 你要做的事（GRILL ME）",
@@ -804,6 +1056,16 @@ def render_grill_prompt(task_id: str, project_root: str = "",
         "用 fbflow_requirement_draft 儲存草稿，將需求 ID 和版本一起交給使用者確認。若有規格檔，附上路徑。"
         "複述時**也要把 3 個死因與對策講出來**——使用者要確認的是他看過的那一版。",
         "   複述完，明確問使用者：「以上理解是否同意？同意後才會生成工單。」",
+        "",
+        "## 每題先分類（實驗題／偏好題）",
+        "**每一題都要先分類**（`question_kind` 只能是 `experiment` 實驗題或 "
+        "`preference` 偏好題）。",
+        "- **實驗題**：答案能靠跑實驗、做原型、量測數據定案 → **自己去做**，"
+        "不要拿去問人；實驗指令或紀錄檔案寫進事實題的 `source` 欄位。",
+        "- **偏好題**：答案取決於人的品味、取捨、優先順序 → 才拿去問人，"
+        "而且**決策題必須附建議答案**。",
+        "- **拿不準的歸偏好題問人**——不要把偏好偽裝成實驗。",
+        "- 實驗題的答案必須是**實驗結果**，不准是人的原話。",
         "",
         "## 禁止",
         "- 不要用 fbflow_work_create（需求未經人類確認前不得建工單）。",
@@ -978,6 +1240,11 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
     if warning:
         lines.append("")
         lines.extend(warning)
+    # **10.7e：競賽結論**（需求有已評判的競賽時才帶；沒有就不印這一段）。
+    conclusion = render_arena_conclusion_section(requirements, project_root)
+    if conclusion:
+        lines.append("")
+        lines.append(conclusion)
     lines += [
         "",
         "## 你要做的事",
@@ -1002,6 +1269,14 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
         "編出來的決策會誤導後面的施工。",
         "- **輸出給使用者**：這份清單直接寫在這一回覆裡（使用者要看到它）。",
         "",
+        "## 設計決策的三個判準（每項都要填，缺一項交不進去）",
+        "交件時除了 `notes`，還要附 `design_decisions` 陣列，"
+        "每筆四鍵全必填：`title`、`state_owner`、`one_way`、`caller_knowledge`。",
+        "- `state_owner`：**狀態歸誰管**（哪個模組或哪張表是這份狀態的唯一真相）。",
+        "- `one_way`：這是不是**單向門**（改不回來）——布林值。",
+        "- `caller_knowledge`：**呼叫者必須知道什麼**才能正確使用（非空字串）。",
+        "真的沒有設計決策時交空陣列，並在 `notes` 裡明講沒有。",
+        "",
         "## 交件",
         "呼叫 fbflow_design_notes_complete(task_id, notes)："
         "notes 放你給使用者的那份清單原文"
@@ -1018,8 +1293,360 @@ def render_design_notes_prompt(task_id: str, project_root: str = "",
     return "\n".join(lines)
 
 
+def render_chart_map_prompt(task_id: str, map_id: str = "", destination: str = "",
+                            project_root: str = "") -> str:
+    """**畫地圖棒**的派工提示詞（給 PLANNER）——2026-12-31 完整規劃 3.5a。
+
+    **這一棒只畫圖**：把「還看不清」記成迷霧、把「講得鋒利」開成決策票，
+    **不准解決任何票**（票開出來就是待處理，答案留給解票那一棒寫）。
+
+    提示詞要帶的（規格 §13 逐棒表）：目的地、迷霧判準、四型票定義、
+    畫圖棒不准解決票、無迷霧不建地圖。
+    """
+    documents = []
+    if project_root:
+        documents.extend(name for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md")
+                         if os.path.isfile(os.path.join(project_root, name)))
+    lines = [
+        "【FBF ENGINE 畫地圖棒】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_CHART_MAP,
+        "role: PLANNER",
+        "",
+        "這一棒畫的是**這趟旅程的地圖**：把**還看不清**的地方記成迷霧，"
+        "把**講得鋒利、要人拍板**的問題開成決策票。**這一棒不解決任何票。**",
+        "",
+        "## 目的地",
+        "%s（地圖 %s）" % (destination or "（未填）", map_id or "（未填）"),
+        "",
+        "## 交件形狀",
+        '{"destination": "一句話講清走完要得到什麼", "notes": "備註（可空字串）",',
+        ' "fog": [{"description": "看不清的是什麼，一句話"}],',
+        ' "tickets": [{"id": "T1", "type": "research", "title": "給人看的標題",',
+        '              "question": "要解決的問題", "blocked_by": []}],',
+        ' "out_of_scope": [{"description": "確定不做的事", "reason": "為什麼不做"}]}',
+        "",
+        "## 迷霧判準（分界線只有這條）",
+        "- **講得鋒利**＝已經是一個具體問題、要人拍板 → **開成決策票**（放 `tickets`）。",
+        "- **講不鋒利**＝連問題都還說不準 → **留在迷霧**（放 `fog`）。",
+        "- 描述裡**同時**有問號（？／?）**和**選項字樣（還是／或）→ 太鋒利了 → 開成票；"
+        "或把描述改寫成**不含問號、不含「還是」／「或」**的一句陳述。",
+        "",
+        "## 四型票（`type` 只能選這四個）",
+        "- `research` 查資料：自己去查就好（查完要有訪談票被它擋著）。",
+        "- `grilling` 訪談：要人參與 → **代理不准代答**，解決時要附人的原話。",
+        "- `prototype` 原型：要人參與 → 同樣不准代答。",
+        "- `task` 手工準備：要人準備資料 → 不派給代理，會列入待人事項。",
+        "",
+        "## 硬規則（引擎會擋，退件就改一次再交）",
+        "1. **不准解決票**：票不准帶 `answer` 或 `status=\"resolved\"`。",
+        "2. **無迷霧不建地圖**：`fog` 為空且票不超過 3 張 → 退件（那條路直接拆單）。",
+        "3. `blocked_by` 只能填**同一份交件裡**的票（用它的 `id` 或序號），不能成環。",
+        "4. 每張票的 `title`／`question` 都要有。",
+        "",
+        "## 交件",
+        "呼叫 fbflow_chart_map_complete(task_id, chart)：chart 放上面那個物件。",
+        "",
+        "讀正本（唯讀）：",
+        "  fbflow_status()",
+        "  fbflow_read(target_kind=requirement, target_id=<需求 id>)",
+    ]
+    if documents:
+        lines.append("  專案根目錄的文件：%s" % ("、".join(documents)))
+    lines.extend(rule_lines())
+    return "\n".join(lines)
+
+
+def render_rechart_prompt(task_id: str, map_id: str = "", destination: str = "",
+                          fog_items: Optional[List[Dict[str, Any]]] = None,
+                          project_root: str = "") -> str:
+    """**畢業迷霧棒**的派工提示詞（給 PLANNER）——2026-12-31 完整規劃 3.5c。
+
+    **這一棒逐筆交代迷霧的去向**：畢業成票／確定不做／還是不鋒利（加理由）。
+    三個陣列合起來必須涵蓋**全部**還在迷霧中的項目（漏一筆就退件）。
+    """
+    lines = [
+        "【FBF ENGINE 畢業迷霧棒】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_RECHART,
+        "role: PLANNER",
+        "",
+        "前線的票都走完了，但**還有迷霧**。這一棒**逐筆交代**迷霧的去向："
+        "每一筆還在迷霧中的項目都要有去向。",
+        "",
+        "## 目的地",
+        "%s（地圖 %s）" % (destination or "（未填）", map_id or "（未填）"),
+        "",
+        "## 還在迷霧中的項目",
+    ]
+    fog_items = list(fog_items or [])
+    if fog_items:
+        lines.extend("- #%s：%s" % (item.get("id", "?"),
+                                   item.get("description") or "（沒寫描述）")
+                   for item in fog_items)
+    else:
+        lines.append("（查不到迷霧 → 別交這一件，回報狀況就好。）")
+    lines += [
+        "",
+        "## 交件形狀",
+        '{"graduate": [{"fog_id": 12, "type": "research", "title": "…", "question": "…"}],',
+        ' "out_of_scope": [{"fog_id": 13, "reason": "為什麼不做"}],',
+        ' "still_fog": [{"fog_id": 14, "reason": "為什麼還講不鋒利"}]}',
+        "",
+        "## 三個去向",
+        "- **graduate**：講得鋒利了 → 開成決策票（`type` 四選一：research／prototype／"
+        "grilling／task），寫下這張票要解決的問題。",
+        "- **out_of_scope**：這趟地圖不管它 → 寫理由。",
+        "- **still_fog**：還講不鋒利 → **寫一句為什麼**（不准留空）。",
+        "",
+        "## 硬規則（引擎會擋）",
+        "- 三個陣列**合起來必須涵蓋全部迷霧**（一筆都不能漏）→ 漏一筆就退件。",
+        "- 同一筆迷霧只能出現一次。",
+        "",
+        "## 交件",
+        "呼叫 fbflow_rechart_complete(task_id, graduate=[...], out_of_scope=[...],"
+        " still_fog=[...])",
+        "",
+        "讀正本（唯讀）：",
+        "  fbflow_status()",
+    ]
+    lines.extend(rule_lines())
+    return "\n".join(lines)
+
+
+def map_context_lines(maps_context: Optional[List[Dict[str, Any]]]) -> List[str]:
+    """**地圖段落**（2026-12-31 完整規劃 3.6a）：拆單時要帶的探路層成果。
+
+    每張已清空的地圖帶三樣：目的地、**已定決策全文**（標題／問題／答案）、
+    確定不做清單。**決策全文帶入**——只給編號等於沒帶。
+    """
+    maps_context = list(maps_context or [])
+    if not maps_context:
+        return []
+    lines = ["## 這條需求走過的地圖（已清空）"]
+    for item in maps_context:
+        lines.append("地圖 %s：%s" % (item.get("id") or "（未填）",
+                                     item.get("destination") or "（未填）"))
+        decisions = list(item.get("decisions") or [])
+        if decisions:
+            lines.append("已定決策（**決策全文**，不是編號）：")
+            for decision in decisions:
+                lines.append("- 決定：%s" % (decision.get("title") or "（未填）"))
+                lines.append("  問題：%s" % (decision.get("question") or "（未填）"))
+                lines.append("  答案：%s" % (decision.get("answer") or "（未填）"))
+        else:
+            lines.append("已定決策：（沒有）")
+        skipped = list(item.get("out_of_scope") or [])
+        if skipped:
+            lines.append("確定不做：")
+            lines.extend("- %s：%s" % (entry.get("description") or "（未填）",
+                                       entry.get("reason") or "（沒寫理由）")
+                         for entry in skipped)
+        else:
+            lines.append("確定不做：（沒有）")
+    lines.append("")
+    return lines
+
+
+def _clip(text: Any, limit: int) -> str:
+    """**把一段文字壓成一行、不超過 `limit` 個字**（提示詞有硬上限）。"""
+    flat = " ".join(str(text or "").split())
+    if len(flat) <= limit:
+        return flat
+    return flat[:limit] + "…"
+
+
+#: **重規劃提示詞裡最多列幾張剛結案的工單**（提示詞有硬上限 `workflow.PROMPT_LIMIT`）。
+REPLAN_MAX_CLOSED_IN_PROMPT = 3
+#: **重規劃提示詞裡最多列幾張待辦工單**。
+REPLAN_MAX_BACKLOG_IN_PROMPT = 8
+#: **重規劃提示詞裡最多列幾筆地圖迷Fog**。
+REPLAN_MAX_FOG_IN_PROMPT = 2
+#: **重規劃提示詞裡每個標題最多幾個字**（超過截斷）。
+REPLAN_TITLE_CHARS = 30
+#: **重規劃提示詞裡每張工單最多列幾個前置**（超過只列前幾個）。
+REPLAN_MAX_DEPS = 3
+#: **補驗提示詞裡最多列幾條條款**（提示詞有硬上限 `workflow.PROMPT_LIMIT`）。
+REVERIFY_MAX_CHECKS_IN_PROMPT = 5
+#: **重規劃提示詞裡的詞彙表最多幾字**（比照 2.2d，但這一棒已經很滿 → 給少一點）。
+REPLAN_GLOSSARY_CHARS = 300
+
+
+def render_replan_prompt(task_id: str,
+                         closed_works: Optional[List[Dict[str, Any]]] = None,
+                         backlog: Optional[List[Dict[str, Any]]] = None,
+                         frontier_ids: Optional[List[str]] = None,
+                         fog_items: Optional[List[Dict[str, Any]]] = None,
+                         glossary: str = "",
+                         project_root: str = "") -> str:
+    """**重規劃棒**的派工提示詞（給 PLANNER）——2026-12-31 完整規劃 4.2a。
+
+    **這一棒照著已完成的內容重排工單**：新增、取代、取消。
+
+    提示詞要帶的（規格 §13 逐棒表）：剛結案摘要、待辦清單與前線、迷Fog、
+    可做動作三種、不調整要給理由。
+
+    **長度有硬上限**（`workflow.PROMPT_LIMIT` 2,200 字）→ 清單都截斷，
+    截掉的張數在段尾寫明（完整清單在正本）。
+    """
+    closed_works = list(closed_works or [])
+    backlog = list(backlog or [])
+    frontier = {str(item) for item in (frontier_ids or [])}
+    fog_items = list(fog_items or [])
+    lines = [
+        "【FBF ENGINE 重規劃棒】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_REPLAN,
+        "role: PLANNER",
+        "",
+        "有些工單已經結案了。**這一棒照著已完成的內容重排工單**："
+        "新增、取代、取消，讓工單貼近目標。",
+        "",
+        "## 剛結案的工單",
+    ]
+    if closed_works:
+        for item in closed_works[:REPLAN_MAX_CLOSED_IN_PROMPT]:
+            summary = _clip(item.get("summary"), 30)
+            lines.append("- %s %s%s" % (
+                item.get("id") or "?", _clip(item.get("title"), REPLAN_TITLE_CHARS),
+                ("（驗收：%s）" % summary) if summary else ""))
+        if len(closed_works) > REPLAN_MAX_CLOSED_IN_PROMPT:
+            lines.append("（另有 %d 張結案的工單，清單在正本。）"
+                         % (len(closed_works) - REPLAN_MAX_CLOSED_IN_PROMPT))
+    else:
+        lines.append("（這一趟沒有工單剛結案。）")
+    lines += ["", "## 待辦工單"]
+    if backlog:
+        for item in backlog[:REPLAN_MAX_BACKLOG_IN_PROMPT]:
+            dependencies = [str(dep) for dep in (item.get("depends_on") or [])]
+            shown = dependencies[:REPLAN_MAX_DEPS]
+            if len(dependencies) > REPLAN_MAX_DEPS:
+                shown = shown + ["…"]
+            marker = "★前線" if str(item.get("id") or "") in frontier else ""
+            lines.append("- %s %s%s%s" % (
+                item.get("id") or "?", _clip(item.get("title"), REPLAN_TITLE_CHARS),
+                ("〔前置：%s〕" % "、".join(shown)) if shown else "",
+                ("　" + marker) if marker else ""))
+        if len(backlog) > REPLAN_MAX_BACKLOG_IN_PROMPT:
+            lines.append("（另有 %d 張待辦工單，清單在正本。）"
+                         % (len(backlog) - REPLAN_MAX_BACKLOG_IN_PROMPT))
+    else:
+        lines.append("（沒有待辦工單。）")
+    lines.append("★＝**前線**：前置都結案了、可以開工。")
+    if fog_items:
+        lines += ["", "## 地圖迷Fog"]
+        for item in fog_items[:REPLAN_MAX_FOG_IN_PROMPT]:
+            lines.append("- %s #%s %s" % (item.get("map_id") or "?",
+                                          item.get("id") or "?",
+                                          _clip(item.get("description"), 40)))
+        if len(fog_items) > REPLAN_MAX_FOG_IN_PROMPT:
+            lines.append("（另有 %d 筆迷Fog，清單在正本。）"
+                         % (len(fog_items) - REPLAN_MAX_FOG_IN_PROMPT))
+    lines += [
+        "",
+        "## 可做動作（三種）",
+        "1. **create**：新增工單。欄位同 fbflow_work_create"
+        "（title／requirement_id／content／expected_outputs／depends_on…）。",
+        "2. **supersede**：取代。給 work_id、replacement_work_ids、reason。",
+        "3. **cancel**：取消（這張單不需要了）。給 work_id、reason。",
+        "**也可以不調整** → 交空 `actions`，但**一定要給 `reason`** 說明為什麼不調整。",
+        "",
+        "## 交件",
+        "呼叫 fbflow_replan_complete(task_id, actions=[...], reason=\"...\")。",
+        "",
+        "讀正本（唯讀）：",
+        "  fbflow_status()",
+        "  fbflow_read(target_kind=work, target_id=<工單 id>)",
+    ]
+    glossary = str(glossary or "").strip()
+    if glossary:
+        lines += ["", glossary]
+    documents = []
+    if project_root:
+        documents.extend(name for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md")
+                         if os.path.isfile(os.path.join(project_root, name)))
+    if documents:
+        lines.append("專案根目錄的文件：%s" % ("、".join(documents)))
+    lines.extend(rule_lines())
+    return "\n".join(lines)
+
+
+def render_reverify_prompt(task_id: str, work_id: str = "",
+                           ticket: Optional[Dict[str, Any]] = None,
+                           checks: Optional[List[Dict[str, Any]]] = None,
+                           project_root: str = "") -> str:
+    """**補驗棒**的派工提示詞（給 THINKER）——2025-12-31 完整規劃 5.4c。
+
+    **這一棒做什麼**：手工準備票解決了（資料到了）→ 用那些資料
+    把引用這張票的條款**再跑一次**。
+
+    提示詞要帶的（規格 §5.4c）：票的事實紀錄、投放路徑、條款定義、原驗收結果。
+
+    **長度有硬上限**（`workflow.PROMPT_LIMIT`）→ 條款只帶前幾條、
+    每個欄位都截斷（完整內容在正本，`fbflow_read` 查得到）。
+    """
+    ticket = dict(ticket or {})
+    checks = list(checks or [])
+    lines = [
+        "【FBF ENGINE 補驗棒】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_REVERIFY,
+        "role: THINKER",
+        "",
+        "工單 %s 的驗收條款**要補驗**：等它的那張手工準備票已經解決，"
+        "資料到了 → **用那些資料把這些條款再跑一次**。" % (work_id or "（未填）"),
+        "",
+        "## 票的事實紀錄",
+        "- 票：%s（%s）" % (ticket.get("id") or "?", ticket.get("status") or "?"),
+        "- 標題：%s" % _clip(ticket.get("title"), 40),
+        "- 問題：%s" % _clip(ticket.get("question"), 60),
+        "- 答案：%s" % _clip(ticket.get("answer"), 80),
+        "- 投放路徑：%s" % (ticket.get("input_path") or "（未指定）"),
+        "",
+        "## 要補驗的條款",
+    ]
+    if checks:
+        for item in checks[:REVERIFY_MAX_CHECKS_IN_PROMPT]:
+            previous = item.get("previous_status") or "（無）"
+            lines.append("- %s｜門檻：%s" % (item.get("id") or "?",
+                                              _clip(item.get("threshold"), 40)))
+            lines.append("  怎麼驗：%s" % _clip(item.get("method"), 80))
+            lines.append("  原驗收結果：%s（%s）" % (
+                previous, _clip(item.get("previous_reason"), 40)))
+        if len(checks) > REVERIFY_MAX_CHECKS_IN_PROMPT:
+            lines.append("（另有 %d 條條款，清單在正本。）"
+                         % (len(checks) - REVERIFY_MAX_CHECKS_IN_PROMPT))
+    else:
+        lines.append("（沒有要補驗的條款——別浪費時間，回去問規劃者。）")
+    lines += [
+        "",
+        "## 交件",
+        "呼叫 fbflow_reverify_complete(task_id=%s, results=[...])。" % task_id,
+        "每筆結果：`{\"id\": \"條款編號\", \"status\": \"PASS／FAIL／PARTIAL／NOT_RUN\","
+        " \"reason\": \"為什麼\", \"evidence\": {\"path\": \"相對路徑\", \"size\": 12,"
+        " \"sha256\": \"...\"}}`。",
+        "**結果寫回原工單的驗收紀錄（新一輪）**；"
+        "**不合格不會重開那張單**——引擎會開問題單，"
+        "由規劃者裁決（開新工單或接受）。",
+        "",
+        "讀正本（唯讀）：",
+        "  fbflow_status()",
+        "  fbflow_read(target_kind=work, target_id=%s)" % (work_id or "<工單 id>"),
+    ]
+    documents = []
+    if project_root:
+        documents.extend(name for name in ("AGENTS.md", "PROJECT.md", "README.md", "spec.md")
+                         if os.path.isfile(os.path.join(project_root, name)))
+    if documents:
+        lines.append("專案根目錄的文件：%s" % ("、".join(documents)))
+    return "\n".join(lines)
+
+
 def render_decompose_prompt(task_id: str, project_root: str = "",
-                            stalled_design_notes: Optional[List[Dict[str, Any]]] = None) -> str:
+                            stalled_design_notes: Optional[List[Dict[str, Any]]] = None,
+                            glossary: str = "",
+                            maps_context: Optional[List[Dict[str, Any]]] = None,
+                            tools_section: str = "") -> str:
     """四段啟動的第 4 段（給 PLANNER）：人類已同意 → 開始分解並生成工單。
 
     這一段在 grill 收掉、需求已確認之後派：PLANNER 照三句話原則把
@@ -1032,6 +1659,19 @@ def render_decompose_prompt(task_id: str, project_root: str = "",
 
     `stalled_design_notes` ＝ **卡在設計決策回報的需求**（規劃 §2.4c）
     → 有就帶警告段：拆單放行了，但那些需求的未決事項要標明假設。
+
+    `glossary` ＝ **詞彙表段落**（2026-12-31 完整規劃 2.2d 的詞彙投遞）。
+    **由引擎算好傳進來**（這裡沒有 `conn`）→ 工單內容用術語時，
+    意思以此表為準、不要自行換義。
+
+    `maps_context` ＝ **需求走過、已經清空的地圖**（2026-12-31 完整規劃 3.6a）：
+    每張地圖帶「目的地」「**已定決策全文**（每張已解決票的標題、問題、答案）」
+    「確定不做清單」。
+    **決策全文帶入**——不要只給連結或編號（那樣 PLANNER 還得自己去查，
+    等於把探路層做過的功重做一次）。
+
+    `tools_section` ＝ **已登記的復用工具清單**（2027-01-01 完整規劃 8.8b）：
+    切單前先查這張表。**由引擎算好傳進來**（這裡沒有 `conn`）。
     """
     confirmed = _confirmed_requirements(project_root)
     lines = [
@@ -1059,6 +1699,21 @@ def render_decompose_prompt(task_id: str, project_root: str = "",
     if warning:
         lines.extend(warning)
         lines.append("")
+    # **10.7e：競賽結論**（需求有已評判的競賽時才帶；沒有就不印這一段）。
+    conclusion = render_arena_conclusion_section(
+        [req.get("id") for req in confirmed], project_root)
+    if conclusion:
+        lines.append(conclusion)
+        lines.append("")
+    lines.extend(map_context_lines(maps_context))
+    if glossary:
+        # **2.2d 的詞彙投遞**：拆單寫的就是工單內容 → 術語意思以此表為準。
+        lines.append(glossary)
+        lines.append("")
+    # **8.8b：切單前先查復用工具**——有現成工具能涵蓋的就接上，不要重寫。
+    if tools_section:
+        lines.append(tools_section)
+        lines.append("")
     lines += [
         "本輪你必須自己完成下面三件事，不准回頭問人類"
         "（**唯一的例外**：需求的驗證層級寫得不夠清楚——見下面第 4 點）：",
@@ -1082,6 +1737,12 @@ def render_decompose_prompt(task_id: str, project_root: str = "",
         "   - **validation_layers：這張單驗哪幾層**（logic／chain／output）",
         "   - **layer_ownership：需求宣告但這張單不驗的層，歸屬哪張單**"
         "（{\"chain\": \"W-011\"}）——沒有歸屬＝責任真空，引擎會擋。",
+        "   - **shared_files：這張單會寫、而且可能與別張單重疊的檔案**"
+        "（相對路徑陣列）。**切單時先把檔案範圍分開**，能不重疊就不要重疊；"
+        "分不開的檔案要**在建單時宣告**為共享檔案，引擎會讓寫同一個檔案的"
+        "施工棒串行（另一張單先開工，這張就等）。"
+        "**不要漏報共享檔案來換取平行**——兩個施工者同時寫同一個檔案、"
+        "再靠事後合併，是禁止的做法。",
         "",
         workflow.VALIDATION_LAYER_NOTE,
         "",
@@ -1226,6 +1887,157 @@ LINT_RULE_REMINDER = (
     "靜態檢查不過時先查 `docs/lint-rules.md` 對應代碼的修法，不要用豁免繞過。")
 
 
+#: **卡住判定固定句**（2027-01-01 完整規劃 10.8e 逐字照抄）。
+#:
+#: **派工提示詞只加這一句**（各棒都經過的段落，不要在其他棒次重複加）。
+STUCK_SIDE_EFFECT_REMINDER = (
+    "卡住判定只看副作用（狀態變更、交件被收下、證據登記、檔案指紋變化），"
+    "不看自報進度；不要為了證明有在做而交空件或重複登記同一份證據。")
+
+
+# ---------------------------------------------------------------- 復用工具（8.8b）
+#
+#: **切單與設計前先查這張表**（2027-01-01 完整規劃 8.8b 寫死）：
+#: 有現成工具能涵蓋的，工單寫成接上既有工具，不要重寫；
+#: 決定新建而不用現成工具的，交件說明寫明為什麼不用。
+
+#: **工具清單最多列幾條**（8.8b 寫死）——超過要註明總數。
+REUSABLE_TOOLS_LIMIT = 50
+
+REUSABLE_TOOLS_HEADING = "## 已登記的復用工具（切單或設計前先查這張表）"
+
+REUSABLE_TOOLS_NOTE = (
+    "切單或設計前先查這張表；有現成工具能涵蓋的，工單寫成接上既有工具，"
+    "不要重寫；決定新建而不用現成工具的，交件說明寫明為什麼不用。")
+
+
+def render_reusable_tools_section(conn: sqlite3.Connection,
+                                  limit: int = REUSABLE_TOOLS_LIMIT,
+                                  budget: int = 0) -> str:
+    """**復用工具清單段**（8.8b）。
+
+    登記表中 `status='active'` 的工具：名稱／介面／位置／已驗證否／使用次數。
+    **最多列 50 條，超過註明總數**（寫死的上限）。
+
+    `budget` > 0 → 這一段的字數上限：設計棒的提示詞有硬上限，
+    放不下就少列幾條；**連標題都放不下就整段不帶**（寧可少帶，
+    不可讓提示詞爆掉——爆掉＝整段被安全篩選擋下，角色什麼都收不到）。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT name, interface, location, verified, use_count"
+            " FROM reusable_tools WHERE status = 'active' ORDER BY id").fetchall()
+    except sqlite3.Error:
+        return ""
+    if not rows:
+        return ""
+    head = [REUSABLE_TOOLS_HEADING, "", REUSABLE_TOOLS_NOTE, ""]
+    used = len("\n".join(head)) + 1
+    lines: List[str] = []
+    shown = 0
+    for row in rows[:limit]:
+        line = "- %s｜介面：%s｜位置：%s｜已驗證：%s｜使用次數：%s" % (
+            str(row["name"] or ""), str(row["interface"] or ""),
+            str(row["location"] or ""),
+            "是" if int(row["verified"] or 0) else "否",
+            int(row["use_count"] or 0))
+        if budget and used + len(line) + 1 > budget:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        shown += 1
+    if not shown:
+        return ""
+    out = head + lines
+    if len(rows) > limit:
+        out.append("（共 %d 條，這裡只列前 %d 條）" % (len(rows), limit))
+    return "\n".join(out)
+
+
+#: **冪等寫檔固定句**（2027-01-01 完整規劃 10.9.4 逐字照抄）。
+#:
+#: **只加在施工棒**（其他段落不要動）。
+IDEMPOTENT_WRITE_REMINDER = (
+    "寫檔要冪等：先寫同目錄的暫存檔（原檔名加 `.tmp` 後綴），寫完再改名覆蓋原檔，"
+    "不要直接截斷原檔慢慢寫；同一指令重跑兩次結果必須相同，禁止用追加寫入累積內容，"
+    "禁止靠執行次數決定結果；刪除與建立都要能重跑不出錯（已不存在視為已刪、"
+    "已存在先比對內容）。")
+
+
+#: **可驗證單位括號固定句**（2027-01-01 完整規劃 10.9.3 逐字要點）。
+#:
+#: **只加在施工棒**（其他段落不要動）。
+BRACKET_REMINDER = (
+    "暫時壞掉（要宣告括號）：在交件頂層附 `bracket` = {reason, legacy_paths}"
+    "（壞什麼、哪些舊路徑）；**期限由引擎寫成現在＋24 小時，不准自己延**。"
+    "舊路徑要清：先列清單**經人批准**、移入回收區，申報時在交件頂層附 "
+    "`legacy_paths_deleted` = [{path, trash_location, approval_ref}]"
+    "（回收位置與批准引用）。")
+
+
+#: **復用工具登記固定句**（2027-01-01 完整規劃 10.9.2 逐字照抄）。
+#:
+#: **只加在裁決棒**（其他段落不要動）。
+#: 第二段是**交件欄位形狀**（8.8a ＋ 10.9.2）——提示詞只准寫三種東西，
+#: 「交件欄位形狀」是其中之一。
+TOOL_PROOF_REMINDER = (
+    "登記工具前先確認已經手工做完第一個實例；附上實例位置與重跑指令和結果，"
+    "沒有實例的工具只能登記為未驗證。\n"
+    "交件頂層附 `reusable_tools` 陣列，每筆 {name, interface, location}；"
+    "要標已驗證再加 `proof_unit`（第一個手工實例：做了什麼、在哪裡）與 "
+    "`proof_rerun_result`（{command, exit_code, ran_at, output_digest} 四鍵齊全、"
+    "exit_code 必須是 0）。")
+
+
+#: **驗收結論綁定產出內容固定句**（2027-01-01 完整規劃 10.9.6 逐字照抄）。
+#:
+#: **只加在驗收棒**（其他段落不要動）。
+VERIFY_PATCH_BOUND_REMINDER = (
+    "驗收結論綁定目前這份產出內容；驗收後不要再改產出檔案，"
+    "要改就先退回重工，改完重新驗收。")
+
+
+#: **驗收後不准順手修產出固定句**（2027-01-01 完整規劃 10.9.6 逐字照抄）。
+#:
+#: **只加在施工棒**（其他段落不要動）。
+BUILD_PATCH_FROZEN_REMINDER = (
+    "驗收完成後不准順手修產出檔案，任何修改都要走重工並重新驗收。")
+
+
+#: **完成標準固定句**（2027-01-01 完整規劃 10.9.7 逐字照抄）。
+#:
+#: **只加在施工棒與驗收棒**（其他段落不要動）。
+CHECK_STANDARD_REMINDER = (
+    "驗收條款就是全部完成標準，不准自己加標準也不准自己減標準；"
+    "覺得標準不足，開問題單請規劃者裁決，不要在交件裡新增條款。")
+
+
+def render_premise_check_prompt(record: Dict[str, Any]) -> str:
+    """**待檢驗前提的提示段落**（2027-01-01 完整規劃 10.9.1）。
+
+    **條件式**：工單沒有待檢驗前提 → 回空字串（不准常駐佔篇幅）。
+    """
+    if not record:
+        return ""
+    if record.get("status") != workflow.PREMISE_STATUS_PENDING:
+        return ""
+    gate = record.get("gate_stage") or "?"
+    code = record.get("gap_code") or "?"
+    return (
+        "## 先驗前提再交件（%s 棒／缺口代碼 %s 已經失敗兩次）\n"
+        "同一道閘門第二次失敗，通常不是寫法問題，是**前提錯了**"
+        "（假設的介面不存在、資料形狀不對、門檻不可達）→ "
+        "**不要用同樣的前提第三次硬闖**。\n"
+        "先寫前提檢驗再交件，交件頂層附 `premise_check` 物件（三鍵必填）：\n"
+        "- `premise`（字串）：原本假設了什麼（一句話）\n"
+        "- `evidence`（字串）：拿什麼**具體**證據驗的"
+        "（要有檔案路徑／指令／反引號名稱其中之一）\n"
+        "- `verdict`（字串）：只能是 `premise_wrong`（前提錯了）或 "
+        "`premise_right_execution_wrong`（前提對、做法錯）\n"
+        "其他欄位照常填——**前提錯了不會讓整份交件被退回**。"
+        % (gate, code))
+
+
 def render_lint_setup_prompt(task_id: str, project_root: str = "",
                              language: str = "", tool: str = "",
                              config_file: str = "",
@@ -1310,6 +2122,21 @@ def render_error_cleanup_prompt(task_id: str, project_root: str = "",
         "**先寫規則、再刪示例。** 規則不是文件——是讓同型錯誤寫不出來",
         "或一寫就被擋的東西。只刪示例不寫規則，錯誤換個寫法就回來。",
         "",
+        "## 註解怎麼處理（2027-01-01 完整規劃 8.6a）",
+        "",
+        "**註解只留『為什麼』，不留『不要這樣寫』。**",
+        "凡是禁令、警告、辯護的註解，都是**還沒變成規則的經驗**——",
+        "它們留在程式碼裡只會越積越多，卻沒有人因此少犯錯。",
+        "",
+        "所以清除錯誤示例時，**為錯誤辯護的註解要一併刪**",
+        "（那是還沒變成規則的經驗；刪掉的筆數記在 `comment_removed_count`）。",
+        "",
+        "**不准為了壓數字刪『為什麼』的註解。**",
+        "講清楚為什麼這樣寫的註解要留著——刪了它就只剩禁令，",
+        "下一个人照抄禁令還是會犯同樣的錯。",
+        "刪每一處註解都要比照清除判定，**逐處留理由**",
+        "（`judgments` 的 `reason` 寫明這條註解為什麼可刪）。",
+        "",
         "## 本輪要清的錯誤型態",
         "",
     ]
@@ -1338,6 +2165,8 @@ def render_error_cleanup_prompt(task_id: str, project_root: str = "",
         "                      verdict 只能是 clean（清）或 keep（保留）；",
         "                      **保留必須寫理由**（為什麼這裡是正當用法）",
         "                      **筆數必須等於 found_count**（不准只給總數）",
+        "                      **要刪的是文件（.md／.txt）時要附 `enforcement_id`**",
+        "                      （缺口代碼／靜態檢查規則編號／測試檔案路徑三選一）",
         "  rule_candidate_id   候選規則編號（跟 rule_location 二擇一）",
         "  rule_location       永久規則寫在哪：守衛代碼／靜態檢查規則名／測試檔名",
         "  comment_removed_count  刪掉的辯護註解數（**為錯誤辯護的註解一併刪**）",
@@ -1346,6 +2175,11 @@ def render_error_cleanup_prompt(task_id: str, project_root: str = "",
         "",
         "**清除後一定要重搜確認殘留為零**——殘留不為零不准交件。",
         "（判定保留的不算殘留，但必須已經在 judgments 裡標 keep。）",
+        "",
+        "## 刪文件前先確認約定已經變成強制機制（10.9.10）",
+        "",
+        "刪文件前先確認約定已變成守衛、靜態檢查規則或測試，"
+        "刪除判定附上對應編號；沒有強制機制的文件不准刪，先立機制再刪。",
     ]
     if waivers:
         lines += [
@@ -1370,4 +2204,611 @@ def render_error_cleanup_prompt(task_id: str, project_root: str = "",
         "交件用 MCP 工具：",
         "  fbflow_error_cleanup_complete(task_id, expected_version, records, summary, session_uuid)",
     ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 功能地圖（§10.4e）
+#
+# **地圖不是文件裝飾，是維護時逐項實走的清單**（2026-12-31 完整規劃 10.4）：
+# 走得通才算已驗證；走不通就明說到不了或被擋住——
+# **不准用「程式碼看起來有這個功能」代替實走**。
+#
+# 兩波提示詞：**掃描波唯讀**（只查漂移）、**維護波串行實走**（逐列產證明）。
+# 提示詞文字**只寫在這裡**——引擎派工時呼叫它組裝，不寫死在 `engine.py`。
+
+#: **功能地圖提示詞可以用的字數**（扣掉引擎送出時追加的收尾規則與安全邊際）。
+def _feature_map_budget() -> int:
+    return workflow.PROMPT_LIMIT - len(workflow.SESSION_IDLE_RULE) - 40
+
+
+def _feature_map_block(title: str, items: List[str], budget: int,
+                       note: str = "（另有 %d 筆在正本）") -> List[str]:
+    """**把一段清單放進字數預算裡**（放不下就截斷並註明被截掉多少）。"""
+    lines = ["", "## %s" % title]
+    used = 0
+    shown = 0
+    for item in items:
+        if used + len(item) + 1 > budget:
+            break
+        lines.append(item)
+        used += len(item) + 1
+        shown += 1
+    if shown < len(items):
+        lines.append(note % (len(items) - shown))
+    return lines
+
+
+def _feature_map_scan_line(item: Dict[str, Any]) -> str:
+    """**一筆掃描結果**（一行）。
+
+    **截斷要標**（10.4e：「全部掃描結果逐列帶入」）：
+    截掉的內容要寫明「已截斷，完整內容見正本」——
+    不然讀的人會以為那就是全部。
+    """
+    drift = str(item.get("drift") or "")
+    raw = " ".join(str(item.get("detail") or "").split())
+    detail = _clip(item.get("detail"), 70)
+    if detail and len(raw) > 70:
+        detail = "%s（已截斷，完整內容見正本）" % detail
+    label = item.get("feature_map_id")
+    return "- 第 %s 列：drift=%s%s" % (
+        label if label is not None else "（盤點）", drift,
+        ("／%s" % detail) if detail else "")
+
+
+def _feature_map_row_line(row: Dict[str, Any]) -> str:
+    """**一列地圖**（一行：功能、路徑、操作、結果狀態、副作用）。"""
+    effects = "、".join(str(x) for x in (row.get("side_effects") or []))
+    return "- #%s %s｜路徑 %s｜操作 %s｜結果 %s｜副作用 %s" % (
+        row.get("feature_map_id") if row.get("feature_map_id") is not None else "新",
+        _clip(row.get("feature"), 24), _clip(row.get("reach_path"), 40),
+        _clip(row.get("operation"), 24), _clip(row.get("observable_end_state"), 40),
+        _clip(effects, 30))
+
+
+def render_feature_map_prompt(task_id: str, project_root: str = "",
+                              wave: str = "scan",
+                              rows: Optional[List[Dict[str, Any]]] = None,
+                              scan_results: Optional[List[Dict[str, Any]]] = None
+                              ) -> str:
+    """**功能地圖掃描／維護棒的派工提示詞**（規格 §10.4e）。
+
+    **兩波內容寫死**：
+
+    - **掃描波**：本棒查哪一列地圖、唯讀要求、照路徑走到操作前一步、
+      交件格式與 `drift` 三值、地圖為空時的盤點指示。
+    - **維護波**：全部掃描結果、串行實走要求、**證明標準五件**、
+      `outcome` 三選一與至多一支變更、不准改產品程式、交件格式。
+
+    **長度有硬上限**（`workflow.PROMPT_LIMIT` 2,200 字）→
+    清單按預算截斷，截掉多少有寫明（完整清單在正本）。
+    """
+    rows = list(rows or [])
+    scan_results = list(scan_results or [])
+    if wave == "maintenance":
+        return _render_feature_map_maintenance_prompt(
+            task_id, rows, scan_results, _feature_map_budget())
+    return _render_feature_map_scan_prompt(task_id, rows, _feature_map_budget())
+
+
+def _render_feature_map_scan_prompt(task_id: str, rows: List[Dict[str, Any]],
+                                    budget: int) -> str:
+    """**掃描波提示詞**（唯讀：只查漂移）。"""
+    lines = [
+        "【FBF ENGINE 功能地圖掃描】",
+        "task_id: %s" % task_id,
+        "stage: %s" % workflow.STAGE_FEATURE_MAP_SCAN,
+        "role: THINKER",
+        "",
+    ]
+    if rows:
+        row = rows[0]
+        effects = "、".join(str(x) for x in (row.get("side_effects") or []))
+        lines += [
+            "## 本棒要查的地圖列",
+            "- 功能：%s" % _clip(row.get("feature"), 40),
+            # **路徑與結果狀態全文帶入**（規格 §10.4e）——掃描棒的工作就是
+            # 照著路徑走，截掉等於看不到完整路徑。放不下就由引擎整段收尾。
+            "  路徑：%s" % str(row.get("reach_path") or ""),
+            "  操作：%s" % _clip(row.get("operation"), 60),
+            "  結果狀態：%s" % str(row.get("observable_end_state") or ""),
+            "  副作用：%s" % _clip(effects, 90),
+            "（完整的地圖列在正本，`fbflow_status` 讀得到——"
+            "路徑與結果狀態**全文帶入**，不要自己截。）",
+        ]
+    else:
+        lines += [
+            "## 本棒要查的地圖列",
+            "（**這輪的地圖是空的** → 這一棒改成**盤點**：把產品的使用者入口全部列出來，"
+            "逐項寫路徑、操作、結果狀態，**不要只列畫面名稱**。"
+            "交件 `drift` 固定 `changed`，`detail` 附盤點清單，留給第二波建圖。）",
+        ]
+    lines += [
+        "",
+        "## 唯讀要求",
+        "這一棒**唯讀**：不准改地圖、不准改產品、不准為了掃描而寫入產品資料。"
+        "需要寫入才能確認的 → 交 `drift='broken'`，`detail` 寫"
+        "「需寫入確認，留給維護棒」。",
+        "",
+        "## 你要做什麼",
+        "照上面的路徑**實際走到操作前一步**，核對入口與路徑是否還在、"
+        "動作與結果狀態是否還跟地圖對得上。",
+        "",
+        "## 交件格式",
+        '{"task_id": "%s", "feature_map_id": 1, "drift": "none", "detail": ""}'
+        % task_id,
+        "`drift` 三值：`none`＝路徑／操作／結果狀態與地圖相符；"
+        "`changed`＝還走得到，但路徑或結果已與地圖不同；"
+        "`broken`＝走不到或操作失敗。",
+        "`drift` 不是 `none` 時 `detail` 必填："
+        "寫明實際看到的事實、哪一步與地圖不符。",
+        "",
+        "交件用 MCP 工具：fbflow_feature_map_scan_complete(task_id, ...)",
+    ]
+    text = "\n".join(lines)
+    if len(text) > budget:      # pragma: no cover  # 掃描波固定字數遠低於上限
+        text = text[:budget]
+    return text
+
+
+def _render_feature_map_maintenance_prompt(task_id: str, rows: List[Dict[str, Any]],
+                                           scans: List[Dict[str, Any]],
+                                           budget: int) -> str:
+    """**維護波提示詞**（串行實走、逐列產證明）。
+
+    **順序寫死**（規格 §10.4e）：全部掃描結果 → 串行實走要求 →
+    證明標準五件 → `outcome` 三選一與至多一支變更 → 不准改產品程式 → 交件格式。
+
+    **長度有硬上限**（`workflow.PROMPT_LIMIT` 2,200 字，引擎還會追加收尾規則）
+    → 清單按剩下的預算截斷，**截到放不下就整段刪掉**（保證不超過上限）。
+    """
+    base = [
+        "【FBF ENGINE 功能地圖維護】",
+        "task_id: %s" % task_id,
+        "",
+    ]
+    serial = [
+        "## 串行實走",
+        "**一列走完才走下一列**（不准平行操作產品）："
+        "副作用會互相污染、證明會對不上。",
+    ]
+    tail = [
+        "",
+        "## 證明標準（五件缺一不可，逐列附在 `proof` 物件裡）",
+        "1. **真實使用者路徑**：`proof.entry` 寫實際入口"
+        "（哪個畫面、哪個指令、哪個工具），`proof.steps` 是逐步陣列，每步一句話。"
+        "只讀程式碼、只跑單元測試、只呼叫內部函式，都不算證明。",
+        "2. **動作加結果狀態**：`proof.action` 寫實際做了什麼，"
+        "`proof.observed_end_state` 寫實際看到的結果，"
+        "必須與該列 `observable_end_state` 逐項對得上；"
+        "對不上就不能標 `verified`，改標 `blocked` 並寫差異。",
+        "3. **副作用核對**：`proof.side_effects_observed` 是陣列，"
+        "逐筆對應該列 `side_effects`：每一項副作用都要寫實際查到的結果"
+        "（查了哪裡、看到什麼）；地圖寫「無」而實際查到有副作用，"
+        "標 `blocked` 並在原因寫明多出的副作用。",
+        "4. **唯讀第二視角讀回**：`proof.second_view` 物件，含 `method`"
+        "（用什麼唯讀方式讀回：另一入口查詢、唯讀帳號、狀態查詢工具、"
+        "資料庫唯讀查詢，四選一寫明）、`readback`（讀回看到的事實）、"
+        "`matches`（布林，與第一視角結果是否一致）。第二視角必須是唯讀的，"
+        "且不准與操作用同一個畫面截圖充數；`matches` 為假時不准標 `verified`，"
+        "標 `blocked`。",
+        "5. **到不了就明說**：`status` 標 `unreachable` 時，交件必須同時給 "
+        "`prerequisite`（缺什麼前置：帳號、權限、資料、外部服務、硬體）"
+        "與 `attempted_paths`（實際嘗試過的路徑陣列，至少一筆，"
+        "每筆寫走到哪一步停住）。引擎落表時把兩者組裝成 `unreachable_reason`，"
+        "固定格式：「前置：……；已嘗試：路徑一（停在……）、路徑二（停在……）」。"
+        "只寫「無法測試」不算交代。",
+        "",
+        "## outcome 三選一",
+        "- `clean`：全部列實走通過且地圖無需修改；`changed_files` 必須是空陣列。",
+        "- `modified`：地圖有更新（路徑漂移修正、新增列、狀態變更），"
+        "且更新只動地圖本身。**一次維護至多一支變更**（不准拆成多次交件）；"
+        "漂移多到一次改不完的，先改能證明的，其餘列標 `stale` 留待下次，"
+        "並在 `summary` 寫明留了哪幾列。",
+        "- `blocked`：有列走不通且原因在產品本身（功能壞了、結果不符、"
+        "副作用異常），或維護被前置條件擋住。`summary` 必須寫明擋住的是什麼、"
+        "建議開什麼工單或問題單。",
+        "",
+        "## 不准改產品",
+        "**維護棒不准修產品程式**：只能改地圖文件（`docs/feature-map/`）"
+        "與地圖表本身；產品壞了 → 標 `blocked` 並建議開工單。",
+        "",
+        "## 交件格式",
+        '{"task_id": "%s", "outcome": "clean|modified|blocked", "rows":'
+        ' [{"feature_map_id": null, "status": "verified|stale|unreachable|blocked",'
+        ' "feature": "...", "sub_features": [], "reach_path": "...",'
+        ' "operation": "...", "observable_end_state": "...",'
+        ' "side_effects": ["無"], "proof": {...}, "prerequisite": "",'
+        ' "attempted_paths": []}], "changed_files": ["docs/feature-map/x.md"],'
+        ' "summary": "..."}' % task_id,
+        "`rows` 每筆 11 欄（新增列的 `feature_map_id` 給空值）。",
+        "",
+        "交件用 MCP 工具：fbflow_feature_map_complete(task_id, ...)",
+    ]
+    tail_text = "\n".join(tail)
+    # **剩下的預算**給掃描結果與地圖列（放不下就截斷並註明被截掉多少）。
+    scan_lines = [_feature_map_scan_line(item) for item in scans]
+    row_lines = [_feature_map_row_line(row) for row in rows]
+    # **規格 §10.4e 的依序**：全部掃描結果逐列帶入 → 串行實走 → ……
+    # 掃描結果排在**最前面**（head），本輪地圖列放中間。
+    left = budget - len("\n".join(base)) - len("\n".join(serial)) \
+        - len(tail_text) - 24
+    if left < 120:
+        left = 120
+    scan_budget = int(left * 0.55)
+    head = list(base)
+    if scan_lines:
+        head += _feature_map_block("掃描結果（第一波查到的漂移）", scan_lines,
+                                   scan_budget)
+    if not rows:
+        # **地圖為空 → 依盤點清單建立新列**（規格 §10.4c／10.4e）。
+        head += [
+            "",
+            "**這一輪的地圖是空的** → 依第一波的盤點清單**建立新列**"
+            "（`feature_map_id` 留空、`feature` 不得與既有列重名）。",
+        ]
+    head += serial
+    head_text = "\n".join(head)
+    # **剩下的預算**給本輪地圖列（放不下就截斷並註明被截掉多少）。
+    row_budget = budget - len(head_text) - len(tail_text) - 24
+    if row_budget < 0:
+        row_budget = 0
+    middle: List[str] = []
+    if row_lines:
+        middle += _feature_map_block("本輪地圖列", row_lines, row_budget)
+    text = "\n".join(head + middle + tail)
+    # **保證不超過上限**：放不下就從中間砍（先砍清單、最後連標題一起砍）。
+    while len(text) > budget and middle:
+        middle.pop()
+        text = "\n".join(head + middle + tail)
+    return text
+
+
+# ---------------------------------------------------------------- 競賽（10.7）
+#
+# **競賽式選型**（2026-12-31 完整規劃 §10.7）：需求層級的重大選型走競賽——
+# 三名候選各自提案 → 一名與候選不同模型的評判者依事先定死的標準評分 →
+# 合成結論（可帶嫁接項）→ 有分歧就退回訪談。
+#
+# **評分標準不給候選看**（10.7c）：候選若先知道標準，會照標準包裝方案，
+# 評判就分不出真差異 → 候選提示詞的組裝**不讀 `scoring_criteria` 欄位**
+# （`render_arena_candidate_prompt` 走的是不帶那一欄的查詢）。
+
+
+def _json_list(raw: Any) -> List[Any]:
+    """把資料庫裡的 JSON 陣列欄位讀成清單（壞了就當空陣列）。"""
+    try:
+        value = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _json_obj(raw: Any) -> Dict[str, Any]:
+    """把資料庫裡的 JSON 物件欄位讀成字典（壞了就當空物件）。"""
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _arena_ro_conn(project_root: str) -> Optional[sqlite3.Connection]:
+    """**唯讀**連線（競賽提示詞要讀正本，但不能寫）。"""
+    if not project_root:
+        return None
+    db = os.path.join(project_root, "fbf_engine.db")
+    if not os.path.isfile(db):
+        return None
+    try:
+        conn = sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _arena_row(project_root: str, arena_id: str,
+               with_criteria: bool = True) -> Optional[Dict[str, Any]]:
+    """讀一場競賽（連同需求原文、候選清單）。
+
+    `with_criteria=False` → **查詢欄位裡就不帶 `scoring_criteria`**：
+    候選提示詞走這條路 → 它連欄位都沒讀到（10.7c 的硬性要求）。
+    """
+    conn = _arena_ro_conn(project_root)
+    if conn is None:
+        return None
+    try:
+        # **候選路徑不查 `scoring_criteria`**（10.7c：組裝候選提示詞的程式碼
+        # 不准讀那一欄）→ 兩個查詢各自寫死欄位清單。
+        if with_criteria:
+            sql = ("SELECT id, requirement_id, trigger_reason, candidates,"
+                   " grafted_items, synthesis, divergence, status, created_at,"
+                   " updated_at, scoring_criteria FROM design_arena WHERE id = ?")
+        else:
+            sql = ("SELECT id, requirement_id, trigger_reason, candidates,"
+                   " grafted_items, synthesis, divergence, status, created_at,"
+                   " updated_at FROM design_arena WHERE id = ?")
+        row = conn.execute(sql, (arena_id,)).fetchone()
+        if row is None:
+            return None
+        arena = dict(row)
+        requirement = conn.execute(
+            "SELECT id, text, success_criterion FROM requirements WHERE id = ?",
+            (arena["requirement_id"],)).fetchone()
+        arena["requirement"] = dict(requirement) if requirement is not None else {}
+        arena["criteria"] = _json_list(arena.get("scoring_criteria")) if with_criteria else []
+        arena["candidate_list"] = _json_list(arena.get("candidates"))
+        arena["grafts"] = _json_list(arena.get("grafted_items"))
+        arena["trigger"] = _json_obj(arena.get("trigger_reason"))
+        arena["divergence_obj"] = _json_obj(arena.get("divergence"))
+        try:
+            arena["glossary"] = render_glossary_terms(conn)
+        except sqlite3.Error:
+            arena["glossary"] = ""
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return arena
+
+
+def _arena_orientation(index: Any) -> str:
+    """候選序號 → 取向（寫死的三個；序號不對就空字串）。"""
+    try:
+        position = int(index)
+    except (TypeError, ValueError):
+        return ""
+    if 0 <= position < len(workflow.ARENA_ORIENTATIONS):
+        return workflow.ARENA_ORIENTATIONS[position]
+    return ""
+
+
+def render_arena_candidate_prompt(arena_id: str, candidate_index: int,
+                                  project_root: str = "") -> str:
+    """**競賽候選提案棒**的提示詞（2026-12-31 完整規劃 10.7f）。
+
+    **這份提示詞不准帶評分標準**——組裝時**不讀 `scoring_criteria` 欄位**
+    （`_arena_row(..., with_criteria=False)`），全文也不出現標準名稱與權重。
+    理由：候選若先知道標準，會照標準包裝方案，評判就分不出真差異。
+
+    帶的東西：需求原文、成功標準、觸發理由的 `detail` 與受影響路徑、
+    本名候選的取向、詞彙表段（比照 2.2d）、交件欄位。
+    """
+    index = int(candidate_index)
+    orientation = _arena_orientation(index)
+    arena = _arena_row(project_root, arena_id, with_criteria=False) or {}
+    requirement = arena.get("requirement") or {}
+    trigger = arena.get("trigger") or {}
+    paths = [str(item) for item in (trigger.get("affected_paths") or [])]
+    lines = [
+        "【FBF ENGINE 設計競賽 · 候選提案】",
+        "arena_id: %s" % arena_id,
+        "stage: %s" % workflow.STAGE_ARENA_CANDIDATE,
+        "候選序號：%d（取向：%s）" % (index, orientation),
+        "",
+        "## 你要做的事",
+        "這一場競賽替需求 %s 選方案。你是第 %d 名候選，"
+        "**方案要真的朝「%s」這個取向走**——三份方案不准寫成同一案。"
+        % (requirement.get("id") or "（未知）", index, orientation),
+        "",
+        "## 需求",
+        "原文：%s" % _one_line(requirement.get("text") or "（正本沒有原文）", 300),
+        "成功標準：%s" % _one_line(requirement.get("success_criterion")
+                                  or "（正本沒有成功標準）", 200),
+        "",
+        "## 為什麼這次要競賽",
+        "觸發理由：%s" % (str(trigger.get("detail") or "") or "（引擎記錄的觸發判準）"),
+    ]
+    if paths:
+        lines.append("受影響路徑：%s" % "、".join(paths))
+    lines += [
+        "",
+        "## 交件欄位（缺 version 或 method → 整份丟棄，重交）",
+        "**回傳必須附版本號與方法，缺任一項整份丟棄、不會被收下。**",
+        "呼叫 fbflow_arena_candidate_complete(task_id, candidate)，"
+        "candidate 形狀（欄位全要）：",
+        '{"version": "方案版本號", "method": "用什麼方法得出（查了什麼、試了什麼）",',
+        ' "summary": "一句話講清方案",',
+        ' "design": "方案全文（改哪些模組、資料怎麼流、介面長什麼樣）",',
+        ' "tradeoffs": "這個取向犧牲了什麼",',
+        ' "risks": "這個方案最可能在哪裡出事"}',
+        "",
+        "## 禁止",
+        "- **不要打聽評分標準**——標準不在這份提示詞裡，也不要去猜、去問人、"
+        "或去翻正本資料庫。",
+        "- 不要直接讀寫正本資料庫——一切走 MCP 工具。",
+        "",
+    ]
+    glossary = str(arena.get("glossary") or "")
+    if glossary:
+        lines += [glossary, ""]
+    lines.append("讀正本（唯讀）：")
+    lines.append("  fbflow_status()")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _arena_prompt_budget() -> int:
+    """**競賽派工提示詞可以用的字數**（扣掉引擎送出時追加的收尾規則與安全邊際）。"""
+    return workflow.PROMPT_LIMIT - len(workflow.SESSION_IDLE_RULE) - 40
+
+
+def _arena_candidate_lines(candidates: List[Any], budget: int) -> List[str]:
+    """評判提示詞裡的**三名候選段**（字數有預算 → 放不下就截斷）。
+
+    **不標模型名稱**（避免偏袒）；四個欄位（summary／design／tradeoffs／risks）
+    依重要性分到字數。`budget` 是**整段**的預算（含標題與欄位名那些固定字）。
+    """
+    lines: List[str] = []
+    items = list(candidates or [])
+    if not items:
+        return lines
+    # 每名候選的固定字（標題一行＋四個欄位名）約 70 字 → 先扣掉再分內容。
+    overhead = len(items) * 70
+    per_candidate = max(60, (int(budget) - overhead) // len(items))
+    shares = (("summary", 0.22), ("design", 0.38),
+              ("tradeoffs", 0.20), ("risks", 0.20))
+    for item in items:
+        index = item.get("candidate_index")
+        lines.append("- 候選 %s（%s）" % (index, _arena_orientation(index)))
+        for field, share in shares:
+            lines.append("  %s：%s"
+                         % (field, _one_line(item.get(field) or "",
+                                             max(30, int(per_candidate * share)))))
+    return lines
+
+
+def render_arena_judge_prompt(arena_id: str, project_root: str = "") -> str:
+    """**競賽評判棒**的提示詞（2026-12-31 完整規劃 10.7f）。
+
+    帶的東西：需求原文、成功標準、**評分標準全文（名稱、權重、判定方式）**、
+    三名候選全文（以序號與取向標示，**不標模型名稱**，避免偏袒）、交件欄位。
+    """
+    arena = _arena_row(project_root, arena_id, with_criteria=True) or {}
+    requirement = arena.get("requirement") or {}
+    criteria = arena.get("criteria") or []
+    candidates = arena.get("candidate_list") or []
+    head = [
+        "【FBF ENGINE 設計競賽 · 評判】",
+        "arena_id: %s" % arena_id,
+        "stage: %s" % workflow.STAGE_ARENA_JUDGE,
+        "",
+        "## 你要做的事",
+        "你是這一場競賽的評判者。**依下面事先定死的評分標準**，"
+        "逐項對三名候選各給一個百分制總分（0–100 的整數）。",
+        "",
+        "## 需求",
+        "原文：%s" % _one_line(requirement.get("text") or "（正本沒有原文）", 300),
+        "成功標準：%s" % _one_line(requirement.get("success_criterion")
+                                  or "（正本沒有成功標準）", 200),
+        "",
+        "## 評分標準（開場時已定死，不能改）",
+    ]
+    for number, item in enumerate(criteria, start=1):
+        head.append("%d. %s（權重 %s）：%s"
+                    % (number, str(item.get("name") or ""),
+                       str(item.get("weight") or ""),
+                       _one_line(item.get("description") or "", 200)))
+    head += ["", "## 三名候選（以序號與取向標示，不標模型名稱）"]
+    tail = [
+        "",
+        "## 交件欄位（欄位全要；缺 version 或 method → 整份丟棄，重交）",
+        "**回傳必須附版本號與方法，缺任一項整份丟棄、不會被收下。**",
+        "呼叫 fbflow_arena_judge_complete(task_id, version, method, scores,"
+        " requirement_unclear, grafted_items, synthesis)：",
+        "- version：評判結論版本號",
+        "- method：用什麼方法評的（逐項對標準、跑了什麼驗證）",
+        '- scores：{"0": 分數, "1": 分數, "2": 分數}（三個鍵都要有；0–100 的整數）',
+        "- requirement_unclear：需求本身不清楚、無法公正評分就填 true（布林值）",
+        "- grafted_items：[{from_candidate, item, reason}]（1–2 筆；"
+        "from_candidate 是候選序號 0–2）",
+        "- synthesis：合成結論全文（採用哪個方案為主、嫁接了什麼、捨棄了什麼與理由）",
+        "",
+        "## 禁止",
+        "- **不要為了避開分歧而把分數湊近**——分數差距大或需求不清楚就誠實標出來。",
+        "- **必須嫁接一至兩項**——不准交空陣列。",
+        "- 不要直接讀寫正本資料庫——一切走 MCP 工具。",
+        "",
+    ]
+    glossary = str(arena.get("glossary") or "")
+    fixed = head + tail + ([glossary, ""] if glossary else []) + \
+        ["讀正本（唯讀）：", "  fbflow_status()", ""]
+    budget = _arena_prompt_budget() - len("\n".join(fixed))
+    candidate_lines = _arena_candidate_lines(candidates, budget)
+    lines = head + candidate_lines + tail
+    if glossary:
+        lines += [glossary, ""]
+    lines.append("讀正本（唯讀）：")
+    lines.append("  fbflow_status()")
+    lines.append("")
+    text = "\n".join(lines)
+    # **保證不超過硬上限**：還超出就再把候選段壓一半（壓到最小就停）。
+    while len(text) > _arena_prompt_budget() and budget > 60:
+        budget //= 2
+        lines = head + _arena_candidate_lines(candidates, budget) + tail
+        if glossary:
+            lines += [glossary, ""]
+        lines.append("讀正本（唯讀）：")
+        lines.append("  fbflow_status()")
+        lines.append("")
+        text = "\n".join(lines)
+    return text
+
+
+def render_arena_divergence_section(arena_id: str, project_root: str = "") -> str:
+    """**訪談棒的競賽分歧段**（10.7e）。
+
+    帶：競賽編號、分歧紀錄、三名候選的摘要與分數、合成結論。
+    **沒有這場競賽 → 回空字串**（整段不出現，不要印空段落）。
+    """
+    arena = _arena_row(project_root, arena_id, with_criteria=False)
+    if not arena:
+        return ""
+    divergence = arena.get("divergence_obj") or {}
+    lines = [
+        "## 設計競賽的分歧（這一棒要問清楚的就是它）",
+        "競賽編號：%s" % arena_id,
+        "分歧紀錄：最高分 %s 分、最低分 %s 分、分差 %s 分；需求是否不清楚：%s"
+        % (divergence.get("max_score"), divergence.get("min_score"),
+           divergence.get("spread"),
+           "是" if divergence.get("requirement_unclear") else "否"),
+        "三名候選的摘要與分數：",
+    ]
+    for item in arena.get("candidate_list") or []:
+        index = item.get("candidate_index")
+        lines.append("- 候選 %s（%s）：%s 分 —— %s"
+                     % (index, _arena_orientation(index), item.get("score"),
+                        _one_line(item.get("summary") or "", 160)))
+    lines.append("分歧出在：%s" % (arena.get("synthesis") or "（正本沒有合成結論）"))
+    lines.append("**把上面的分歧點問清楚**（不要自己猜哪個方案對）；"
+                 "問完照一般訪談交件，訪談紀錄會寫回這條需求。")
+    return "\n".join(lines)
+
+
+def render_arena_conclusion_section(requirement_ids: Optional[List[str]] = None,
+                                    project_root: str = "") -> str:
+    """**設計決策回報棒與拆單棒的競賽結論段**（10.7e）。
+
+    需求有 `judged` 的競賽 → 加一段：競賽編號、合成結論全文、嫁接清單，
+    並逐字附上那句「拆單與設計以此結論為準；要推翻先走決策紀錄取代，
+    不要默默換方案。」
+
+    **沒有已評判的競賽 → 回空字串**（整段不出現，不要印空段落）。
+    """
+    ids = [str(item).strip() for item in (requirement_ids or []) if str(item).strip()]
+    if not ids:
+        return ""
+    conn = _arena_ro_conn(project_root)
+    if conn is None:
+        return ""
+    blocks: List[str] = []
+    try:
+        for rid in ids:
+            rows = conn.execute(
+                "SELECT id, synthesis, grafted_items FROM design_arena"
+                " WHERE requirement_id = ? AND status = 'judged' ORDER BY id",
+                (rid,)).fetchall()
+            for row in rows:
+                blocks.append("競賽編號：%s（需求 %s）" % (row["id"], rid))
+                blocks.append("合成結論：%s" % (row["synthesis"] or ""))
+                grafts = _json_list(row["grafted_items"])
+                blocks.append("嫁接清單：")
+                if grafts:
+                    blocks.extend(
+                        "- 來自候選 %s：%s（理由：%s）"
+                        % (item.get("from_candidate"), item.get("item"),
+                           item.get("reason"))
+                        for item in grafts)
+                else:
+                    blocks.append("- （沒有嫁接項）")
+    except sqlite3.Error:
+        return ""
+    finally:
+        conn.close()
+    if not blocks:
+        return ""
+    lines = ["## 競賽結論（設計與拆單以此為準）"]
+    lines.extend(blocks)
+    lines.append("拆單與設計以此結論為準；要推翻先走決策紀錄取代，不要默默換方案。")
     return "\n".join(lines)

@@ -381,6 +381,295 @@ CREATE TABLE IF NOT EXISTS requirements (
     created_at        TEXT NOT NULL
 );
 
+-- **競賽式選型（design_arena）**（2026-12-31 完整規劃 10.7a）。
+--
+-- **為什麼要有這張表**：少數影響大、改不回來的設計抉擇，不由單一規劃者直接定案，
+-- 改走競賽——候選各自提方案，評判者依事先定好的標準評分，最後合成結論。
+-- 競賽是**需求層級**的動作（不是工單層級）→ 這張表掛在需求上，不掛在工單上。
+--
+-- **狀態值域**（規格寫死）：`open` 進行中／`judged` 已評判／`returned_to_grill` 退回訪談。
+-- 狀態只能由引擎推進：`open` 只能去 `judged` 或 `returned_to_grill`，
+-- 兩個都是終態——不准改回 `open`、不准互換。退回訪談後要再競賽就**另開新的一場**，
+-- 舊列留著當歷史。
+--
+-- **同時最多一場進行中**：同一條需求同時只准一場 `status='open'` 的競賽 →
+-- 用**部分唯一索引**實作，不是應用層檢查。
+--
+-- **編號**：`ARENA-001`，由 `counters` 表產生（走 `store.next_id`，比照工單編號作法；
+-- 計數器名稱 `arena`、寬度 3 → `store.next_id(conn, "arena", "ARENA", 3)`）。
+CREATE TABLE IF NOT EXISTS design_arena (
+    id               TEXT PRIMARY KEY,               -- ARENA-001
+    requirement_id   TEXT NOT NULL REFERENCES requirements(id),  -- 這場競賽替哪條需求選型
+    trigger_reason   TEXT NOT NULL,                 -- JSON 物件：觸發理由（開場時由引擎驗證後原樣落表）
+    scoring_criteria TEXT NOT NULL,                 -- JSON 陣列：評分標準（開場時定死，之後不准改）
+    candidates       TEXT NOT NULL DEFAULT '[]',    -- JSON 陣列：候選方案（開場時是空陣列，候選交件時逐筆補入）
+    judge            TEXT NOT NULL DEFAULT '',      -- JSON 物件：評判紀錄（評判交件前是空字串）
+    grafted_items    TEXT NOT NULL DEFAULT '[]',    -- JSON 陣列：嫁接項（評判交件時寫入）
+    synthesis        TEXT NOT NULL DEFAULT '',      -- 合成結論（評判交件時寫入；帶進設計決策回報與拆單提示詞的就是這段）
+    divergence       TEXT NOT NULL DEFAULT '',      -- JSON 物件：分歧紀錄（引擎在評判交件時計算寫入，交件者不准自己填）
+    status           TEXT NOT NULL DEFAULT 'open',  -- open/judged/returned_to_grill
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_design_arena_requirement ON design_arena(requirement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_design_arena_open
+    ON design_arena(requirement_id) WHERE status = 'open';
+
+-- **詞彙表（glossary）**（2026-12-31 完整規劃 2.2a）。
+--
+-- **為什麼要有這張表**：訪談結論只沉在 `requirements.interview` 的 JSON 裡，
+-- 不沉成跨工單詞彙 → 同一個詞在不同工單被不同理解，引擎不知道。
+-- 這張表就是那本**詞彙表**：術語、定義、別名、出處。
+--
+-- **狀態值域**（規格寫死）：`active` 生效中／`retired` 退場。
+-- 退場不是刪除——修訂工具（2.2c）會把舊列標成 `retired` 再新增一列生效，
+-- 舊的歷史留著（取代流程隨 2.2b／2.2c 落地，本項只建表與欄位）。
+--
+-- **唯一性只對生效中的術語**：同一個術語在 `status='active'` 時不可重複，
+-- 但「一筆 retired 加一筆 active 同 term」要能共存（那正是修訂的形狀）。
+-- 用**部分唯一索引**（SQLite 的 `WHERE`）實作，不是應用層檢查。
+CREATE TABLE IF NOT EXISTS glossary (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    term           TEXT NOT NULL,                  -- 術語
+    definition     TEXT NOT NULL,                  -- 定義，一句話
+    aliases        TEXT NOT NULL DEFAULT '[]',     -- JSON 陣列：別名
+    requirement_id TEXT,                           -- 出自哪條需求（可空）
+    project_code   TEXT,                           -- 哪一輪專案（可空）
+    status         TEXT NOT NULL DEFAULT 'active', -- active／retired
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_glossary_active_term
+    ON glossary(term) WHERE status = 'active';
+
+-- **決策紀錄（decision_records）**（2026-12-31 完整規劃 2.3a）。
+--
+-- **為什麼要有這張表**：既有的 `decisions` 表是引擎的**狀態推進紀錄**
+-- （`scan_id`／`target_id`／`action`／`detail`），**不是**給人看的決策紀錄。
+-- 給人看的決策寫在文件裡、靠自覺 → 三方漂移。
+-- 這張表把「決定了什麼、為什麼、被否決了什麼、改主意的成本」固定下來。
+--
+-- **狀態值域**（規格寫死）：`active` 生效中／`superseded` 被取代。
+-- 被取代時 `superseded_by` 指向取代它的那一列（取代動作隨 2.3b 落地）。
+--
+-- **三條件**（規格 §2.3）：只寫值得寫的決策——
+-- (1) 之後改主意成本高；(2) 沒寫下來人會疑惑為什麼這樣做；
+-- (3) 是真的取捨、有被否決的替代方案。
+-- 落表前的守衛（缺被否決方案／缺成本／缺理由就退件）隨 2.3b 落地，
+-- 本項只建表與欄位。
+CREATE TABLE IF NOT EXISTS decision_records (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    title           TEXT NOT NULL,                  -- 標題
+    decision        TEXT NOT NULL,                  -- 決定了什麼
+    alternatives    TEXT NOT NULL DEFAULT '[]',     -- JSON 陣列：被否決的方案，每筆字串
+    reason          TEXT NOT NULL,                  -- 為什麼
+    cost_to_reverse TEXT NOT NULL,                  -- 改主意的成本，一句話
+    requirement_id  TEXT,                           -- 出自哪條需求（可空）
+    work_id         TEXT,                           -- 出自哪張工單（可空）
+    project_code    TEXT,                           -- 哪一輪專案（可空）
+    status          TEXT NOT NULL DEFAULT 'active', -- active／superseded
+    superseded_by   INTEGER,                        -- 被哪一筆取代（可空）
+    created_at      TEXT NOT NULL
+);
+
+-- **地圖（MAP）**（2026-12-31 完整規劃 3.1a）。
+--
+-- **為什麼要有這張表**：探路階段的核心不是拆任務，是**先弄清要去哪、路上有什麼**。
+-- 地圖記的就是這趟旅程：目的地、走到哪了、掛了哪些需求（需求自己的 `map_id` 欄位）。
+--
+-- **已定決策不另存**：查詢已解決的決策票即時生成清單，單一真相在票上。
+-- 所以這張表**沒有**「已定決策」欄位。
+CREATE TABLE IF NOT EXISTS maps (
+    id           TEXT PRIMARY KEY,               -- MAP-001
+    destination  TEXT NOT NULL,                 -- 目的地：一句話講清這張地圖走完要得到什麼
+    notes        TEXT NOT NULL DEFAULT '',      -- 備註
+    status       TEXT NOT NULL DEFAULT 'charting',  -- charting/walking/cleared/abandoned
+    project_code TEXT,                          -- 哪一輪專案開的這張地圖
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+-- **迷霧（fog_items）**（2026-12-31 完整規劃 3.2a）。
+--
+-- **為什麼要有這張表**：迷霧是**已知的未知**——路還看不清的地方。
+-- 它不是工單，也不是決策票：先把它記下來（「這裡看不清楚」），之後才決定要不要畢業成票。
+--
+-- **狀態值域**（規格寫死）：`fog` 迷霧中／`graduated` 已畢業／`out_of_scope` 確定不做。
+-- `out_of_scope` 永不畢業、畢業必須同時寫票編號——那是**未來工具的守衛**，
+-- 本項只建表與欄位（守衛隨 3.2b 一起落地）。
+CREATE TABLE IF NOT EXISTS fog_items (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    map_id                 TEXT NOT NULL REFERENCES maps(id),
+    description            TEXT NOT NULL,        -- 看不清的是什麼，一句話
+    status                 TEXT NOT NULL DEFAULT 'fog',  -- fog/graduated/out_of_scope
+    graduated_to_ticket_id TEXT,                -- 畢業成哪張決策票
+    reason                 TEXT NOT NULL DEFAULT '',  -- 確定不做時必填理由；畢業時可空
+    created_at             TEXT NOT NULL,
+    updated_at             TEXT NOT NULL
+);
+
+-- **決策票（decision_tickets）**（2026-12-31 完整規劃 3.3a）。
+--
+-- **為什麼要有這張表**：決策票跟工單分開，不塞進工單十狀態。
+-- 工單是實作型，決策票是輕量的：開票、領票、解決或關閉。
+--
+-- **狀態值域**（規格寫死）：`open`／`claimed` 已領／`resolved` 已解決／`closed_oos` 超界關閉。
+-- **型別值域**（規格寫死）：`research` 查資料／`prototype` 原型／`grilling` 訪談／`task` 手工準備。
+-- 那些守衛（查資料票要有被擋的訪談票、訪談票要有人證據…）隨 3.3b 落地。
+CREATE TABLE IF NOT EXISTS decision_tickets (
+    id             TEXT PRIMARY KEY,               -- DT-001
+    map_id         TEXT NOT NULL REFERENCES maps(id),
+    type           TEXT NOT NULL,                 -- research/prototype/grilling/task
+    title          TEXT NOT NULL,                 -- 給人看的標題
+    question       TEXT NOT NULL,                 -- 要解決的問題，精確陳述
+    status         TEXT NOT NULL DEFAULT 'open',  -- open/claimed/resolved/closed_oos
+    answer         TEXT,                          -- 解決時的答案或事實紀錄；resolved 時必填
+    assets         TEXT NOT NULL DEFAULT '[]',    -- JSON 陣列：附件路徑或連結（只放連結不放內文）
+    claimed_by     TEXT,                          -- 領票的席位
+    human_evidence TEXT,                          -- 要人參與的票：人的原話或確認紀錄
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    resolved_at    TEXT
+);
+
+-- **票與票的阻擋關係**（2026-12-31 完整規劃 3.3a）。
+--
+-- 「這張票要等那張票」→ 一列一組，(ticket_id, blocked_by) 是主鍵 → 同一組不可重複。
+CREATE TABLE IF NOT EXISTS ticket_blocks (
+    ticket_id  TEXT NOT NULL REFERENCES decision_tickets(id),
+    blocked_by TEXT NOT NULL REFERENCES decision_tickets(id),
+    PRIMARY KEY (ticket_id, blocked_by)
+);
+
+-- **量測紀錄（measurements）**（2026-12-31 完整規劃 10.2a）。
+--
+-- **為什麼要有這張表**：效能宣稱最容易被做成假的——量測方法錯了，數字再精確都是假的。
+-- 這張表把「量得對不對」的答案沉成資料：量的是不是瓶頸、基準與候選有沒有調校、
+-- 錯誤數查了沒、工作量夠不夠、跑夠次數沒有、差距大過波動沒有、有沒有超過物理上限。
+-- 七問的答案就是這張表的欄位（判定規則隨 10.2b 落地，本項只建表與欄位）。
+--
+-- **結論四選一**（規格寫死）：`faster` 變快／`slower` 變慢／
+-- `no_difference` 無差異／`inconclusive` 無法判定。
+-- `claimed_verdict` 是交件者宣稱的，`verdict` 是引擎判定後的——
+-- 兩者不同表示結論被引擎改寫（原宣稱保留，紀錄只增不改）。
+--
+-- **可空欄位的意思寫死**：空 = 沒量／沒查，不是「零」。
+-- 例：`error_count` 空表示沒查錯誤數，0 表示查過且無錯誤（兩者不准混為一談）。
+CREATE TABLE IF NOT EXISTS measurements (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_id            TEXT NOT NULL,                  -- 宣稱效能的工單編號
+    claim              TEXT NOT NULL,                  -- 宣稱一句話，含單位
+    bottleneck         TEXT,                           -- 瓶頸是什麼、佔總時間多少
+    bottleneck_evidence TEXT,                           -- 瓶頸證據：指令加產物路徑
+    bottleneck_share   REAL,                           -- 瓶頸佔總時間比例（0 到 1）
+    baseline_tuned     INTEGER NOT NULL DEFAULT 0,     -- 基準是否已調校到合理狀態（0 否 1 是）
+    candidate_tuned    INTEGER NOT NULL DEFAULT 0,     -- 候選是否已調校（0 否 1 是）
+    error_count        INTEGER,                        -- 量測期間錯誤數（空 = 沒查）
+    workload_count     INTEGER NOT NULL,               -- 工作量大小（單位寫進 claim）
+    baseline_value     REAL NOT NULL,                  -- 基準量測值（單位同 claim）
+    candidate_value    REAL NOT NULL,                  -- 候選量測值
+    runs               INTEGER NOT NULL,               -- 量測次數（基準與候選合計的配對次數）
+    alternating        INTEGER NOT NULL DEFAULT 0,     -- 是否基準與候選交替跑（0 否 1 是）
+    spread             REAL,                           -- 量測值波動範圍（最大值減最小值）
+    noise_floor        REAL,                           -- 噪聲底線（同條件重跑的自然波動）
+    physical_limit     REAL,                           -- 物理上限
+    over_limit         INTEGER NOT NULL DEFAULT 0,     -- 宣稱超過物理上限（引擎標，交件者不准填）
+    claimed_verdict    TEXT NOT NULL,                  -- 交件者宣稱的結論（四選一）
+    verdict            TEXT NOT NULL,                  -- 引擎判定後的結論（四選一）
+    created_at         TEXT NOT NULL
+);
+
+-- **功能地圖（feature_map）**（2026-12-31 完整規劃 10.4a）。
+--
+-- **為什麼要有這張表**：把「這個產品有哪些功能、使用者從哪裡走到、
+-- 操作後應該看到什麼、會留下什麼副作用」存成一張可查、可驗、會過期的地圖。
+-- 地圖不是文件裝飾，是維護時逐項實走的清單：走得通才算已驗證，
+-- 走不通就明說到不了或被擋住——不准用「程式碼看起來有這個功能」代替實走。
+--
+-- **狀態四個值域**（規格寫死）：`verified` 已實走證明且未過期／
+-- `stale` 未證明或已過期或路徑已漂移／`unreachable` 以目前前置條件到不了／
+-- `blocked` 路徑走得到但操作失敗或結果不符。
+-- `unreachable_reason` 在 `unreachable`／`blocked` 時必填，其他狀態必須留空。
+--
+-- **地圖為空是合法狀態**：舊資料庫開啟時自動建表，不回填、不自動種子列；
+-- 第一次維護負責建圖（維護流程隨 10.4c 落地，本項只建表與欄位）。
+CREATE TABLE IF NOT EXISTS feature_map (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    feature              TEXT NOT NULL,                  -- 功能名稱，一句話
+    sub_features         TEXT NOT NULL DEFAULT '[]',     -- 子功能清單（JSON 陣列，元素是字串）
+    reach_path           TEXT NOT NULL,                  -- 使用者到達這個功能的真實路徑，逐步寫
+    operation            TEXT NOT NULL,                  -- 到達之後做的動作，一句話
+    observable_end_state TEXT NOT NULL,                  -- 動作完成後使用者看得到的結果狀態
+    side_effects         TEXT NOT NULL DEFAULT '[]',     -- 副作用清單（JSON 陣列，元素是字串）
+    last_verified_at     TEXT,                           -- 上次實走證明通過的時間（從未證明過留空）
+    status               TEXT NOT NULL DEFAULT 'stale',  -- verified/stale/unreachable/blocked
+    unreachable_reason   TEXT,                           -- unreachable／blocked 時必填，其他狀態留空
+    project_code         TEXT NOT NULL,                  -- 哪一輪專案的地圖
+    updated_at           TEXT NOT NULL                   -- 這一列上次被維護更新的時間
+);
+CREATE INDEX IF NOT EXISTS idx_feature_map_project ON feature_map(project_code, status);
+
+--: **候選規則表**（2027-01-01 完整規劃 8.1a）。
+--:
+--: 結案復盤產出的建議要能變成不可違反的程式化規則（守衛）或技能文件。
+--: 這張表放「還沒決定要不要升級」的規則候選，聚合（8.1b／8.1c）會自動產生，
+--: 規則審查棒（8.2a）逐筆判定升級或否決。
+--:
+--: **强度階梯**（8.2a）：`strength_level` 記這條候選最後被判到哪一級——
+--: `architecture` 架構（讓錯誤寫不出來）／`type_lint` 型別或靜態檢查／
+--: `test` 測試／`doc` 文件一行（最弱）。選較弱的要逐級寫明更強的為什麼做不到。
+--:
+--: **舊資料庫開啟時自動建表**，不回填、不自動種子列（沒有候選是合法狀態）。
+CREATE TABLE IF NOT EXISTS rule_candidates (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    source               TEXT NOT NULL,                  -- rejection_agg／wi_agg／improvement／manual
+    statement            TEXT NOT NULL,                  -- 規則陳述，一句話
+    evidence_refs        TEXT NOT NULL DEFAULT '[]',     -- JSON 陣列：證據編號或退件編號
+    occurrences          INTEGER NOT NULL DEFAULT 0,     -- 出現次數
+    work_count           INTEGER NOT NULL DEFAULT 0,     -- 跨幾張工單
+    first_seen           TEXT NOT NULL,
+    last_seen            TEXT NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'candidate',
+                                                         -- candidate／validating／promoted_guard／
+                                                         -- promoted_skill／rejected／retired
+    reject_reason        TEXT,                           -- 判否決的理由
+    human_override       INTEGER NOT NULL DEFAULT 0,     -- 人明確裁示升級時為 1
+    strength_level       TEXT,                           -- architecture／type_lint／test／doc
+    weaker_reasons       TEXT NOT NULL DEFAULT '{}',     -- JSON 物件：選較弱級別時逐級寫明的理由
+    error_message_fix    TEXT,                           -- 型別或靜態檢查級必填：錯誤訊息裡的修法原文
+    recurrence_after_doc INTEGER NOT NULL DEFAULT 0,     -- 寫進文件或經驗提醒後又重犯的次數
+    counterexample       TEXT NOT NULL DEFAULT '',       -- 反例：這條規則會誤擋或不適用的正當情況
+    confidence           REAL,                           -- 信心，0 至 1 的小數
+    category             TEXT NOT NULL DEFAULT 'general',-- general 一般／safety 安全
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
+);
+
+--: **復用工具登記表**（2027-01-01 完整規劃 8.8a）。
+--:
+--: 原則：**先查復用，再決定新建**；用過且驗收通過才算已驗證工具。
+--: 切單與設計前要先看這張表（8.8b），同型工單做三次要抽樣板（8.8c）。
+--:
+--: `verified` 由引擎依來源工單的驗收結果自動填，交件者不准自己填。
+--: **舊資料庫開啟時自動建表**，不回填、不自動種子列。
+CREATE TABLE IF NOT EXISTS reusable_tools (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,                  -- 工具名稱，全表唯一
+    source_work_id TEXT NOT NULL,                 -- 來源工單編號
+    project_code  TEXT NOT NULL,                  -- 來源輪次
+    interface     TEXT NOT NULL,                  -- 一句話介面：輸入什麼、輸出什麼、怎麼呼叫
+    location      TEXT NOT NULL,                  -- 檔案路徑或模組名
+    verified      INTEGER NOT NULL DEFAULT 0,     -- 0 未驗證、1 已驗證
+    use_count     INTEGER NOT NULL DEFAULT 0,     -- 被後續工單引用次數
+    last_used_at  TEXT,                           -- 最近一次被引用的時間
+    status        TEXT NOT NULL DEFAULT 'active', -- active／retired
+    proof_unit    TEXT,                           -- 第一個手工實例：做了什麼、在哪裡
+    proof_rerun_result TEXT,                      -- 重跑結果（JSON：command／exit_code／ran_at／output_digest）
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reusable_tools_name ON reusable_tools(name);
+
 CREATE TABLE IF NOT EXISTS session_compacts (
     session_id   TEXT PRIMARY KEY,              -- 席位上的 session id
     compacted_at TEXT NOT NULL,                 -- 上一次 compact 的時間
@@ -1148,6 +1437,77 @@ MIGRATIONS = [
     ("engine_improvements", "user_words", "TEXT"),
     ("skill_improvements", "user_words", "TEXT"),
     ("new_skill_requests", "user_words", "TEXT"),
+    # **派工形狀**（2026-12-31 完整規劃 10.9.8）：
+    # 派工只有兩種形狀——分工（split，一件工作拆給不同棒次接力）與
+    # 競賽（arena，同一問題派給多名候選平行作答，10.7 的競賽）。
+    # 形狀要記在派工紀錄上；競賽形狀的回傳缺版本或方法，整份丟棄。
+    # 既有派工建立處不改就自動是分工形狀 → 舊派工紀錄預設分工，不追溯。
+    ("tasks", "dispatch_shape", "TEXT NOT NULL DEFAULT 'split'"),
+    # **需求掛在哪一張地圖上**（2026-12-31 完整規劃 3.1a）：
+    # 探路階段的需求是走過一張地圖的 → 需求要記得住自己掛哪張地圖
+    # （一條需求最多掛一張，一張地圖可掛多條需求）。
+    # 舊需求一律 NULL → **不回填、不追溯**：沒有地圖的需求照舊走原流程。
+    ("requirements", "map_id", "TEXT"),
+    # **掃描棒對應哪一列地圖**（2026-12-31 完整規劃 10.4a）：
+    # 功能地圖維護有兩波（掃描、維護），每一棒都要知道自己查的是哪一列地圖。
+    # 舊工單一律 NULL → **不回填、不追溯**：沒有地圖的工單照舊走原流程。
+    ("tasks", "feature_map_id", "INTEGER"),
+    # **同一次維護的掃描棒與維護棒共用同一個維護編號**（2026-12-31 完整規劃 10.4a）：
+    # 靠它把兩波歸成同一次維護（第一波交齊才派第二波）。
+    # 舊工單一律 NULL → **不回填、不追溯**。
+    ("tasks", "feature_map_run", "TEXT"),
+    # **驗收條款引用手工準備票**（2026-12-31 完整規劃 5.1a）：
+    # `checks.needs_user` 只寫「要人給什麼」，沒有票可追、給了沒人跑。
+    # 這欄位記住條款引用哪一張手工準備票（可空＝這條不用人給資料）。
+    # 既有條款一律 NULL → **不回填、不追溯**：舊條款不追算有沒有票。
+    ("checks", "input_ticket_id", "TEXT"),
+    # **假資料宣告**（2026-12-31 完整規劃 5.2a）：
+    # `fixture_kind` 宣告這條條款用哪種假資料（synthetic 自製／sample 去識別化樣本），
+    # `fixture_source` 記樣本的來源路徑或來源說明。
+    # 既有條款一律 NULL → **不回填、不追溯**：不追算舊條款是不是假資料。
+    ("checks", "fixture_kind", "TEXT"),
+    ("checks", "fixture_source", "TEXT"),
+    # **手工準備票的投放路徑**（2026-12-31 完整規劃 5.4a）：
+    # 記住資料要放到專案根目錄下的哪個相對路徑（可空＝不啟用投放偵測，
+    # 靠人用解決工具登記）。
+    # 既有票一律 NULL → **不回填、不追溯**。
+    ("decision_tickets", "input_path", "TEXT"),
+    # **卡住偵測看副作用**（2026-12-31 完整規劃 10.8a）：
+    # `last_side_effect_at` 記這張單最後一次產生副作用的時間（引擎寫入）；
+    # `stuck_flag` 標這張單有沒有被判定卡住（0 未卡住、1 已標卡住）。
+    # 舊工單一律空值／0 → **不回填、不追溯**：舊工單不因為新欄位有值就被回頭判違規。
+    ("works", "last_side_effect_at", "TEXT"),
+    ("works", "stuck_flag", "INTEGER NOT NULL DEFAULT 0"),
+    # **第三期：候選規則與復用工具的資料結構**（2027-01-01 完整規劃 §8／§9／§10.9）。
+    # 既有資料一律空值／預設值 → **不回填、不追溯**：舊資料不因為新欄位有值就被回頭判違規。
+    #
+    # **前提攻擊**（10.9.1）：同一道閘門第二次失敗就先檢驗前提，不要第三次硬闖。
+    # `premise_check` 存待檢驗／已檢驗的內容（JSON 物件，形狀見規格）。
+    ("works", "premise_check", "TEXT"),
+    # **可驗證單位括號**（10.9.3）：重構或換路徑時允許暫時壞掉，但要先括號括起來。
+    # `bracket_expires_at` 是引擎寫入的 24 小時期限；`legacy_paths_deleted` 記已清掉的舊路徑。
+    ("works", "bracket_expires_at", "TEXT"),
+    ("works", "legacy_paths_deleted", "TEXT NOT NULL DEFAULT '[]'"),
+    # **先分開再串行**（10.9.5）：建單時宣告這張單會寫、且可能與別人重疊的檔案。
+    ("works", "shared_files", "TEXT NOT NULL DEFAULT '[]'"),
+    ("tasks", "shared_files", "TEXT NOT NULL DEFAULT '[]'"),
+    # **切單與設計先查復用**（8.8b）：工單引用了哪些復用工具，結案時累計使用次數。
+    ("works", "reused_tool_ids", "TEXT NOT NULL DEFAULT '[]'"),
+    # **驗收綁修補指紋**（10.9.6）：驗收結論綁定被驗的那份修補內容，驗收後被改就失效。
+    ("results", "patch_fingerprint", "TEXT"),
+    # **完成標準即全部標準**（10.9.7）：這條驗收條款是哪個角色新增的。
+    ("checks", "source_role", "TEXT"),
+    # **給人看的決策文件格式**（10.9.12）：要人拍板的文件有字數預算，結構化內容存這一欄。
+    ("checks", "human_doc", "TEXT"),
+    # **冪等操作與證據新鮮度**（10.9.4）：證據擷取時間，空值時退回用建立時間判斷。
+    ("evidence", "captured_at", "TEXT"),
+    # **經驗提醒退場與分流**（8.5b）：`kind` 分格式類／判斷類（投遞範圍不同），
+    # `status` 分還在投遞／已退場。
+    ("work_instructions", "kind", "TEXT NOT NULL DEFAULT 'judgment'"),
+    ("work_instructions", "status", "TEXT NOT NULL DEFAULT 'active'"),
+    # **先手工做第一個再造工具**（10.9.2）：標已驗證的工具要附第一個實例與重跑結果。
+    ("reusable_tools", "proof_unit", "TEXT"),
+    ("reusable_tools", "proof_rerun_result", "TEXT"),
 ]
 
 #: 舊預設 → 新預設（spec 改了上限時用）。
@@ -1385,7 +1745,7 @@ def mark_work_awaiting(conn: sqlite3.Connection, work_id: str, reason: str) -> N
 # ---------------------------------------------------------------- ID
 
 def next_id(conn: sqlite3.Connection, counter: str, prefix: str, width: int = 3) -> str:
-    """產生流水號（R-001 / W-001 / MS-001 / IS-001 / S-000001）。"""
+    """產生流水號（R-001 / W-001 / MS-001 / IS-001 / S-000001 / MAP-001 / DT-001）。"""
     conn.execute(SQL_COUNTER_INSERT_ZERO, (counter,))
     conn.execute(SQL_COUNTER_INCREMENT, (counter,))
     row = conn.execute(SQL_COUNTER_VALUE, (counter,)).fetchone()

@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import rule_pipeline, store
 
 
 #: **比例型指標的樣本門檻**（寫死）：分母小於這個數就不下結論。
@@ -35,6 +37,12 @@ SAMPLE_FLOOR = 5
 
 #: **樣本不足的標準說法**（每個比率型項目都會附上）。
 SAMPLE_TOO_SMALL_NOTE = "樣本不足，不下結論"
+
+#: **復用工具（E23）的樣本門檻**（8.8a 寫死）：本輪工單數小於 3 不下結論。
+TOOL_SAMPLE_FLOOR = 3
+
+#: **復用工具退場的門檻**（8.8a 寫死）：連續 3 輪沒增加、且建立超過 3 輪。
+TOOL_RETIREMENT_MIN_ROUNDS = 3
 
 #: **快照型項目的標準說明**（`works`／`checks` 是覆寫式，只留最新）。
 SNAPSHOT_NOTE = "現況快照，非歷史總量"
@@ -506,13 +514,20 @@ def _e13_stalls(conn, project_code) -> Dict[str, Any]:
 
 
 def _e14_instructions(conn, project_code) -> Dict[str, Any]:
-    """E14 經驗提醒。"""
+    """E14 經驗提醒。
+
+    **多一欄**（8.7a 的筆記複查）：本輪被投遞次數為零、而且建立超過 3 輪的
+    經驗條數——這批要交規則審查棒逐筆判定保留或退場。
+    """
     works = _round_works(conn, project_code)
     ids = [row["id"] for row in works]
+    stale = rule_pipeline.stale_notes(conn, project_code)
     if not ids:
         return _item("E14", "經驗提醒", DENOMINATOR_DEFS["E14"],
-                     {"total": 0, "tags": [], "empty_tags": 0}, 0, False,
-                     "本輪沒有工單")
+                     {"total": 0, "tags": [], "empty_tags": 0,
+                      "stale_zero_delivery": len(stale),
+                      "stale_note_ids": [note["id"] for note in stale]},
+                     0, False, "本輪沒有工單")
     marks = ",".join("?" for _ in ids)
     rows = conn.execute(
         "SELECT tags FROM work_instructions WHERE work_id IN (%s)" % marks,  # noqa: S608  # 理由：SQL 裡的表名／欄位名是程式內部常數；資料值一律用參數佔位，不是外部輸入
@@ -528,7 +543,9 @@ def _e14_instructions(conn, project_code) -> Dict[str, Any]:
         for tag in tags:
             counts[str(tag)] = counts.get(str(tag), 0) + 1
     return _item("E14", "經驗提醒", DENOMINATOR_DEFS["E14"],
-                 {"total": total, "tags": _top_counts(counts), "empty_tags": empty},
+                 {"total": total, "tags": _top_counts(counts), "empty_tags": empty,
+                  "stale_zero_delivery": len(stale),
+                  "stale_note_ids": [note["id"] for note in stale]},
                  total, False, "")
 
 
@@ -614,39 +631,27 @@ def _e17_closure_stats(conn, project_code) -> Dict[str, Any]:
 def _e18_guard_retirement(conn, project_code) -> Dict[str, Any]:
     """E18 守衛退場候選（8.5a）。
 
-    **規則寫死**：統計全部缺口代碼在**最近 3 輪**專案的退件次數；
-    連續 3 輪零觸發的代碼列為退場候選。輪次不足 3 輪回空清單並註明。
+    **判斷邏輯只寫在 `rule_pipeline.guard_retirement_candidates` 一處**——
+    這裡只負責把結果放進證據包（避免兩處各維護一份「什麼算零觸發」）。
 
     退場**不是自動刪守衛**：候選進 `rule_candidates`，
-    由規則審查棒判定、人批准後才動程式（第三期）。
+    由規則審查棒判定、人批准後才動程式。
     """
-    rounds = [row["code"] for row in conn.execute(
-        "SELECT code FROM project_codes ORDER BY seq DESC LIMIT 3").fetchall()]
-    if len(rounds) < 3:
-        return _item("E18", "守衛退場候選",
-                     "連續 3 輪零觸發的缺口代碼列為退場候選",
-                     {"candidates": [], "rounds": rounds}, 0, False,
-                     "輪次不足 3 輪（目前 %d 輪），回空清單" % len(rounds))
-    # 每一輪各觸發了哪些缺口代碼。
-    per_round: List[Set[str]] = []
-    for code in rounds:
-        rows = _rows_of_round(conn, "rejection_log", code)
-        touched: Set[str] = set()
-        for row in rows:
-            for gap in _json_list(row["gaps"]):
-                touched.add(str(gap))
-        per_round.append(touched)
-    # 全部缺口代碼（用本輪退件紀錄 + 這三輪的聯集）。
-    all_codes: Set[str] = set()
-    for touched in per_round:
-        all_codes |= touched
-    candidates = sorted(code for code in all_codes
-                        if all(code not in touched for touched in per_round))
+    result = rule_pipeline.guard_retirement_candidates(conn)
+    candidates = result.get("candidates") or []
+    rounds = result.get("rounds") or []
+    note = str(result.get("note") or "")
+    if not note:
+        note = "退場要人批准，引擎不自動刪守衛"
+    # **9.4：靜態檢查規則的退場候選**（連續 3 輪 `trigger_count` 沒有新增）。
+    lint_result = rule_pipeline.lint_rule_retirement_candidates(conn)
+    lint_candidates = lint_result.get("candidates") or []
+    value = {"candidates": candidates, "rounds": rounds}
+    if lint_candidates:
+        value["lint_candidates"] = lint_candidates
     return _item("E18", "守衛退場候選",
                  "連續 3 輪零觸發的缺口代碼列為退場候選",
-                 {"candidates": candidates, "rounds": rounds},
-                 len(all_codes), False,
-                 "退場要人批准，引擎不自動刪守衛")
+                 value, len(candidates) + len(lint_candidates), False, note)
 
 
 def _e19_error_cleanup(conn, project_code) -> Dict[str, Any]:
@@ -766,23 +771,94 @@ def _e20_rules(conn, project_code) -> Dict[str, Any]:
 
 
 def _e21_comments(conn, project_code) -> Dict[str, Any]:
-    """E21 註解數變化。"""
+    """E21 註解數變化。
+
+    **`removed`＝本輪 `comment_removed_count` 總和**（6.2a 的定義），
+    **夾在 0 以上**（註解變多的輪次不該算出負數）。
+
+    **註解沉積警告**（8.6a）：連續 2 輪註解總數上升、而**永久規則數沒有上升**
+    → `note` 加「註解沉積警告」。
+    規則長出來了就不算沉積（註解變多是因為規則變多，那叫正常）。
+    """
     rows = conn.execute(
-        "SELECT comment_before, comment_after FROM error_cleanups"
-        " WHERE project_code = ? ORDER BY id ASC", (project_code,)).fetchall()
+        "SELECT comment_before, comment_after, comment_removed_count"
+        " FROM error_cleanups WHERE project_code = ? ORDER BY id ASC",
+        (project_code,)).fetchall()
     if not rows:
         return _item("E21", "註解數變化",
                      "本輪 comment_removed_count 總和、清除前後註解總數",
                      None, 0, False, "無")
-    removed = sum(int(r["comment_before"] or 0) - int(r["comment_after"] or 0)
-                  for r in rows if r["comment_before"] is not None
-                  and r["comment_after"] is not None)
+    removed = max(sum(int(r["comment_removed_count"] or 0) for r in rows), 0)
     first_before = rows[0]["comment_before"]
     last_after = rows[-1]["comment_after"]
     return _item("E21", "註解數變化",
                  "本輪 comment_removed_count 總和、清除前後註解總數",
                  {"removed": removed, "before": first_before, "after": last_after},
-                 len(rows), False, "")
+                 len(rows), False, _comment_sedimentation_warning(conn, project_code))
+
+
+def _comment_sedimentation_warning(conn: sqlite3.Connection,
+                                   project_code: str) -> str:
+    """**註解沉積警告**（8.6a）：連續 2 輪註解總數上升、永久規則數沒上升。
+
+    **跨輪比較的兩條線**：
+    - **註解總數**：每一輪的最後一筆清除紀錄的 `comment_after`。
+    - **永久規則數**：`rule_candidates` 中 `status='promoted_guard'`、
+      且落在那一輪時間區間裡的筆數（＝E20 的口徑）。
+
+    **判定寫死**：連續 2 輪上升（本輪 > 上一輪，且上一輪 > 上上輪）
+    且本輪的永久規則數沒有比上一輪多 → 警告。
+    輪次不足三輪 → 不下結論（沒有「上一輪」可比）。
+    """
+    rounds = conn.execute(
+        "SELECT code, seq, created_at, closed_at FROM project_codes"
+        " ORDER BY seq").fetchall()
+    index = -1
+    for position, row in enumerate(rounds):
+        if str(row["code"]) == project_code:
+            index = position
+            break
+    if index < 2:
+        return ""
+    current, previous, before = rounds[index], rounds[index - 1], rounds[index - 2]
+    totals = []
+    for row in (current, previous, before):
+        last = conn.execute(
+            "SELECT comment_after FROM error_cleanups WHERE project_code = ?"
+            " ORDER BY id ASC", (str(row["code"]),)).fetchall()
+        if not last or last[-1]["comment_after"] is None:
+            return ""
+        totals.append(int(last[-1]["comment_after"] or 0))
+    if not (totals[0] > totals[1] and totals[1] > totals[2]):
+        return ""
+    rules_now = _promoted_guards_in_round(conn, current)
+    rules_before = _promoted_guards_in_round(conn, previous)
+    if rules_now > rules_before:
+        return ""
+    return ("註解沉積警告：連續 2 輪註解總數上升（%d → %d），"
+            "而永久規則數沒有上升（%d → %d）——註解在累積，"
+            "但它們還沒變成規則。"
+            % (totals[2], totals[1], rules_before, rules_now))
+
+
+def _promoted_guards_in_round(conn: sqlite3.Connection,
+                              round_row: sqlite3.Row) -> int:
+    """**這一輪升級成永久守衛的筆數**（E20 的口徑：時間區間內的 `promoted_guard`）。"""
+    start = str(round_row["created_at"] or "")
+    end = str(round_row["closed_at"] or "")
+    if not start:
+        return 0
+    if end:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM rule_candidates"
+            " WHERE status = 'promoted_guard' AND created_at >= ? AND created_at <= ?",
+            (start, end)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM rule_candidates"
+            " WHERE status = 'promoted_guard' AND created_at >= ?",
+            (start,)).fetchone()
+    return int(row["n"] or 0)
 
 
 def _e22_duration_change(conn, project_code) -> Dict[str, Any]:
@@ -843,21 +919,34 @@ def _e22_duration_change(conn, project_code) -> Dict[str, Any]:
 
 
 def _e23_reusable_tools(conn, project_code) -> Dict[str, Any]:
-    """E23 復用工具（登記表在第三期才建，沒有資料就標「無」）。"""
+    """E23 復用工具（登記數、已驗證數、復用命中率、**退場候選清單**）。
+
+    **退場候選**（8.8a）：連續 3 輪 `use_count` 沒增加、而且建立超過 3 輪
+    → 進這份清單，由規則審查棒逐筆判定保留或 `retired`（**只改狀態、不刪列**）。
+
+    **復用命中率**＝本輪引用工具的工單數 ÷ 本輪工單數。
+    **樣本小於 3 → 標「樣本不足」**（不下結論）。
+    """
     works = _round_works(conn, project_code)
     total_works = len(works)
+    sample_note = ""
+    if total_works < TOOL_SAMPLE_FLOOR:
+        sample_note = "；樣本不足，不下結論（本輪只有 %d 張工單）" % total_works
+    note = SNAPSHOT_NOTE + sample_note
     try:
         tools = conn.execute(
-            "SELECT id, name, verified, use_count, status FROM reusable_tools").fetchall()
+            "SELECT id, name, verified, use_count, status, last_used_at,"
+            " created_at FROM reusable_tools").fetchall()
     except sqlite3.Error:
         return _item("E23", "復用工具",
                      "登記工具數、已驗證數、復用命中率（引用工單數÷本輪工單數）",
-                     None, total_works, False, "無")
+                     None, total_works, False, "無" + sample_note)
     if not tools:
         return _item("E23", "復用工具",
                      "登記工具數、已驗證數、復用命中率（引用工單數÷本輪工單數）",
-                     {"total": 0, "verified": 0, "hit_rate": 0.0, "referenced": 0},
-                     total_works, False, "無")
+                     {"total": 0, "verified": 0, "hit_rate": 0.0, "referenced": 0,
+                      "retirement_candidates": []},
+                     total_works, False, "無" + sample_note)
     verified = sum(1 for t in tools if int(t["verified"] or 0))
     referenced = 0
     for row in works:
@@ -865,11 +954,25 @@ def _e23_reusable_tools(conn, project_code) -> Dict[str, Any]:
         if _json_list(raw):
             referenced += 1
     hit_rate = (referenced / total_works) if total_works else 0.0
+    retirement = _tool_retirement_candidates(conn, tools)
     return _item("E23", "復用工具",
                  "登記工具數、已驗證數、復用命中率（引用工單數÷本輪工單數）",
                  {"total": len(tools), "verified": verified,
-                  "referenced": referenced, "hit_rate": hit_rate},
-                 total_works, True, SNAPSHOT_NOTE)
+                  "referenced": referenced, "hit_rate": hit_rate,
+                  "retirement_candidates": retirement},
+                 total_works, True, note)
+
+
+def _tool_retirement_candidates(conn: sqlite3.Connection,
+                                tools: List[sqlite3.Row]) -> List[Dict[str, Any]]:
+    """**復用工具退場候選**（8.8a）。
+
+    **判斷邏輯只寫在 `rule_pipeline.tool_retirement_candidates` 一處**——
+    這裡只負責把結果放進證據包（避免兩處各維護一份「什麼算沒人用」）。
+
+    **退場只改狀態、不刪列**（判定由規則審查棒逐筆做）。
+    """
+    return rule_pipeline.tool_retirement_candidates(conn)
 
 
 #: 逐項查詢的**固定順序**（E1、E2……）——編號不依數值大小重排。
@@ -906,6 +1009,24 @@ ITEM_SPECS: Tuple[Tuple[str, str, Any], ...] = (
 ITEM_BUILDERS = tuple(spec[2] for spec in ITEM_SPECS)
 
 
+def _aggregate_rule_candidates(conn, project_code) -> None:
+    """**聚合規則候選**（8.1b／8.1c）——觸發點：**結案證據包生成時**。
+
+    **規格寫死**（8.1b）：不要另開排程，結案證據包生成時（6.2b 同一處）呼叫。
+
+    **同型抽樣板**（8.8c）也在同一處呼叫——不要另開排程。
+
+    **聚合壞掉不拖垮證據包**——證據包是給人看的，少一項比整包沒有了好。
+    """
+    try:
+        rule_pipeline.aggregate_rejections(conn, project_code)
+        rule_pipeline.aggregate_instructions(conn, project_code)
+        rule_pipeline.template_candidates(conn, project_code)
+    except Exception as exc:  # noqa: BLE001  # 理由：聚合失敗不拖垮證據包（少一項比整包沒有了好）
+        store.journal(conn, "evidence_pack.aggregate_failed", project_code,
+                      actor="engine", detail={"error": str(exc)})
+
+
 def build_evidence_pack(conn: sqlite3.Connection, project_code: str) -> Dict[str, Any]:
     """**組出這一輪的證據包**。
 
@@ -917,7 +1038,11 @@ def build_evidence_pack(conn: sqlite3.Connection, project_code: str) -> Dict[str
     `value=None`、`note` 寫明錯誤，**編號照舊**（編號是引用守衛的依據，
     變成 "E?" 會讓合法的引用被誤判），其餘照常產出
     （證據包是給人看的，少一項比整包沒有了好）。
+
+    **規則候選的聚合在這裡發生**（8.1b／8.1c）：退件與經驗的聚合
+    跟證據包同一處呼叫，不另開排程。
     """
+    _aggregate_rule_candidates(conn, project_code)
     items: List[Dict[str, Any]] = []
     for code, title, builder in ITEM_SPECS:
         try:

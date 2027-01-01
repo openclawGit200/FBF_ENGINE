@@ -36,9 +36,11 @@ GOOD = [
 #: 所以它給的草稿要**先有訪談紀錄**，否則會被訪談那條 gate 先擋下來
 #: （守的行為不變，只是把前置條件補齊）。
 GOOD_INTERVIEW = {
+    "needs_map": False,
     "covers": ["R-777"],
     "rounds": [{
-        "questions": [{"id": "Q1", "question": "這個需求要驗到哪一層？",
+        "questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference",
+                       "question": "這個需求要驗到哪一層？", "blocked_by": [],
                        "recommendation": "邏輯層", "answer": "邏輯層就好"}],
         "open": [], "assumptions": [],
     }],

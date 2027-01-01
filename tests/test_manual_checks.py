@@ -24,7 +24,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fbf_engine import mcp_server, workflow  # noqa: E402
-from tests.test_fbf_engine import HANDOFF, Harness  # noqa: E402
+from tests.test_fbf_engine import HANDOFF, Harness, human_doc  # noqa: E402
 
 
 def manual_check(check_id="AC-02", **over):
@@ -43,6 +43,8 @@ def manual_check(check_id="AC-02", **over):
         # **要不要人給關鍵資料**（2026-12-25 DEC-058）：待人測條款本來就
         # 寫明了要人給什麼 → 這裡填空字串（＝已宣告過）。
         "needs_user": "",
+        # **10.9.12：待人測條款也要附決策文件**（要人拍板 → 文件寫清楚）。
+        "human_doc": human_doc(),
     }
     item.update(over)
     return item

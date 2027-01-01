@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import secrets
@@ -44,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fbf_engine import (claude_command, compact, dashboard, engine, ocserver,  # noqa: E402
                         office, opencode_command, paths, project, prompts,
-                        skill_library, store, workflow)
+                        rule_pipeline, skill_library, store, workflow)
 from fbf_engine.mcp_server import CREDENTIALS_DIR, CREDENTIALS_FILE  # noqa: E402
 
 #: 專案代碼格式：PRJ- + 6 碼大寫英數
@@ -664,6 +665,10 @@ def cmd_engine_status(args: argparse.Namespace) -> int:
             "design_notes_stalled": design_notes_stalled,
             # **待人事項**（2025-12-31 完整規劃 5.3a）：三類逐筆列。
             "pending_human": workflow.pending_human_items(conn),
+            # **地圖現況**（2026-12-31 完整規劃 3.4b）：每張**未清空**地圖
+            # 列目的地、狀態、前線票數、迷霧數、已解決票數。
+            # **全清空時給空清單，不省略欄位**（要能一眼看出「真的沒有」）。
+            "maps": engine.maps_status(conn),
             "seats": seats,
             "stale_seats": [s for s in seats if s.get("stale")],
             # **引擎版本**（2026-11-26）：哪些 session 還是舊版 → 需要人重連。
@@ -714,7 +719,11 @@ def cmd_awaiting_list(args: argparse.Namespace) -> int:
 
 
 def cmd_awaiting_resolve(args: argparse.Namespace) -> int:
-    """人類裁決：grant_more（再給一次機會）／revise（修訂工單）／abort（中止）。"""
+    """人類裁決：grant_more（再給一次機會）／revise（修訂工單）／abort（中止）。
+
+    **卡住工單的兩個動作**（10.8d）：`replace_executor`（換執行者）／
+    `continue`（繼續）——只對被標卡住（`stuck_flag=1`）的工單有效。
+    """
     coordinator = engine.Coordinator(_project_root(args))
     try:
         result = coordinator.awaiting_resolve(args.id, args.action, args.reason or "")
@@ -1172,6 +1181,28 @@ def cmd_cleanup_skip(args: argparse.Namespace) -> int:
     return _out(result)
 
 
+def cmd_feature_map_skip(args: argparse.Namespace) -> int:
+    """**宣告跳過本輪功能地圖維護**（2026-12-31 完整規劃 §10.4c 的人類出口）。
+
+    **為什麼要有這條**：掃描棒／維護棒退件滿 3 次就會**停派**（引擎不再重派，
+    要人裁決）；沒有這條，人只能看著功能地圖停在原地。
+    宣告跳過 → 理由記日誌、`feature_map_last_maintenance_at` 照常更新
+    （不會天天重派）、進行中的掃描棒／維護棒收掉。
+    """
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.skip_feature_map_maintenance(args.reason)
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    if not result.get("ok"):
+        return _err(result.get("code", "usage"), result.get("message", ""))
+    return _out(result)
+
+
 def cmd_rule_add(args: argparse.Namespace) -> int:
     """**人直接建列**（2026-12-31 完整規劃 10.3a）。
 
@@ -1186,6 +1217,7 @@ def cmd_rule_add(args: argparse.Namespace) -> int:
                 args.rule_text, args.error_class, args.strength_level,
                 args.enforcer_kind, args.enforcer_ref,
                 source_candidate_id=args.source_candidate_id,
+                source_work_id=getattr(args, "source_work_id", "") or "",
                 ratchet=1 if args.ratchet else 0,
                 baseline_count=args.baseline_count,
                 reason=args.reason)
@@ -1197,6 +1229,67 @@ def cmd_rule_add(args: argparse.Namespace) -> int:
         return _err(result.get("code", "usage"), result.get("message", ""),
                     **({"gaps": result["gaps"]} if result.get("gaps") else {}))
     return _out(result)
+
+
+def cmd_rule_promote(args: argparse.Namespace) -> int:
+    """**人裁示把候選升級**（2027-01-01 完整規劃 8.2b）。
+
+    **只有人能跑**——刻意**不做成代理工具**（代理不准自己批准自己的升級）。
+    指定候選編號與理由 → `human_override` 設 1 → 規則審查棒就不再用門檻擋它。
+
+    **理由必填並記日誌**（`rule.human_override`）——人改了判定，要查得到為什麼。
+    """
+    conn = _conn(args)
+    try:
+        coordinator = engine.Coordinator(store.project_root_of(conn) or ".")
+        try:
+            result = coordinator.human_override_candidate(args.candidate_id, args.reason)
+        finally:
+            coordinator.close()
+    finally:
+        conn.close()
+    if not result.get("ok"):
+        return _err(result.get("code", "usage"), result.get("message", ""))
+    return _out(result)
+
+
+def cmd_rule_shadow_replay(args: argparse.Namespace) -> int:
+    """**影子回放**（2027-01-01 完整規劃 8.3a）。
+
+    拿歷史交件回放試擋一支**候選守衛**：只記錄「本來會擋」，不真擋。
+    **回放的過程跑在資料庫副本上，正本零寫入**（守衛可能有登記證據之類的副作用）；
+    唯一的例外是「誤擋大於 0 → 候選狀態要變」（§10.9.11，見 DEVIATIONS.md D98）。
+
+    守衛用 `模組路徑:函式名` 指定（候選守衛先以獨立函式提交，
+    簽名比照 `workflow.py` 既有守衛：`guard_fn(conn, work, payload)`）。
+    宣告 `needs_state = True` 的守衛 → 報告標「近似」。
+    """
+    conn = _conn(args)
+    try:
+        root = store.project_root_of(conn)
+        if root and root not in sys.path:
+            sys.path.insert(0, root)
+        guard = _load_guard(str(args.guard or ""))
+        report = rule_pipeline.shadow_replay(conn, guard, stage=str(args.stage or ""))
+    except (ImportError, AttributeError, ValueError) as exc:
+        return _err("rule.guard_unloadable",
+                    "載入候選守衛失敗：%s" % exc)
+    finally:
+        conn.close()
+    return _out({"ok": True, "report": report})
+
+
+def _load_guard(spec: str):
+    """**載入候選守衛**（`模組路徑:函式名` → 函式本身）。"""
+    text = str(spec or "").strip()
+    if ":" not in text:
+        raise ValueError("守衛要寫成「模組路徑:函式名」，收到 %r" % spec)
+    module_name, _, func_name = text.partition(":")
+    module = importlib.import_module(module_name)
+    guard = getattr(module, func_name, None)
+    if guard is None or not callable(guard):
+        raise ValueError("%s 裡沒有可呼叫的 %s" % (module_name, func_name))
+    return guard
 
 
 def cmd_rule_waive(args: argparse.Namespace) -> int:
@@ -2031,7 +2124,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_await_resolve = p_await_sub.add_parser("resolve", help="裁決")
     p_await_resolve.add_argument("--id", required=True)
     p_await_resolve.add_argument("--action", required=True,
-                                 choices=["grant_more", "revise", "abort"])
+                                 choices=["grant_more", "revise", "abort",
+                                          "replace_executor", "continue"])
     p_await_resolve.add_argument("--reason", default="")
     p_await_resolve.set_defaults(func=cmd_awaiting_resolve)
     p_await.set_defaults(func=lambda a: _err("usage", "awaiting 要指定子命令"))
@@ -2282,6 +2376,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cleanup_skip.set_defaults(func=cmd_cleanup_skip)
     p_cleanup.set_defaults(func=lambda a: _err("usage", "cleanup 要指定子命令"))
 
+    # **跳過功能地圖維護**（2026-12-31 完整規劃 §10.4c 的人類出口）。
+    # 退件滿 3 次就停派，要人裁決——這條就是那個出口。
+    p_fm = sub.add_parser(
+        "feature-map", help="功能地圖與維護迴圈（維護觸發與人的出口）")
+    p_fm_sub = p_fm.add_subparsers(dest="action")
+    p_fm_skip = p_fm_sub.add_parser(
+        "skip", help="宣告跳過本輪功能地圖維護（理由記日誌）")
+    p_fm_skip.add_argument("--reason", required=True,
+                           help="為什麼跳過（必填，理由記日誌）")
+    p_fm_skip.set_defaults(func=cmd_feature_map_skip)
+    p_fm.set_defaults(func=lambda a: _err("usage", "feature-map 要指定子命令"))
+
     # **強制機制總帳**（2026-12-31 完整規劃 10.3a／10.3c 的人指令）。
     #
     # **豁免與退場只能人走**——代理不准批准自己的豁免或退場，
@@ -2306,12 +2412,31 @@ def build_parser() -> argparse.ArgumentParser:
                                  "測試填測試檔名加函式名、架構填改掉的入口或介面名")
     p_rule_add.add_argument("--source-candidate-id", type=int, default=None,
                             help="來源候選編號（走候選升級的必填；人工建的留空）")
+    p_rule_add.add_argument("--source-work-id", default="",
+                            help="來源工單編號（規則在哪張單上落地；"
+                                 "靜態檢查規則登記用）")
     p_rule_add.add_argument("--ratchet", action="store_true",
                             help="棘輪模式：只擋新增違規，不要求一次清完存量")
     p_rule_add.add_argument("--baseline-count", type=int, default=None,
                             help="棘輪基準數（--ratchet 時必填）")
     p_rule_add.add_argument("--reason", required=True, help="為什麼建這列（記日誌）")
     p_rule_add.set_defaults(func=cmd_rule_add)
+    p_rule_promote = p_rule_sub.add_parser(
+        "promote", help="人裁示把候選升級（不受門檻限制；理由記日誌）")
+    p_rule_promote.add_argument("--candidate-id", type=int, required=True,
+                                 help="候選規則編號")
+    p_rule_promote.add_argument("--reason", required=True,
+                                help="為什麼要升級（人裁示的理由，記日誌）")
+    p_rule_promote.set_defaults(func=cmd_rule_promote)
+    p_rule_shadow = p_rule_sub.add_parser(
+        "shadow-replay", help="影子回放：拿歷史交件試擋候選守衛"
+                       "（回放過程零寫入正本；誤擋後的候選狀態會變）")
+    p_rule_shadow.add_argument("--guard", required=True,
+                                help="候選守衛：模組路徑:函式名"
+                                     "（簽名 guard_fn(conn, work, payload)）")
+    p_rule_shadow.add_argument("--stage", default="",
+                               help="只回放某一棒的交件（可略）")
+    p_rule_shadow.set_defaults(func=cmd_rule_shadow_replay)
     p_rule_waive = p_rule_sub.add_parser(
         "waive", help="豁免（到期日與批准人必填）")
     p_rule_waive.add_argument("--id", type=int, required=True, help="規則編號")

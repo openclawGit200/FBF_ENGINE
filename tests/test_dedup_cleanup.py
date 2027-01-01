@@ -197,8 +197,72 @@ class TestNothingElseWasRemoved(unittest.TestCase):
         # 靜態檢查閘門（`lint.*` 4 條）、承重事實（`work.proof_*`／
         # `work.load_bearing_fact_missing` 4 條）、規則強制對照（`rule.*` 8 條）、
         # 形式驗證錨點（`verification.*` 5 條）、只追加決策紀錄（`log.*` 4 條）、
-        # `work.kind_invalid`。
-        self.assertEqual(len(workflow.GAP_HINTS), 116)
+        # `work.kind_invalid`；
+        # **2026-12-31 完整規劃第二期：新增 5 條**——
+        # 訪談問題樹（`grill.block_unknown`／`grill.block_cycle`／
+        # `grill.recommendation_missing`／`grill.fact_without_source` 4 條，
+        # 2.1a／2.1b／2.1c）＋競賽形狀回傳（`dispatch.return_incomplete` 1 條，
+        # 10.9.8）。
+        # **2026-12-31 完整規劃第二期：再加 6 條**——
+        # 探路層決策票（`ticket.research_without_grilling`／
+        # `ticket.human_evidence_missing`／`ticket.answer_missing`／
+        # `ticket.already_closed`／`ticket.already_claimed`／
+        # `ticket.one_per_dispatch` 6 條，3.3b／3.3c）。
+        # **2026-12-31 完整規劃第二期：再加 6 條**——
+        # 探路層地圖棒（`map.chart_resolves_ticket`／`map.no_fog`／
+        # `map.block_unknown`／`map.block_cycle`／`map.fog_too_sharp`／
+        # `map.fog_unaccounted` 6 條，3.5a／3.5c）。
+        # **2026-12-31 完整規劃第二期：再加 1 條**——
+        # 重規劃棒（`replan.no_reason` 1 條，4.2b）。
+        # **2025-12-31 完整規劃第二期：再加 6 條**——
+        # 驗收與資料回流（`check.input_ticket_missing`／
+        # `check.fixture_undeclared`／`check.fixture_source_missing`／
+        # `check.chain_fixture_forbidden`／
+        # `check.fixture_boundary_undeclared`／`ticket.input_path_invalid`
+        # 6 條，5.1a／5.2a／5.2b／5.4a）。
+        # **2026-12-31 完整規劃第二期：再加 11 條**——
+        # 效能數字七問（`measurement.verdict_invalid`／
+        # `measurement.workload_invalid`／`measurement.runs_too_few`／
+        # `measurement.verdict_overclaimed`／
+        # `measurement.bottleneck_missing`／`measurement.untuned_comparison`／
+        # `measurement.errors_unchecked`／`measurement.workload_too_small`／
+        # `measurement.within_noise`／`measurement.spread_missing`／
+        # `measurement.over_physical_limit` 11 條，10.2b／10.2c）。
+        # **2026-12-31 完整規劃第二期：再加 5 條**——
+        # 功能地圖（`feature_map.proof_incomplete`／
+        # `feature_map.unreachable_no_reason`／`feature_map.status_invalid`／
+        # `feature_map.maintenance_edits_product` 4 條退件 ＋
+        # `feature_map.stale` 1 條**健康警告**（非退件），10.4b／10.4c／10.4d）。
+        # **2026-12-31 完整規劃 10.7：再加 7 條**——
+        # 競賽式選型（`arena.trigger_not_met`／`arena.criteria_invalid`／
+        # `arena.model_unconfigured`／`arena.judge_same_model`／
+        # `arena.score_invalid`／`arena.graft_missing`／`arena.already_judged`）。
+        # **2027-01-01 完整規劃第二期最後一批：再加 10 條**——
+        # 10.8 卡住偵測（`work.stuck_no_side_effect` 1 條**健康警告**，非退件）；
+        # 10.9.1 前提攻擊（`work.premise_unchecked`）；
+        # 10.9.2 先手工做第一個再造工具（`tool.proof_missing`／`
+        # tool.unverified_claim`／`tool.field_missing`／`tool.interface_too_long`／
+        # `tool.duplicate_name` 5 條——後三條是 8.8a 落表路徑的形狀守衛）；
+        # 10.9.3 可驗證單位括號（`work.legacy_remains`／`work.bracket_expired`）；
+        # 10.9.4 證據新鮮度（`evidence.stale`）。
+        # ＋ 2 條（2026-12-31 完整規劃 §10.4c／10.4b 的功能地圖補洞）：
+        # `feature_map.rejected`（退件到上限、停派）與
+        # `feature_map.scan_shape`（掃描交件形狀錯）。
+        # ＋ 6 條（2027-01-01 完整規劃 §10.9.5／10.9.6／10.9.7／10.9.9）：
+        # `dispatch.shared_file_multi_writer`（共享檔案多人寫）、
+        # `verify.patch_changed`（驗收後產出被改）、
+        # `verify.same_actor`（施工者與驗收者是同一人）、
+        # `check.executor_added`（執行者自加驗收條款）、
+        # `grill.experiment_asked_human`（實驗題拿去問人）、
+        # `design_note.criteria_missing`（設計決策缺判準欄位）。
+        # ＋ 6 條（2027-01-01 完整規劃 8.2a／8.7a 的規則審查棒：
+        #   `rule.unjudged`／`rule.weaker_reason_missing`／
+        #   `rule.error_message_no_fix`／`rule.strength_mismatch`／
+        #   `rule.threshold_not_met`／`rule.doc_failed_twice`）
+        # ＋ 1 條（2027-01-01 完整規劃 8.8b 的復用工具：
+        #   `tool.unknown`——引用不存在的工具編號，建單時就退件）。
+        # （`tool.unverified_claim` 已在 10.9.2 那一批裡，不重複計。）
+        self.assertEqual(len(workflow.GAP_HINTS), 197)
         # 19 個（2026-12-04：新增 `fbflow_request_seat_release`——請人釋放席位；
         # 2026-12-29：新增 `fbflow_design_notes_complete`——PLANNER 交出
         # 「設計決策回報」清單，GRILL ME 之後、拆單之前新增的一關；
@@ -218,7 +282,34 @@ class TestNothingElseWasRemoved(unittest.TestCase):
         #    2026-12-31 完整規劃 10.6b）
         # ＋ `fbflow_execution_log_review`（寫一列跨模型審查紀錄；
         #    2026-12-31 完整規劃 10.6d）
-        self.assertEqual(len(mcp_server.TOOLS), 26)
+        # ＋ `fbflow_ticket_create`（開一張決策票；
+        #    2026-12-31 完整規劃 3.3b）
+        # ＋ `fbflow_ticket_claim`（領一張決策票；3.3b）
+        # ＋ `fbflow_ticket_resolve`（解決一張決策票；3.3b）
+        # ＋ `fbflow_ticket_close_oos`（超界關閉一張決策票；3.3b）
+        # ＋ `fbflow_chart_map_complete`（交畫地圖結果；
+        #    2026-12-31 完整規劃 3.5a）
+        # ＋ `fbflow_rechart_complete`（交畢業迷霧結果；
+        #    2026-12-31 完整規劃 3.5c）
+        # ＋ `fbflow_map_abandon`（放棄地圖；
+        #    2026-12-31 完整規劃 3.6b）
+        # ＋ `fbflow_replan_complete`（交重規劃結果；
+        #    2026-12-31 完整規劃 4.2a）
+        # ＋ `fbflow_input_ticket_create`（開手工準備票；
+        #    2025-12-31 完整規劃 5.1a／5.4a）
+        # ＋ `fbflow_reverify_complete`（交補驗結果；
+        #    2025-12-31 完整規劃 5.4c）
+        # ＋ `fbflow_feature_map_scan_complete`（交功能地圖掃描結果；
+        #    2026-12-31 完整規劃 10.4b）
+        # ＋ `fbflow_feature_map_complete`（交功能地圖維護結果；
+        #    2026-12-31 完整規劃 10.4b）
+        # ＋ `fbflow_arena_open`（開一場設計競賽；2026-12-31 完整規劃 10.7b）
+        # ＋ `fbflow_arena_candidate_complete`（交競賽候選方案；10.7d）
+        # ＋ `fbflow_arena_judge_complete`（交競賽評判結論；10.7e）
+        # ＋ `fbflow_feature_map_skip`（宣告跳過本輪功能地圖維護——§10.4c 人的出口）
+        # ＋ `fbflow_rule_review_complete`（交規則審查的結果——逐筆候選判定；
+        #    2027-01-01 完整規劃 8.2a）
+        self.assertEqual(len(mcp_server.TOOLS), 45)
 
     def test_every_module_still_imports(self):
         """刪除造成的語法錯／孤兒名稱會在這裡爆出來。"""

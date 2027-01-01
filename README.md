@@ -335,7 +335,7 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 
 ## 3. 完整技能清單
 
-### 3.1 MCP 工具（26 個）
+### 3.1 MCP 工具（45 個）
 
 > **session 用 MCP 工具，不要用 CLI。** CLI 是人類控制面。
 
@@ -367,6 +367,25 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 | `fbflow_verification_revise` | 任何人 | `check_id`, `action` | **改驗證檢查的性質文字**（附變更理由）或把它**退場** |
 | `fbflow_execution_log_append` | 任何人 | `stage`, `decision`, `reason`, `evidence_ref` | **記一列岔路決定**（決定、理由、證據指標）——**只追加**：寫錯要補新列取代，不准改舊列 |
 | `fbflow_execution_log_review` | 任何人 | `reason`, `outcome`, `reviewer_model` | **寫一列跨模型審查**：另一個模型審本輪紀錄的結果（`reason` 恰好「無需注意」→ `outcome=pass`） |
+| `fbflow_rule_review_complete` | PLANNER | `task_id`, `expected_version`, `judgments`, `session_uuid` | **交規則審查結果**（第三期 §8.2a）：逐條候選判定 `guard`／`skill`／`reject`，**漏判任一筆退件** |
+| `fbflow_glossary_revise` | PLANNER | `term`, `definition`, `reason` | 修訂詞彙表裡某個術語的定義 |
+| `fbflow_decision_record` | 任何人 | `title`, `decision` | 寫一筆給人看的決策紀錄 |
+| `fbflow_ticket_create` | 任何人 | `map_id`, `type`, `title`, `question` | 開一張決策票 |
+| `fbflow_input_ticket_create` | 任何人 | `requirement_id`, `title`, `question` | 開一張手工準備票（要人給資料） |
+| `fbflow_ticket_claim` | 任何人 | `ticket_id` | 領一張決策票 |
+| `fbflow_ticket_resolve` | 任何人 | `ticket_id`, `answer` | 解決一張決策票 |
+| `fbflow_ticket_close_oos` | 任何人 | `ticket_id`, `reason` | 把一張決策票超界關閉 |
+| `fbflow_reverify_complete` | THINKER | `task_id`, `results` | 交補驗結果 |
+| `fbflow_chart_map_complete` | PLANNER | `task_id`, `chart` | 交畫地圖結果 |
+| `fbflow_rechart_complete` | PLANNER | `task_id` | 交畢業迷霧結果 |
+| `fbflow_map_abandon` | PLANNER | `map_id`, `reason` | 放棄這張地圖 |
+| `fbflow_replan_complete` | PLANNER | `task_id` | 交重規劃結果 |
+| `fbflow_feature_map_scan_complete` | THINKER | `task_id`, `drift` | **交功能地圖掃描結果**（§10.4b 第一波，**唯讀**那一棒） |
+| `fbflow_feature_map_complete` | PLANNER | `task_id` | **交功能地圖維護結果**（§10.4b 第二波） |
+| `fbflow_feature_map_skip` | PLANNER | `reason` | **宣告跳過本輪功能地圖維護**（§10.4c 的人的出口，理由必填） |
+| `fbflow_arena_open` | PLANNER | `requirement_id`, `trigger_reason`, `scoring_criteria` | **開一場設計競賽**（§10.7）：三名候選各自提案 → 一名評判者依事先定死的標準評分 → 合成結論 |
+| `fbflow_arena_candidate_complete` | PLANNER/THINKER/WORKER | `task_id`, `candidate` | 交出競賽候選方案 |
+| `fbflow_arena_judge_complete` | PLANNER/THINKER/WORKER | `task_id`, `version`, `method`, `scores`, `requirement_unclear`, `grafted_items`, `synthesis` | 交出競賽評判結論（**缺版本或方法 → 整份丟棄**） |
 
 #### 建單時可選的欄位
 
@@ -377,6 +396,8 @@ python fbf.py role list     --project <專案路徑>   # 席位與綁定
 | `contract_on` | **契約先行（DUMMY）**：`{"W-001": "契約摘要"}`——等的是前置的契約而不是它結案（見 §4.13） |
 | `depends_on` | 硬依賴：必須先結案的工單 ID |
 | `expected_outputs` | `[{"path": "相對路徑"}]`——施工與重工交件時都要有對應的實體產物 |
+| `shared_files` | **會寫、而且可能與別張單重疊的檔案**（相對路徑陣列）。切單時先把檔案範圍分開；分不開的要宣告 → 引擎讓寫同一檔案的施工棒**串行**。**不准漏報來換平行**（§10.9.5） |
+| `reused_tool_ids` | **引用既有復用工具**（`reusable_tools` 表的 id 陣列）。切單或設計前先查那張表；有現成工具能涵蓋的工單寫成接上既有工具。引用不存在的 id → 建單退件 `tool.unknown`（§8.8b） |
 | `skill` | 這張單用哪一套專案 SKILL 做 |
 | `milestone_id` | 掛在某個里程碑底下 |
 
@@ -446,10 +467,12 @@ work confirm-proof     標記某張工單的承重事實與證明等級（**五�
 work list              列出工單（含待人清單、承重事實、風險旗標）
 rule list              規則與強制機制總帳（規則本體在專案設定檔，總帳在資料庫）
 rule add               把一條永久規則建列（來歷、修法、強制方式）
+rule promote            人裁示把候選升級成守衛（不受門檻限制；理由記日誌）
 rule waive             豁免某條規則（**必須有到期日與批准人**）
 rule retire            退場某條規則（**必須有理由與批准人**）
 rule reactivate        讓退場的規則回來
 rule baseline          調棘輪基準（**只准降，不准升**）
+feature-map skip       宣告跳過本輪功能地圖維護（理由記日誌；人的出口）
 verification list      列出形式驗證檢查（狀態、覆蓋檔案、性質文字）
 verification approve-property  核准驗證檢查的性質文字（人是唯一能改性質的人）
 ```
@@ -1159,7 +1182,7 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 - **同一份定義兩處用**：`workflow.stage_contract` 同時供守衛檢查與提示詞渲染——
   **不可能「提示詞說要交 A、守衛卻要求 B」**。
 
-### 5.2 第二層：守衛與缺口代碼（116 個）
+### 5.2 第二層：守衛與缺口代碼（197 個）
 
 每個硬拒絕都回傳**穩定缺口代碼 ＋ 缺哪個欄位 ＋ 可行下一步**——
 只丟代碼，角色看不懂就改不對。代碼集中在 `fbf_engine/workflow.py` 的 `GAP_HINTS`，
@@ -1182,6 +1205,18 @@ THINKER 的設計案需要 `fastest`（最快達到驗收）和 `best`（限制�
 | **靜態檢查**（12-31） | `lint.result_missing`、`lint.violations_remain`、`lint.result_mismatch`、`lint.waiver_no_reason` | 施工交件沒報靜態檢查結果；報了但違規不為零；驗收重跑跟宣稱的不一致；豁免註解沒附理由 |
 | **工單原地改與取消**（12-31） | `work.update_not_backlog`、`work.update_field_forbidden`、`work.update_reason_missing`、`work.cancel_reason_missing`、`work.contract_dependent_unacked` | 要改的工單已經派出去或已有交件；改了不該改的欄位；沒寫理由；取消沒寫理由；取代時沒承認契約依賴 |
 | **錯誤示例清除**（12-31） | `work.kind_invalid`、`cleanup.missing`、`cleanup.search_terms_missing`、`cleanup.judgment_incomplete`、`cleanup.count_mismatch`、`cleanup.keep_reason_missing`、`cleanup.rule_missing`、`cleanup.residual_remains`、`cleanup.pattern_unaccounted` | 工單種類填了非法值；修錯誤的單結案前沒交清除紀錄；沒給搜尋字串；逐處判定筆數對不上；清除數加保留數對不上；保留沒寫理由；先刪後立規則（順序反了）；殘留不為零；同型寫法沒清乾淨 |
+| **訪談題目與詞彙**（12-31） | `grill.block_unknown`、`grill.block_cycle`、`grill.recommendation_missing`、`grill.fact_without_source`、`grill.experiment_asked_human`、`glossary.definition_conflict` | 題目前置指向不存在的題／互相擋成環；決策題沒建議答案；事實題沒查證來源；實驗題拿去問人；詞彙已有別的定義（整場退回） |
+| **決策紀錄與手工準備票**（12-31／5.1a） | `decision.alternatives_missing`、`decision.cost_missing`、`decision.reason_missing`、`ticket.research_without_grilling`、`ticket.human_evidence_missing`、`ticket.answer_missing`、`ticket.already_closed`、`ticket.already_claimed`、`ticket.one_per_dispatch`、`ticket.input_path_invalid`、`check.input_ticket_missing` | 決策紀錄缺替代方案／改主意的成本／理由；查資料票沒被訪談票擋著；要人參與的票解決時沒附人的證據；解決時沒記事實；票已是終態／被別人領走／前置未解；一棒一票；投放路徑不合法；`needs_user` 非空卻沒掛手工準備票 |
+| **假資料宣告**（5.2a／5.2b） | `check.fixture_undeclared`、`check.fixture_source_missing`、`check.chain_fixture_forbidden`、`check.fixture_boundary_undeclared` | 邏輯層／產出層的自動測試沒宣告 `fixture_kind`；`sample` 沒附樣本來源；鏈路層不准填 `fixture_kind`（不得用假資料降級）；`synthetic` 沒寫明涵蓋哪些邊界案例 |
+| **探路地圖**（12-31） | `map.chart_resolves_ticket`、`map.no_fog`、`map.block_unknown`、`map.block_cycle`、`map.fog_too_sharp`、`map.fog_unaccounted` | 畫地圖棒不准解決票；沒有迷霧就不要建地圖；票前置指向不存在的暫時編號／擋成環；迷霧寫得太鋒利（其實是要人拍板的問題）；三個清單沒涵蓋全部迷霧項 |
+| **競賽式選型**（10.7） | `arena.trigger_not_met`、`arena.criteria_invalid`、`arena.model_unconfigured`、`arena.judge_same_model`、`arena.score_invalid`、`arena.graft_missing`、`arena.already_judged`、`dispatch.return_incomplete` | 這場選型不值得開競賽；評分標準形狀不合格；模型沒設定（要人填設定表）；評判模型跟候選同型；分數形狀不合格；嫁接項不合格；這條需求已有結論；競賽回傳缺版本或方法（整份丟棄） |
+| **功能地圖維護**（10.4） | `feature_map.proof_incomplete`、`feature_map.unreachable_no_reason`、`feature_map.status_invalid`、`feature_map.maintenance_edits_product`、`feature_map.stale`、`feature_map.rejected`、`feature_map.scan_shape` | 標 `verified` 但證明五件不齊；標 `unreachable`／`blocked` 沒說清楚為什麼；欄位不合法；維護棒改到地圖範圍外的產品程式；太久沒實走驗證；退件滿 3 次已停派等裁決；掃描交件形狀錯 |
+| **量測誠信**（9.4） | `measurement.verdict_invalid`、`measurement.workload_invalid`、`measurement.runs_too_few`、`measurement.verdict_overclaimed`、`measurement.bottleneck_missing`、`measurement.untuned_comparison`、`measurement.errors_unchecked`、`measurement.workload_too_small`、`measurement.within_noise`、`measurement.spread_missing`、`measurement.over_physical_limit` | 量測結論或數值不合法；工作量必填且 >0；次數不足 5 或沒交替跑；宣稱被引擎降級；沒量到瓶頸；基準與候選沒都調校過；錯誤數沒查；工作量太小；差距沒有大過波動；沒算波動也沒給噪聲底線；候選值超過物理上限 |
+| **規則審查與規則生長**（8.2a／8.5a／10.9.11） | `rule.unjudged`、`rule.weaker_reason_missing`、`rule.error_message_no_fix`、`rule.strength_mismatch`、`rule.threshold_not_met`、`rule.doc_failed_twice`、`rule.counterexample_missing`、`rule.safety_needs_human` | 還有候選沒判（漏一筆就退件）；選了較弱級別沒逐級寫理由；錯誤訊息沒寫修法；強度級別不合法；沒達升級門檻（≥3 次且跨 ≥2 單）；文件級已失效兩次；**判升級缺反例或缺信心**（不知道會誤擋什麼）；**安全類候選沒人裁示就判升級**（信心再高也不豁免） |
+| **給人看的決策文件**（10.9.12） | `human_doc.missing`、`human_doc.over_budget` | 要人拍板的條款（`needs_user` 非空或待人測）缺決策文件——模板缺哪個鍵會指名；決策文件超出字數預算（預算＝決策 × 300 ＋ 風險 × 100，總上限 2000 字；圖表至多 2 個；自由文字也計字數） |
+| **舊路徑與刪文件**（10.9.3／10.9.10） | `work.legacy_remains`、`work.bracket_expired`、`cleanup.doc_delete_no_enforcement` | 宣告要清的舊路徑還沒清乾淨；括號期限（24 小時）逾時且不准自延；**刪文件卻沒附查得到的強制機制編號**（約定沒變成守衛／規則／測試前不准刪） |
+| **工具登記與復用**（8.8／8.8a） | `tool.unverified_claim`、`tool.field_missing`、`tool.interface_too_long`、`tool.duplicate_name`、`tool.proof_missing` | 來源工單還沒驗收全過就標已驗證；三個必填欄位缺一；介面超過 200 字；工具名重複；標已驗證卻沒有手工做完的第一個實例 |
+| **副作用、派工與驗收誠信**（10.8／10.9.1–10.9.7） | `work.stuck_no_side_effect`、`work.premise_unchecked`、`work.layer_owner_missing`、`replan.no_reason`、`dispatch.shared_file_multi_writer`、`verify.patch_changed`、`verify.same_actor`、`check.executor_added`、`design_note.criteria_missing`、`evidence.stale`、`post_close.evidence_ref_missing`、`post_close.declined_undeclared` | 太久沒有副作用（只看副作用、不看自報進度）；同一道閘門失敗兩次要先檢驗前提；層歸屬沒人負責；交空動作陣列沒附理由；同一檔案有另一張單在寫；驗收後產出被改過；施工者與驗收者是同一人；驗收條款不准自己加；設計決策缺三判準；結案證據太舊（超過 7 天）；建議沒引用證據編號；某一類建議沒交也沒宣告使用者不要 |
 
 **退件分三類（2026-12-26 DEC-060）**——因為「表格填錯」不該讓整條工作流停下來等人：
 
@@ -1429,7 +1464,7 @@ fbf_engine/
   project.py                專案加入：建正本／席位／設定檔 ＋ session→專案綁定
   coordinator.py            常駐協調器（timer ＋ 租約）
   engine.py                 協調器：tick、套用提交、派工、計數、租約、里程碑、ISSUE、結案檢視
-  workflow.py               規則正本：十狀態契約、交件契約、守衛、116 個缺口代碼與說明
+  workflow.py               規則正本：十狀態契約、交件契約、守衛、197 個缺口代碼與說明
   store.py                  SQLite schema、交易、租約、資料存取、WI／結案後詢問的表
   platform.py               派工（host CLI / OpenCode）與 presence、派工提示詞、message_id nonce
   hostterm.py               宿主終端層（host CLI terminal send、transcript 定位）
@@ -1550,6 +1585,8 @@ python -m unittest tests.test_package_hygiene -v
 | 12-29 | **「設計決策回報」關卡**：GRILL ME 之後、拆單之前多一關——PLANNER 要交出「**你提示詞裡沒提到的品味與設計決策**」＋每一項考慮過的其他選項（新增 `fbflow_design_notes_complete`）→ **MCP 工具 17 → 18**（DEC-061） | §2、§3.1、§4 |
 | 12-29 | **讓 GRILL ME 真的跑起來**：訪談要有交件（新增 `fbflow_grill_notes_complete`）→ **MCP 工具 18 → 19**；**需求沒有訪談紀錄就不能被確認**；訪談結束由 PLANNER 判斷、**引擎只守程序完整性**（判不了「夠不夠」）；訪談結束就接「設計決策回報」（DEC-062） | §2、§3.1、§4 |
 | 12-31 | **第一期（止血與證據）全部完成**：①**承重事實與確定性階梯**（高風險工單要說清「哪個事實撐著它」，證明等級 1–4，**五級只能人標**）②**規則與強制機制對照表**（同型錯誤第二次出現要升級成永久規則；棘輪基準只准降）③**形式驗證錨點**（改了程式碼就要重驗，驗證檢查不准被改弱）④**只追加決策紀錄**（岔路的決定、理由、證據**只追加**；結案前要逐項對帳＋跨模型審查）⑤**靜態檢查基礎**（引擎自身 ruff 全綠、`docs/lint-rules.md` 修法說明、專案層「建靜態檢查基礎」棒、三個時機的閘門與豁免機制）→ **MCP 工具 19 → 26**、缺口代碼 74 → 116、新增 5 張表 | DEC-063、`docs/lint-rules.md` |
+| 01-01 | **第二期（流程自己回頭看自己）18 項全完工**：**功能地圖**兩波維護（30／60 天門檻、人可跳過）、**設計競賽**（三名候選 → 不同模型的評判者 → 合成結論）、**卡住偵測**（只看副作用、不看自報進度）、以及 §10.9 的十二項補洞 → **MCP 工具 26 → 45**、新增 `rule_candidates`／`reusable_tools` 兩張表 | DEC-064 |
+| 01-01 | **第三期（踩過的坑變成不可違反的規則）全完工**：**候選規則管線**（退件／經驗聚合 → 規則審查棒逐筆判定 → 影子回放驗證不誤擋 → 升級 → 退場）、**復用工具登記**（切單前先查復用）、**經驗分流與複查**、**註解壓縮追蹤**、**靜態檢查規則的生長與退場**（登記、觸發次數由引擎自己累計、連續 3 輪零觸發列退場候選）、以及 §10.9.5–10.9.12（冪等寫檔、共享檔案串行、驗收綁修補指紋、完成標準即全部標準、盤問分類、刪文件前先強制、**反例與信心**、**給人看的決策文件**）→ 缺口代碼 116 → **197**、新增 14 筆欄位遷移 | DEC-065 |
 
 ---
 

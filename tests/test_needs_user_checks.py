@@ -28,8 +28,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fbf_engine import workflow  # noqa: E402
-from tests.test_fbf_engine import Harness  # noqa: E402
+from fbf_engine import engine, workflow  # noqa: E402
+from tests.test_fbf_engine import Harness, human_doc  # noqa: E402
 
 
 def check(check_id="AC-01", **over):
@@ -53,6 +53,21 @@ def check(check_id="AC-01", **over):
 class NeedsUserHarness(Harness):
     """共用輔助：看**最近一筆提交**的缺口代碼。"""
 
+    def setUp(self):
+        super().setUp()
+        # **規格 5.1a（2025-12-31 完整規劃）**：要人給資料的條款
+        # 必須掛一張**手工準備票**（`type='task'`）→ 缺票就退件
+        # `check.input_ticket_missing`。
+        # → 這裡的 fixture 補一張票（**斷言一句沒改**）。
+        self.ticket_id = self._make_input_ticket()
+
+    def _make_input_ticket(self):
+        """開一張手工準備票（需求沒地圖 → 引擎自動建一張）。"""
+        return engine.create_ticket(
+            self.conn, "", "task", "要人給的資料", "資料放哪裡？",
+            session_id="ses_planner",
+            requirement_id="R-001")["ticket_id"]
+
     def last_gaps(self):
         row = self.conn.execute(
             "SELECT gaps FROM submissions ORDER BY id DESC LIMIT 1").fetchone()
@@ -65,6 +80,11 @@ class NeedsUserHarness(Harness):
 
     def declare(self, items):
         payload = self.acceptance_payload()
+        # **規格 5.1a**：要人給資料的條款要掛手工準備票 → fixture 補上票編號。
+        for item in items:
+            if str(item.get("needs_user") or "").strip() \
+                    and not item.get("input_ticket_id"):
+                item["input_ticket_id"] = self.ticket_id
         payload["checks"] = items
         self.submit(workflow.ACCEPTANCE_DESIGN, payload, "ses_planner")
         return self.last_gaps()
@@ -91,7 +111,8 @@ class TestNeedsUserDeclaration(NeedsUserHarness):
             execution_kind="manual",
             needs_user="使用者提供的測試 SMTP 端點與測試資料",
             manual_needs="一個可收信的信箱／SMTP 端點",
-            manual_how="寄一封信，確認收件匣收到")])
+            manual_how="寄一封信，確認收件匣收到",
+            human_doc=human_doc())])
         self.assertNotIn(workflow.GAP_CHECK_NEEDS_USER_WITH_TEST, gaps)
         checks = workflow.current_checks(self.conn, "W-001")
         self.assertEqual(checks["AC-01"]["execution_kind"], "manual")

@@ -149,7 +149,34 @@ class TestInstallerConfig(unittest.TestCase):
         #    2026-12-31 完整規劃 10.6b）
         # ＋ `fbflow_execution_log_review`（寫一列跨模型審查紀錄；
         #    2026-12-31 完整規劃 10.6d）
-        self.assertEqual(len(names), 26, "工具數不對：%s" % names)
+        # ＋ `fbflow_ticket_create`（開一張決策票；
+        #    2026-12-31 完整規劃 3.3b）
+        # ＋ `fbflow_ticket_claim`（領一張決策票；3.3b）
+        # ＋ `fbflow_ticket_resolve`（解決一張決策票；3.3b）
+        # ＋ `fbflow_ticket_close_oos`（超界關閉一張決策票；3.3b）
+        # ＋ `fbflow_chart_map_complete`（交畫地圖結果；
+        #    2026-12-31 完整規劃 3.5a）
+        # ＋ `fbflow_rechart_complete`（交畢業迷霧結果；
+        #    2026-12-31 完整規劃 3.5c）
+        # ＋ `fbflow_map_abandon`（放棄地圖；
+        #    2026-12-31 完整規劃 3.6b）
+        # ＋ `fbflow_replan_complete`（交重規劃結果；
+        #    2026-12-31 完整規劃 4.2a）
+        # ＋ `fbflow_input_ticket_create`（開手工準備票；
+        #    2025-12-31 完整規劃 5.1a／5.4a）
+        # ＋ `fbflow_reverify_complete`（交補驗結果；
+        #    2025-12-31 完整規劃 5.4c）
+        # ＋ `fbflow_feature_map_scan_complete`（交功能地圖掃描結果；
+        #    2026-12-31 完整規劃 10.4b）
+        # ＋ `fbflow_feature_map_complete`（交功能地圖維護結果；
+        #    2026-12-31 完整規劃 10.4b）
+        # ＋ `fbflow_arena_open`（開一場設計競賽；2026-12-31 完整規劃 10.7b）
+        # ＋ `fbflow_arena_candidate_complete`（交競賽候選方案；10.7d）
+        # ＋ `fbflow_arena_judge_complete`（交競賽評判結論；10.7e）
+        # ＋ `fbflow_feature_map_skip`（宣告跳過本輪功能地圖維護——§10.4c 人的出口）
+        # ＋ `fbflow_rule_review_complete`（交規則審查的結果——逐筆候選判定；
+        #    2027-01-01 完整規劃 8.2a）
+        self.assertEqual(len(names), 45, "工具數不對：%s" % names)
         self.assertIn("fbflow_status", names)
 
     def test_cross_host_install_requires_the_target_python(self):

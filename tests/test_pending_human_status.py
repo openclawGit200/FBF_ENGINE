@@ -39,18 +39,22 @@ class PendingHumanHarness(Harness):
 
     def add_input_ticket_table(self):
         """**手工準備票是第二期（3.3a／5.1a）才有的東西** → 這裡先做出來，
-        測第一期的狀態查詢能不能在它存在時讀得到。"""
+        測第一期的狀態查詢能不能在它存在時讀得到。
+
+        **2026-12-31 第二期 3.3a 起**：`decision_tickets` 已是引擎的正式表
+        （帶 `REFERENCES maps(id)` 的外鍵）→ **不再自己建同名表**
+        （`CREATE TABLE IF NOT EXISTS` 不會覆蓋引擎的表，只會讓這裡的
+        無外鍵版本與引擎版本不一致）。改成：**先種一張地圖**，再插票。
+        票的 `map_id` 要指得到真的地圖列，外鍵才過。
+
+        **2026-12-31 第二期 5.1a 起**：`checks.input_ticket_id` 已是引擎的正式欄位
+        （`store.MIGRATIONS` 會補上）→ **這裡不用再自己 ALTER**。
+        """
         with store.tx(self.conn):
             self.conn.execute(
-                "CREATE TABLE IF NOT EXISTS decision_tickets("
-                "id TEXT PRIMARY KEY, map_id TEXT NOT NULL, type TEXT NOT NULL,"
-                " title TEXT NOT NULL, question TEXT NOT NULL,"
-                " status TEXT NOT NULL DEFAULT 'open', answer TEXT,"
-                " assets TEXT NOT NULL DEFAULT '[]', claimed_by TEXT,"
-                " human_evidence TEXT, created_at TEXT NOT NULL,"
-                " updated_at TEXT NOT NULL, resolved_at TEXT)")
-            self.conn.execute(
-                "ALTER TABLE checks ADD COLUMN input_ticket_id TEXT")
+                "INSERT OR IGNORE INTO maps(id, destination, created_at, updated_at)"
+                " VALUES ('MAP-001', '待人測資料來源', ?, ?)",
+                (store.now(), store.now()))
 
     def add_input_ticket(self, ticket_id="DT-001", status="open",
                           created_at="2026-01-01T00:00:00"):

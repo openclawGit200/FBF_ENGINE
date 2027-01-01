@@ -371,6 +371,62 @@ TOOLS: List[Dict[str, Any]] = [
         }, ["task_id", "expected_version", "answers", "session_uuid"]),
     },
     {
+        "name": "fbflow_rule_review_complete",
+        "title": "交規則審查的結果（逐筆候選判定）",
+        "description": (
+            "**規則審查**（2027-01-01 完整規劃 8.2a）：候選規則**逐筆**判定——"
+            "升級成守衛（機械可判）、判成技能（判斷題）、還是判否決（附理由）。\n"
+            "**漏一筆就退件**（`rule.unjudged`）；長期沒投遞的經驗也要逐筆判"
+            "保留或退場。\n"
+            "**強度階梯**（由強到弱）：architecture 架構 → type_lint 型別或靜態檢查 →"
+            " test 測試 → doc 文件一行。選了較弱的一級，`weaker_reasons` 要**逐級**"
+            "寫明更上面每一級為什麼做不到。\n"
+            "判 `guard` 要達門檻（出現 ≥3 次且跨 ≥2 張工單，或人裁示過）；"
+            "判 `skill` 只能是 `doc`；`type_lint` 的 `error_message_fix` 要寫明修法"
+            "（改用／改成／不要用）。\n"
+            "**新候選若與既有守衛或經驗提醒矛盾，要在 `conflicts` 裡明示衝突點"
+            "並請人裁決，不准靜默並存。**"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "expected_version", "judgments", "session_uuid"},
+        "required": ["task_id", "expected_version", "judgments", "session_uuid"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "expected_version": _INT,
+            "judgments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "candidate_id": {"type": "integer",
+                                         "description": "候選規則編號"},
+                        "verdict": {"type": "string",
+                                    "enum": ["guard", "skill", "reject"]},
+                        "strength_level": {"type": "string",
+                                            "enum": ["architecture", "type_lint",
+                                                     "test", "doc"]},
+                        "weaker_reasons": {
+                            "type": "object",
+                            "description": "選了較弱的一級時，逐級寫明更強級別"
+                                           "為什麼做不到（鍵是級別名）"},
+                        "error_message_fix": _STR,
+                        "reject_reason": _STR,
+                        "counterexample": _STR,
+                        "confidence": {"type": "number"},
+                        "category": {"type": "string"},
+                        "conflicts": {"type": "array",
+                                      "description": "與既有守衛或經驗提醒的矛盾點"
+                                                     "（要請人裁決）"},
+                        "note_id": {"type": "integer",
+                                    "description": "長期沒投遞的經驗編號"
+                                                   "（verdict 填 keep／retire）"},
+                    },
+                },
+                "description": "逐筆候選的判定清單；漏判任一筆就退件。",
+            },
+            "session_uuid": _STR,
+        }, ["task_id", "expected_version", "judgments", "session_uuid"]),
+    },
+    {
         "name": "fbflow_requirement_draft",
         "title": "儲存需求草稿",
         "description": "儲存或更新待人確認的需求草稿。更新須提供正本版本。"
@@ -454,12 +510,35 @@ TOOLS: List[Dict[str, Any]] = [
                         "**品味與設計決策**（附上考慮過的其他選項）交給使用者。"
                         "交完這一棒結束，**下一段（拆單）才會被派**。"
                         "notes 放給使用者看的那份清單原文"
-                        "（真的沒有，也要明講「沒有」）。"),
+                        "（真的沒有，也要明講「沒有」）。"
+                        "**design_decisions**（2026-12-31 完整規劃 10.9.9）："
+                        "每項決策逐項填三個判準——"
+                        "state_owner（狀態歸誰管）、one_way（是不是單向門）、"
+                        "caller_knowledge（呼叫者要知道什麼）；缺一項交不進去。"),
         "for_roles": ["PLANNER"],
-        "allowed": {"task_id", "notes"},
+        "allowed": {"task_id", "notes", "design_decisions"},
         "required": ["task_id", "notes"],
-        "inputSchema": _schema({"task_id": _STR, "notes": _STR},
-                                ["task_id", "notes"]),
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "notes": _STR,
+            "design_decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": True,
+                    "required": ["title", "state_owner", "one_way",
+                                 "caller_knowledge"],
+                    "properties": {
+                        "title": _STR,
+                        "state_owner": _STR,
+                        "one_way": {"type": "boolean"},
+                        "caller_knowledge": _STR,
+                    },
+                },
+                "description": ("設計決策清單（可以空陣列——真的沒有設計決策時，"
+                                "notes 要明講「沒有」）。"),
+            },
+        }, ["task_id", "notes"]),
     },
     {
         "name": "fbflow_report_capacity",
@@ -495,7 +574,8 @@ TOOLS: List[Dict[str, Any]] = [
         "for_roles": ["PLANNER"],
         "allowed": {"title", "requirement_id", "content", "expected_outputs",
                     "milestone_id", "skill", "depends_on", "contract_on",
-                    "validation_layers", "layer_ownership", "work_kind"},
+                    "validation_layers", "layer_ownership", "work_kind",
+                    "shared_files", "reused_tool_ids"},
         "required": ["title", "requirement_id", "content"],
         "inputSchema": _schema({
             "title": _STR,
@@ -535,6 +615,23 @@ TOOLS: List[Dict[str, Any]] = [
                           "description": "工單種類：feature（新功能）／"
                                          "bugfix（修錯誤）／refactor（重構）。"
                                          "**修錯誤的單結案前必須先清除錯誤示例**。"},
+            "shared_files": {
+                "type": "array", "items": {"type": "string"},
+                "description": ("**這張單會寫、且可能與別人重疊的檔案**"
+                                "（2026-12-31 完整規劃 10.9.5）——"
+                                "切單先把檔案範圍分開，能不重疊就不要重疊；"
+                                "分不開的檔案在這裡宣告，"
+                                "引擎會讓寫同一檔案的**施工棒串行**。"
+                                "**不要漏報來換平行**（漏報＝兩名施工者同時寫同一檔案）。"),
+            },
+            "reused_tool_ids": {
+                "type": "array", "items": {"type": "integer"},
+                "description": ("**這張單復用了哪些已登記的工具**"
+                                "（2027-01-01 完整規劃 8.8b）——"
+                                "填登記表裡的**工具編號**（不是名稱）。"
+                                "結案時引擎對這些工具的使用次數加一。"
+                                "**引用不存在的編號會被退件**（`tool.unknown`）。"),
+            },
         }, ["title", "requirement_id", "content", "validation_layers"]),
     },
     {
@@ -592,6 +689,60 @@ TOOLS: List[Dict[str, Any]] = [
             "contract_dependents_ack": _ARR,
             "layer_reassign": _OBJ,
         }, ["work_id", "replacement_work_ids", "reason", "session_uuid"]),
+    },
+    {
+        "name": "fbflow_glossary_revise",
+        "title": "修訂詞彙表裡某個術語的定義",
+        "description": (
+            "**詞彙表裡的定義要改**（跟人確認過之後）→ 用這個工具改。\n"
+            "舊的那一列會**標成退場**（歷史留著）、**新增一列新的**（生效中），"
+            "並在 journal 記一筆 `glossary.revise`（含舊定義、新定義、原因）。\n"
+            "`aliases` 可以省略——省略就**沿用舊的別名**。\n"
+            "**只有規劃者能呼叫**——詞彙是規劃層的判斷，不是施工層的。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"term", "definition", "reason", "aliases"},
+        "required": ["term", "definition", "reason"],
+        "inputSchema": _schema({
+            "term": _STR,
+            "definition": _STR,
+            "reason": _STR,
+            "aliases": {"type": "array", "items": {"type": "string"},
+                        "description": "別名（省略＝沿用舊的）"},
+        }, ["term", "definition", "reason"]),
+    },
+    {
+        "name": "fbflow_decision_record",
+        "title": "寫一筆給人看的決策紀錄",
+        "description": (
+            "**決定了什麼、為什麼、放棄了什麼、改主意的成本**——寫成決策紀錄，"
+            "留在正本裡（`decision_records` 表）。\n"
+            "**三條件守衛**（不成立就退件，別硬寫）：\n"
+            "1. `alternatives` 至少一筆非空字串（真的是取捨、有被否決的方案）；\n"
+            "2. `cost_to_reverse` 必填（之後改主意要付什麼代價）；\n"
+            "3. `reason` 必填（沒寫下來後人會疑惑為什麼這樣做）。\n"
+            "**取代舊決策**：帶 `supersedes_id` → 舊的那筆標成已取代、"
+            "指向這一筆。"),
+        "for_roles": None,
+        "allowed": {"title", "decision", "alternatives", "reason",
+                    "cost_to_reverse", "requirement_id", "work_id",
+                    "project_code", "supersedes_id"},
+        # **只有 `title`／`decision` 進必填**：`alternatives`／`reason`／
+        # `cost_to_reverse` 缺了要**走守衛**（回缺口代碼 `decision.*`），
+        # 不是被輸入檢查擋掉（那樣角色只會看到「缺欄位」，不知道缺的是哪一條）。
+        "required": ["title", "decision"],
+        "inputSchema": _schema({
+            "title": _STR,
+            "decision": _STR,
+            "alternatives": {"type": "array", "items": {"type": "string"},
+                            "description": "被否決的方案（至少一筆非空字串）"},
+            "reason": _STR,
+            "cost_to_reverse": _STR,
+            "requirement_id": _STR,
+            "work_id": _STR,
+            "project_code": _STR,
+            "supersedes_id": {"type": "integer",
+                              "description": "要取代的決策紀錄編號"},
+        }, ["title", "decision"]),
     },
     {
         "name": "fbflow_error_cleanup_report",
@@ -876,6 +1027,407 @@ TOOLS: List[Dict[str, Any]] = [
                 "type": "string",
                 "description": "註冊時發給你的專屬 UUID（只有你知道）"},
         }, ["reviewer_model", "reason", "outcome", "session_uuid"]),
+    },
+    {
+        "name": "fbflow_ticket_create",
+        "title": "開一張決策票",
+        "description": (
+            "**走完這張地圖之前，有什麼還不知道？**→ 開一張決策票。\n"
+            "票是輕量的：開票、領票、解決或關閉（**不塞進工單的十狀態**）。\n"
+            "`type` 只能是：\n"
+            "- `research` 查資料（**查完要有訪談票被它擋著**，不然是白查）；\n"
+            "- `prototype` 原型（**要人參與**）；\n"
+            "- `grilling` 訪談（**要人參與**）；\n"
+            "- `task` 手工準備（要人給資料：資料、路徑、權限）。\n"
+            "`blocked_by` 是**擋著這張票的票**（可以多張）——"
+            "沒有被擋、又在等別人的票，就是**前線票**。"),
+        "for_roles": None,
+        "allowed": {"map_id", "type", "title", "question", "assets", "blocked_by"},
+        "required": ["map_id", "type", "title", "question"],
+        "inputSchema": _schema({
+            "map_id": _STR,
+            "type": {"type": "string",
+                     "enum": list(engine.TICKET_TYPES),
+                     "description": "查資料／原型／訪談／手工準備"},
+            "title": _STR,
+            "question": _STR,
+            "assets": {"type": "array", "items": {"type": "string"},
+                       "description": "附件路徑或連結（只放連結，不放內文）"},
+            "blocked_by": {"type": "array", "items": {"type": "string"},
+                           "description": "擋著這張票的票編號（可以多張）"},
+        }, ["map_id", "type", "title", "question"]),
+    },
+    {
+        "name": "fbflow_input_ticket_create",
+        "title": "開一張手工準備票（要人給資料）",
+        "description": (
+            "**這條驗收條款要人給資料** → 開一張手工準備票，"
+            "把票編號填進條款的 `input_ticket_id`。\n"
+            "**一張票可以給多條條款用**（一次投放解多條）。\n"
+            "票掛在**需求的地圖**下：需求還沒掛地圖 → **引擎自動建一張**"
+            "（目的地用需求標題、狀態 walking），不會因為沒地圖就開不了票。\n"
+            "`input_path` 選填：填了（**專案根內的相對路徑**）→ "
+            "資料放進來、引擎偵測到就自動解決這張票；"
+            "含 `..` 或絕對路徑 → 退件 `ticket.input_path_invalid`。"),
+        "for_roles": None,
+        "allowed": {"requirement_id", "title", "question", "input_path"},
+        "required": ["requirement_id", "title", "question"],
+        "inputSchema": _schema({
+            "requirement_id": _STR,
+            "title": _STR,
+            "question": _STR,
+            "input_path": {"type": "string",
+                           "description": "資料要放的相對路徑（專案根內；選填）"},
+        }, ["requirement_id", "title", "question"]),
+    },
+    {
+        "name": "fbflow_reverify_complete",
+        "title": "交補驗結果",
+        "description": (
+            "**手工準備票的資料到了 → 把那些條款重跑一次** → 交補驗結果。\n"
+            "`results` 每筆：`{\"id\": \"條款編號\", \"status\": \"PASS／FAIL／PARTIAL／"
+            "NOT_RUN\", \"reason\": \"為什麼\", \"evidence\": {\"path\": \"相對路徑\", "
+            "\"size\": 12, \"sha256\": \"...\"}}`。\n"
+            "結果寫回原工單的驗收紀錄（**新一輪**）。\n"
+            "**不合格不會重開已結案的工單**——引擎會開問題單，由規劃者裁決。"),
+        "for_roles": ["THINKER"],
+        "allowed": {"task_id", "results"},
+        "required": ["task_id", "results"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "results": _ARR,
+        }, ["task_id", "results"]),
+    },
+    {
+        "name": "fbflow_ticket_claim",
+        "title": "領一張決策票",
+        "description": (
+            "**我要處理這張票** → 領票。\n"
+            "**只有 `status='open'` 且前置票全部 `resolved` 的票能領**"
+            "（前置票沒解決 → 退件 `ticket.already_claimed`）。"),
+        "for_roles": None,
+        "allowed": {"ticket_id"},
+        "required": ["ticket_id"],
+        "inputSchema": _schema({
+            "ticket_id": _STR,
+        }, ["ticket_id"]),
+    },
+    {
+        "name": "fbflow_ticket_resolve",
+        "title": "解決一張決策票",
+        "description": (
+            "**這張票的問題有答案了** → 解決它。\n"
+            "**三條硬守衛**（不過就退件，別硬寫）：\n"
+            "1. `answer` 必填——**所有型別**都要記下事實"
+            "（資料放哪個路徑、幾列、權限開通了沒…）；\n"
+            "2. `grilling`／`prototype` 票**必須附人的證據**"
+            "（`human_evidence`：人的原話或確認紀錄）——**代理不准代答**；\n"
+            "3. `research` 票**必須有訪談票被它擋著**。\n"
+            "**一棒一票**：同一個派工棒次最多解一張票（查資料票例外，可並行）。"),
+        "for_roles": None,
+        "allowed": {"ticket_id", "answer", "human_evidence", "task_id"},
+        "required": ["ticket_id", "answer"],
+        "inputSchema": _schema({
+            "ticket_id": _STR,
+            "answer": _STR,
+            "human_evidence": _STR,
+            "task_id": _STR,
+        }, ["ticket_id", "answer"]),
+    },
+    {
+        "name": "fbflow_ticket_close_oos",
+        "title": "把一張決策票超界關閉",
+        "description": (
+            "**這張票超出這趟地圖要走的路** → 超界關閉。\n"
+            "**必須附理由**（理由會寫進票的 `answer`，也會寫成地圖上的「確定不做」）。\n"
+            "**超界關閉的票不進已定決策清單**。"),
+        "for_roles": None,
+        "allowed": {"ticket_id", "reason"},
+        "required": ["ticket_id", "reason"],
+        "inputSchema": _schema({
+            "ticket_id": _STR,
+            "reason": _STR,
+        }, ["ticket_id", "reason"]),
+    },
+    {
+        "name": "fbflow_chart_map_complete",
+        "title": "交畫地圖結果",
+        "description": (
+            "**地圖畫好了** → 交件（畫地圖棒）。\n"
+            "交件內容：`destination`、`notes`、`fog`（每筆一句話描述）、"
+            "`tickets`（每筆含 type／title／question／blocked_by）、"
+            "`out_of_scope`（每筆含描述與理由）。\n"
+            "**四條硬守衛**（不過就退件，別硬寫）：\n"
+            "1. **畫圖棒不准解決票**——票不准帶 `answer` 或 `status=\"resolved\"`；\n"
+            "2. **無迷霧不建地圖**——`fog` 空且票不超過 3 張 → 請改走直接拆單；\n"
+            "3. `blocked_by` 只能指向同一份交件裡的票，不能成環；\n"
+            "4. 迷霧描述**同時含問號與選項字樣** → 太鋒利，請開成決策票。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "chart"},
+        "required": ["task_id", "chart"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "chart": _OBJ,
+        }, ["task_id", "chart"]),
+    },
+    {
+        "name": "fbflow_rechart_complete",
+        "title": "交畢業迷霧結果",
+        "description": (
+            "**迷霧交代完了** → 交件（畢業迷霧棒）。\n"
+            "三個陣列：`graduate`（迷霧編號＋新票定義）、`out_of_scope`"
+            "（迷霧編號＋理由）、`still_fog`（迷霧編號＋一句為什麼還講不鋒利）。\n"
+            "**三個陣列合起來必須涵蓋全部還在迷霧中的項目**——漏一筆就退件。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "graduate", "out_of_scope", "still_fog"},
+        "required": ["task_id"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "graduate": _ARR,
+            "out_of_scope": _ARR,
+            "still_fog": _ARR,
+        }, ["task_id"]),
+    },
+    {
+        "name": "fbflow_map_abandon",
+        "title": "放棄這張地圖",
+        "description": (
+            "**這張地圖走不下去，人決定放棄** → 放棄。\n"
+            "**只有人透過規劃者轉達才能放棄**；`reason` 必填（理由會寫進 journal）。\n"
+            "放棄後：地圖標 `abandoned`、需求的地圖關聯清空、**拆單閘門解除**。\n"
+            "**已解決的票與決策紀錄保留，不刪除。**"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"map_id", "reason"},
+        "required": ["map_id", "reason"],
+        "inputSchema": _schema({
+            "map_id": _STR,
+            "reason": _STR,
+        }, ["map_id", "reason"]),
+    },
+    {
+        "name": "fbflow_replan_complete",
+        "title": "交重規劃結果",
+        "description": (
+            "**看過剛結案的內容，要重排工單** → 交件（重規劃棒）。\n"
+            "`actions` 每筆三選一：\n"
+            "1. `{\"kind\": \"create\", ...}`：新增工單"
+            "（欄位同 fbflow_work_create）；\n"
+            "2. `{\"kind\": \"supersede\", \"work_id\", \"replacement_work_ids\", "
+            "\"reason\"}`：取代；\n"
+            "3. `{\"kind\": \"cancel\", \"work_id\", \"reason\"}`：取消"
+            "（這張單不需要了，取代者留空）。\n"
+            "**可以交空陣列**（看過了、不調整）——但**一定要附 `reason`**"
+            "說明為什麼不調整，否則退件 `replan.no_reason`。\n"
+            "**任一筆動作失敗 → 整批退回**（不會部分套用），"
+            "退件會指名第幾筆、哪個缺口代碼。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "actions", "reason"},
+        "required": ["task_id"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "actions": _ARR,
+            "reason": _STR,
+        }, ["task_id"]),
+    },
+    {
+        "name": "fbflow_feature_map_scan_complete",
+        "title": "交功能地圖掃描結果",
+        "description": (
+            "**第一波掃描交件**（功能地圖維護，規格 §10.4b）。\n"
+            "掃描棒**唯讀**：只查漂移——不准改地圖、不准改產品、"
+            "不准為了掃描而寫入產品資料。\n"
+            "`drift` 三值：`none`（路徑／操作／結果狀態與地圖相符）、"
+            "`changed`（還走得到，但已與地圖不同）、"
+            "`broken`（走不到或操作失敗）。\n"
+            "`drift` 不是 `none` 時 `detail` 必填："
+            "寫明實際看到的事實、哪一步與地圖不符。\n"
+            "需要寫入才能確認的 → 交 `drift='broken'`，"
+            "`detail` 寫「需寫入確認，留給維護棒」。"),
+        "for_roles": ["THINKER"],
+        "allowed": {"task_id", "feature_map_id", "drift", "detail"},
+        "required": ["task_id", "drift"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "feature_map_id": _INT,
+            "drift": _STR,
+            "detail": _STR,
+        }, ["task_id", "drift"]),
+    },
+    {
+        "name": "fbflow_feature_map_complete",
+        "title": "交功能地圖維護結果",
+        "description": (
+            "**第二波維護交件**（功能地圖維護，規格 §10.4b）。\n"
+            "`outcome` 三選一：`clean`（全部列實走通過且地圖無需修改，"
+            "`changed_files` 必須是空陣列）、`modified`（地圖有更新，"
+            "**一次維護至多一支變更**）、`blocked`（有列走不通且原因在產品本身）。\n"
+            "`rows` 每筆 11 欄：feature_map_id、status、feature、sub_features、"
+            "reach_path、operation、observable_end_state、side_effects、proof、"
+            "prerequisite、attempted_paths。\n"
+            "標 `verified` 的列**證明五件缺一不可**（缺任何一件就退件）。\n"
+            "**整批驗證**：任一列不過守衛 → 整批退回（不會部分落表）。\n"
+            "**維護棒不准改產品程式**——改到地圖範圍外的檔案會整批被退。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"task_id", "outcome", "rows", "changed_files", "summary"},
+        "required": ["task_id"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "outcome": _STR,
+            "rows": _ARR,
+            "changed_files": _ARR,
+            "summary": _STR,
+        }, ["task_id"]),
+    },
+    {
+        "name": "fbflow_feature_map_skip",
+        "title": "宣告跳過本輪功能地圖維護",
+        "description": (
+            "**跳過本輪功能地圖維護**（功能地圖維護，規格 §10.4c 的人的出口）。\n"
+            "掃描棒／維護棒**退件滿 3 次就停派**——引擎不再重派，要人裁決；"
+            "這一支就是那個出口。\n"
+            "`reason` **必填**：理由會寫進 `journal`（查得到為什麼跳過）。\n"
+            "宣告跳過 → 進行中的掃描棒／維護棒收掉、"
+            "`feature_map_last_maintenance_at` 照常更新（不會天天重派）。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"reason"},
+        "required": ["reason"],
+        "inputSchema": _schema({
+            "reason": _STR,
+        }, ["reason"]),
+    },
+    # ------------------------------------------------------------ 競賽（10.7）
+    {
+        "name": "fbflow_arena_open",
+        "title": "開一場設計競賽",
+        "description": (
+            "**開一場設計競賽**（2026-12-31 完整規劃 §10.7）——"
+            "需求層級的重大選型才走競賽（三名候選各自提案 → "
+            "一名不同模型的評判者依事先定死的標準評分 → 合成結論）。\n"
+            "**只有 PLANNER 能呼叫**；一般工單照既有解法設計棒走，不要開競賽。\n"
+            "`trigger_reason` 形狀寫死（四個鍵全要）："
+            "`top_level_dirs`（受影響的頂層目錄名，去重後至少 2 個＝跨模組）、"
+            "`irreversible_kind`（空字串，或 data_structure／external_interface／"
+            "deletion_path）、`affected_paths`（受影響路徑）、"
+            "`detail`（一句話講清為什麼這次值得競賽）。\n"
+            "**兩條觸發判準都不成立 → 退回 `arena.trigger_not_met`**"
+            "（照一般解法設計棒走）。\n"
+            "`scoring_criteria` 形狀寫死：**3 至 5 筆**，每筆 `{name, weight, "
+            "description}`，**權重加總必須等於 100**；開場時定死，之後不准改。"
+            "不合格 → 退回 `arena.criteria_invalid`。\n"
+            "**候選與評判用哪個模型不由你指定**——引擎從設定表讀；"
+            "參數裡帶模型名稱一律忽略並在 journal 留痕。"),
+        "for_roles": ["PLANNER"],
+        "allowed": {"requirement_id", "trigger_reason", "scoring_criteria",
+                    "model"},
+        "required": ["requirement_id", "trigger_reason", "scoring_criteria"],
+        "inputSchema": _schema({
+            "requirement_id": _STR,
+            "trigger_reason": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "top_level_dirs": {"type": "array", "items": {"type": "string"},
+                                       "description": "受影響的頂層目錄名（不含斜線）"},
+                    "irreversible_kind": {"type": "string",
+                                          "enum": ["", "data_structure",
+                                                   "external_interface",
+                                                   "deletion_path"]},
+                    "affected_paths": {"type": "array", "items": {"type": "string"}},
+                    "detail": {"type": "string",
+                               "description": "一句話講清為什麼這次選型值得競賽"},
+                },
+                "required": ["top_level_dirs", "irreversible_kind",
+                             "affected_paths", "detail"],
+            },
+            "scoring_criteria": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "name": {"type": "string"},
+                        "weight": {"type": "integer"},
+                        "description": {"type": "string"},
+                    },
+                    "required": ["name", "weight", "description"],
+                },
+                "description": "3 至 5 筆評分標準；權重加總必須等於 100",
+            },
+            "model": {"type": "string",
+                      "description": "（不填）模型由引擎從設定表讀，這裡帶了會被忽略"},
+        }, ["requirement_id", "trigger_reason", "scoring_criteria"]),
+    },
+    {
+        "name": "fbflow_arena_candidate_complete",
+        "title": "交出競賽候選方案",
+        "description": (
+            "**交出你這一份候選方案**（2026-12-31 完整規劃 §10.7d）。\n"
+            "`candidate` 六個欄位全要：`version`（方案版本號）、"
+            "`method`（用什麼方法得出：查了什麼、試了什麼）、`summary`（一句話方案）、"
+            "`design`（方案全文）、`tradeoffs`（這個取向犧牲了什麼）、"
+            "`risks`（最可能在哪裡出事）。\n"
+            "**缺 `version` 或 `method` → 整份丟棄**（不退件重寫：引擎不猜），"
+            "這一棒維持開著等你重交。\n"
+            "**你自填的 `model` 一律忽略**——落表的是引擎派工紀錄的模型"
+            "（引擎會在 journal 留痕）。\n"
+            "**你的提示詞裡沒有評分標準，也不要去猜標準**——照你的取向提方案。"),
+        "for_roles": ["PLANNER", "THINKER", "WORKER"],
+        "allowed": {"task_id", "candidate"},
+        "required": ["task_id", "candidate"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "candidate": {
+                "type": "object",
+                "additionalProperties": True,
+                "properties": {
+                    "version": {"type": "string"},
+                    "method": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "design": {"type": "string"},
+                    "tradeoffs": {"type": "string"},
+                    "risks": {"type": "string"},
+                },
+                "required": ["version", "method", "summary", "design",
+                             "tradeoffs", "risks"],
+            },
+        }, ["task_id", "candidate"]),
+    },
+    {
+        "name": "fbflow_arena_judge_complete",
+        "title": "交出競賽評判結論",
+        "description": (
+            "**交出你這一份評判結論**（2026-12-31 完整規劃 §10.7e）。\n"
+            "七個參數全要：`version`（結論版本號）、`method`（用什麼方法評的）、"
+            "`scores`（`{\"0\": 分數, \"1\": 分數, \"2\": 分數}`，"
+            "三個鍵都要有、每個是 0–100 的整數）、"
+            "`requirement_unclear`（需求本身不清楚就填 true）、"
+            "`grafted_items`（**1 至 2 筆**，每筆 `{from_candidate, item, reason}`，"
+            "`from_candidate` 是候選序號 0–2）、"
+            "`synthesis`（合成結論全文）。\n"
+            "**缺 `version` 或 `method` → 整份丟棄**（這一棒維持開著等你重交）。\n"
+            "嫁接項空陣列或超過 2 筆 → 退回 `arena.graft_missing`；"
+            "分數缺鍵或超出 0–100 → 退回 `arena.score_invalid`。\n"
+            "**分數差距大或需求不清楚就誠實寫出來**——引擎自己算分歧，"
+            "不准為了避開分歧把分數湊近。"),
+        "for_roles": ["PLANNER", "THINKER", "WORKER"],
+        "allowed": {"task_id", "version", "method", "scores",
+                    "requirement_unclear", "grafted_items", "synthesis"},
+        "required": ["task_id", "version", "method", "scores",
+                     "requirement_unclear", "grafted_items", "synthesis"],
+        "inputSchema": _schema({
+            "task_id": _STR,
+            "version": _STR,
+            "method": _STR,
+            "scores": {"type": "object",
+                       "additionalProperties": {"type": "integer"},
+                       "description": "候選序號字串 → 百分制總分"},
+            "requirement_unclear": {"type": "boolean"},
+            "grafted_items": {"type": "array",
+                              "items": {"type": "object",
+                                        "additionalProperties": True}},
+            "synthesis": _STR,
+        }, ["task_id", "version", "method", "scores",
+            "requirement_unclear", "grafted_items", "synthesis"]),
     },
 ]
 
@@ -1481,8 +2033,13 @@ class MCPServer:
                 "handoff_to_state": handoff["to_state"] if handoff else "",
                 # **先前同類工作的經驗（WI）**——拆成多張工單時，
                 # 前面那張踩過的坑要帶到後面那幾張。
-                "instructions": [] if is_thinker else workflow.instructions_for(conn, work,
-                                                         limit=workflow.WI_MAX_IN_PROMPT),
+                #
+                # **分流由 `workflow.instructions_for` 一處判定**（8.5b）：
+                # 格式類全部角色都投遞（含思考者）；判斷類維持現行範圍。
+                "instructions": workflow.instructions_for(
+                    conn, work, limit=workflow.WI_MAX_IN_PROMPT,
+                    role=self._role_of(coordinator, session_id),
+                    state=str(work.get("state") or "")),
             })
         if kind == "issue":
             issue = workflow.load_issue(conn, target_id)
@@ -1668,6 +2225,23 @@ class MCPServer:
 
     # -- 建立 ---------------------------------------------------------
 
+    def _tool_rule_review_complete(self, coordinator: Any, session_id: str,
+                                   args: Dict[str, Any]) -> Dict[str, Any]:
+        """**交規則審查的結果**（8.2a）——逐筆候選的判定。"""
+        conn = coordinator.conn
+        if not prompts.check_uuid(conn, session_id, str(args.get("session_uuid") or "")):
+            return fail(CODE_SESSION_UNVERIFIED, SESSION_UNVERIFIED_MESSAGE)
+        judgments = args.get("judgments")
+        if not isinstance(judgments, list):
+            return fail(CODE_CONTENT_MISSING, "judgments 必須是逐筆判定的清單")
+        result = coordinator.apply_rule_review(
+            str(args["task_id"]), int(args["expected_version"]), session_id, judgments)
+        if not result.get("ok"):
+            return fail(result.get("code", CODE_CONTENT_MISSING),
+                        result.get("message", ""),
+                        details=result.get("details", {}))
+        return ok(result.get("data", {}))
+
     def _tool_requirement_draft(self, coordinator: Any, session_id: str,
                                 args: Dict[str, Any]) -> Dict[str, Any]:
         text, criterion = args["text"].strip(), args["criterion"].strip()
@@ -1744,12 +2318,58 @@ class MCPServer:
 
         交完 → 那一棒結束 → 下一段（拆單）才會被派。
         """
+        decisions = args.get("design_decisions")
+        if decisions is not None and not isinstance(decisions, list):
+            return fail(CODE_CONTENT_MISSING,
+                        "design_decisions 必須是陣列（每筆 {title, state_owner, "
+                        "one_way, caller_knowledge}）")
         try:
             coordinator.complete_design_notes(
-                args["task_id"], session_id, str(args.get("notes") or ""))
+                args["task_id"], session_id, str(args.get("notes") or ""),
+                design_decisions=decisions)
         except ValueError as exc:
-            return fail(CODE_WORK_REJECTED, str(exc))
+            return fail(_gap_code_of(str(exc)), str(exc))
         return ok({"task_id": args["task_id"]})
+
+    # -- 競賽（10.7）-----------------------------------------------------
+
+    def _tool_arena_open(self, coordinator: Any, session_id: str,
+                         args: Dict[str, Any]) -> Dict[str, Any]:
+        """**開一場設計競賽**（2026-12-31 完整規劃 10.7b）。
+
+        失敗一律帶**缺口代碼**（`<缺口代碼>：<說明>`）→ 呼叫端看得懂要改哪裡。
+        """
+        try:
+            result = coordinator.open_design_arena(
+                str(args["requirement_id"]), args.get("trigger_reason"),
+                args.get("scoring_criteria"), session_id=session_id,
+                ignored_model=str(args.get("model") or ""))
+        except ValueError as exc:
+            return fail(_gap_code_of(str(exc)), str(exc))
+        return ok(result)
+
+    def _tool_arena_candidate_complete(self, coordinator: Any, session_id: str,
+                                       args: Dict[str, Any]) -> Dict[str, Any]:
+        """**競賽候選交件**（10.7d）。"""
+        try:
+            result = coordinator.complete_arena_candidate(
+                str(args["task_id"]), session_id, args.get("candidate"))
+        except ValueError as exc:
+            return fail(_gap_code_of(str(exc)), str(exc))
+        return ok(result)
+
+    def _tool_arena_judge_complete(self, coordinator: Any, session_id: str,
+                                   args: Dict[str, Any]) -> Dict[str, Any]:
+        """**競賽評判交件**（10.7e）。"""
+        try:
+            result = coordinator.complete_arena_judge(
+                str(args["task_id"]), session_id,
+                str(args.get("version") or ""), str(args.get("method") or ""),
+                args.get("scores"), args.get("requirement_unclear"),
+                args.get("grafted_items"), str(args.get("synthesis") or ""))
+        except ValueError as exc:
+            return fail(_gap_code_of(str(exc)), str(exc))
+        return ok(result)
 
     def _tool_report_capacity(self, coordinator: Any, session_id: str,
                               args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1776,6 +2396,12 @@ class MCPServer:
             ownership = args.get("layer_ownership")
             if ownership is not None and not isinstance(ownership, dict):
                 raise ValueError("layer_ownership 必須是「層 → 工單 ID」的物件")
+            shared = args.get("shared_files")
+            if shared is not None and not isinstance(shared, list):
+                raise ValueError("shared_files 必須是檔案路徑的陣列")
+            reused = args.get("reused_tool_ids")
+            if reused is not None and not isinstance(reused, list):
+                raise ValueError("reused_tool_ids 必須是工具編號的陣列")
             work_id = coordinator.create_work(
                 str(args["title"]), str(args["requirement_id"]), str(args["content"]),
                 list(args.get("expected_outputs") or []),
@@ -1784,7 +2410,9 @@ class MCPServer:
                 contract_on=contracts,
                 validation_layers=args.get("validation_layers"),
                 layer_ownership=ownership,
-                work_kind=str(args.get("work_kind") or ""))
+                work_kind=str(args.get("work_kind") or ""),
+                shared_files=[str(item) for item in (shared or [])],
+                reused_tool_ids=reused)
         except (ValueError, TypeError) as exc:
             # 需求未確認、里程碑必須指定這類**可判定**的拒絕 → 回穩定代碼，
             # 不要變成 INTERNAL（那是「程式壞了」，不是「你還不能做這件事」）。
@@ -1846,6 +2474,359 @@ class MCPServer:
         else:
             result["note"] = ("舊工單的內容與狀態沒有被改動，只被標記為已取代並停止派工。"
                               "接下來把新工單走完即可。")
+        return ok(result)
+
+    def _tool_glossary_revise(self, coordinator: Any, session_id: str,
+                              args: Dict[str, Any]) -> Dict[str, Any]:
+        """**修訂詞彙表裡某個術語的定義**（規格 §2.2c）。"""
+        aliases = args.get("aliases")
+        if aliases is not None and not isinstance(aliases, list):
+            return fail(CODE_CONTENT_MISSING,
+                        "aliases 必須是陣列（省略＝沿用舊的別名）")
+        try:
+            result = coordinator.revise_glossary_term(
+                str(args["term"]), str(args["definition"]), str(args["reason"]),
+                aliases=aliases, session_id=session_id)
+        except ValueError as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("舊的那一列已標成退場、新的那一列生效中；"
+                          "journal 留了一筆 `glossary.revise`。")
+        return ok(result)
+
+    def _tool_decision_record(self, coordinator: Any, session_id: str,
+                              args: Dict[str, Any]) -> Dict[str, Any]:
+        """**寫一筆給人看的決策紀錄**（規格 §2.3b）。
+
+        **三條件守衛**：缺被否決方案／缺成本／缺理由 → 退件，
+        缺口代碼原樣回給角色（`decision.*`）。
+        """
+        supersedes = args.get("supersedes_id")
+        try:
+            result = coordinator.record_decision_record(
+                title=str(args["title"]),
+                decision=str(args["decision"]),
+                alternatives=args.get("alternatives"),
+                reason=str(args["reason"]),
+                cost_to_reverse=str(args["cost_to_reverse"]),
+                requirement_id=str(args.get("requirement_id") or ""),
+                work_id=str(args.get("work_id") or ""),
+                project_code=str(args.get("project_code") or ""),
+                supersedes_id=supersedes,
+                session_id=session_id)
+        except workflow.GuardRejection as exc:
+            # **守衛退件**：缺口代碼原樣回傳（角色才知道要補哪一欄）。
+            return fail(exc.code, exc.message, **exc.details)
+        except (ValueError, TypeError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("這筆決策紀錄已落正本（`decision_records`）；"
+                          "取代舊決策時舊的那筆已標成已取代。")
+        return ok(result)
+
+    # -- 探路層：決策票（2026-12-31 完整規劃 3.3b）--------------------
+
+    def _seat_of(self, coordinator: Any, session_id: str) -> str:
+        """**這個 session 占的席位**（`角色/簡稱`）。
+
+        **席位不准自報**——從正本的 `roles` 表查出來才算數。
+        """
+        row = coordinator.conn.execute(
+            "SELECT role, short_name FROM roles WHERE session_id = ?",
+            (session_id,)).fetchone()
+        if row is None:
+            return ""
+        return "%s/%s" % (row["role"], row["short_name"])
+
+    def _ticket_missing(self, coordinator: Any, ticket_id: str) -> Optional[Dict[str, Any]]:
+        """找不到這張票 → 回 `NOT-FOUND`（不要讓它變成「內容不合格」）。"""
+        row = coordinator.conn.execute(
+            "SELECT id FROM decision_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if row is None:
+            return fail(CODE_NOT_FOUND, "找不到決策票 %s" % (ticket_id or "（空）"))
+        return None
+
+    def _tool_ticket_create(self, coordinator: Any, session_id: str,
+                            args: Dict[str, Any]) -> Dict[str, Any]:
+        """**開一張決策票**（規格 §3.3b）。"""
+        assets = args.get("assets")
+        if assets is not None and not isinstance(assets, list):
+            return fail(CODE_CONTENT_MISSING, "assets 必須是陣列（連結或路徑）")
+        blocked_by = args.get("blocked_by")
+        if blocked_by is not None and not isinstance(blocked_by, list):
+            return fail(CODE_CONTENT_MISSING, "blocked_by 必須是陣列（票編號）")
+        map_id = str(args["map_id"])
+        if coordinator.conn.execute(
+                "SELECT id FROM maps WHERE id = ?", (map_id,)).fetchone() is None:
+            return fail(CODE_NOT_FOUND, "找不到地圖 %s" % map_id)
+        try:
+            result = engine.create_ticket(
+                coordinator.conn, map_id, str(args["type"]),
+                str(args["title"]), str(args["question"]),
+                assets=assets, blocked_by=blocked_by, session_id=session_id)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("這張票已開出（`decision_tickets`）；"
+                          "它現在是**前線票**，等著被領。")
+        return ok(result)
+
+    def _tool_input_ticket_create(self, coordinator: Any, session_id: str,
+                                  args: Dict[str, Any]) -> Dict[str, Any]:
+        """**開一張手工準備票**（規格 §5.1a／§5.4a）。
+
+        票掛在**需求的地圖**下；需求沒掛地圖 → 引擎自動建一張。
+        """
+        try:
+            result = engine.create_ticket(
+                coordinator.conn, "", "task",
+                str(args["title"]), str(args["question"]),
+                session_id=session_id,
+                input_path=str(args.get("input_path") or ""),
+                requirement_id=str(args["requirement_id"]))
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("這張手工準備票已開出（`type='task'`）。"
+                          "把票編號填進驗收條款的 `input_ticket_id`——"
+                          "**一張票可以給多條條款用**。")
+        return ok(result)
+
+    def _tool_reverify_complete(self, coordinator: Any, session_id: str,
+                                args: Dict[str, Any]) -> Dict[str, Any]:
+        """**補驗交件**（規格 §5.4c）。"""
+        results = args.get("results")
+        if not isinstance(results, list):
+            return fail(CODE_CONTENT_MISSING, "results 必須是陣列")
+        try:
+            result = coordinator.complete_reverify(
+                str(args["task_id"]), session_id, {"results": results})
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("補驗結果已寫回驗收紀錄（新一輪）。"
+                          "不合格的條款**不會重開已結案的工單**——"
+                          "引擎已開問題單，由規劃者裁決。")
+        return ok(result)
+
+    def _tool_ticket_claim(self, coordinator: Any, session_id: str,
+                            args: Dict[str, Any]) -> Dict[str, Any]:
+        """**領一張決策票**（規格 §3.3b 守衛 6）。"""
+        ticket_id = str(args["ticket_id"])
+        problem = self._ticket_missing(coordinator, ticket_id)
+        if problem:
+            return problem
+        seat = self._seat_of(coordinator, session_id)
+        if not seat:
+            return fail(CODE_ROLE_DENIED,
+                        "這個 session 還沒有席位——先呼叫 `fbflow_register` 認領席位，"
+                        "才知道這張票是誰領的。")
+        try:
+            result = engine.claim_ticket(coordinator.conn, ticket_id, seat,
+                                         session_id=session_id)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        return ok(result)
+
+    def _tool_ticket_resolve(self, coordinator: Any, session_id: str,
+                             args: Dict[str, Any]) -> Dict[str, Any]:
+        """**解決一張決策票**（規格 §3.3b 守衛 1／2／3／5、§3.3c）。"""
+        ticket_id = str(args["ticket_id"])
+        problem = self._ticket_missing(coordinator, ticket_id)
+        if problem:
+            return problem
+        try:
+            result = engine.resolve_ticket(
+                coordinator.conn, ticket_id, str(args["answer"]),
+                human_evidence=str(args.get("human_evidence") or ""),
+                task_id=str(args.get("task_id") or ""), session_id=session_id)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("這張票已解決（`status='resolved'`）→ "
+                          "**已定決策清單**是查已解決的票即時生成的。")
+        return ok(result)
+
+    def _tool_ticket_close_oos(self, coordinator: Any, session_id: str,
+                                args: Dict[str, Any]) -> Dict[str, Any]:
+        """**把一張決策票超界關閉**（規格 §3.3b 守衛 4）。"""
+        ticket_id = str(args["ticket_id"])
+        problem = self._ticket_missing(coordinator, ticket_id)
+        if problem:
+            return problem
+        try:
+            result = engine.close_ticket_oos(
+                coordinator.conn, ticket_id, str(args["reason"]),
+                session_id=session_id)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("這張票已超界關閉（`status='closed_oos'`）；"
+                          "同一張地圖已多一筆「確定不做」——"
+                          "**超界關閉的票不進已定決策清單**。")
+        return ok(result)
+
+    def _tool_chart_map_complete(self, coordinator: Any, session_id: str,
+                                 args: Dict[str, Any]) -> Dict[str, Any]:
+        """**畫地圖交件**（規格 §3.5a）。
+
+        守衛不過 → 回缺口代碼與「要改哪一欄」（角色才改得對）。
+        """
+        chart = args.get("chart")
+        if not isinstance(chart, dict):
+            return fail(CODE_CONTENT_MISSING, "chart 必須是物件（地圖交件內容）")
+        try:
+            result = coordinator.complete_chart_map(
+                str(args["task_id"]), session_id, chart)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("地圖已開始行進（`status='walking'`）；"
+                          "迷霧與決策票已落表——**接下來是前線派工**。")
+        return ok(result)
+
+    def _tool_rechart_complete(self, coordinator: Any, session_id: str,
+                               args: Dict[str, Any]) -> Dict[str, Any]:
+        """**畢業迷霧交件**（規格 §3.5c）。"""
+        payload: Dict[str, Any] = {}
+        for key in ("graduate", "out_of_scope", "still_fog"):
+            value = args.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, list):
+                return fail(CODE_CONTENT_MISSING, "%s 必須是陣列" % key)
+            payload[key] = value
+        try:
+            result = coordinator.complete_rechart(
+                str(args["task_id"]), session_id, payload)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("迷霧的去向已記錄；**還在迷霧的話下一趟會再派一棒**"
+                          "（連續 2 次畢業不出來就停派、列入狀態警告）。")
+        return ok(result)
+
+    def _tool_map_abandon(self, coordinator: Any, session_id: str,
+                          args: Dict[str, Any]) -> Dict[str, Any]:
+        """**放棄地圖**（規格 §3.6b）：只有人透過規劃者轉達才能放棄。"""
+        map_id = str(args["map_id"])
+        if coordinator.conn.execute(
+                "SELECT id FROM maps WHERE id = ?", (map_id,)).fetchone() is None:
+            return fail(CODE_NOT_FOUND, "找不到地圖 %s" % map_id)
+        try:
+            result = engine.abandon_map(coordinator.conn, map_id,
+                                        str(args["reason"]), session_id=session_id)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("地圖已放棄（`status='abandoned'`）、需求的地圖關聯已清空"
+                          "→ **拆單閘門解除**；已解決的票與決策紀錄保留不刪。")
+        return ok(result)
+
+    def _tool_replan_complete(self, coordinator: Any, session_id: str,
+                              args: Dict[str, Any]) -> Dict[str, Any]:
+        """**重規劃交件**（規格 §4.2b）。
+
+        守衛不過 → 回缺口代碼與「要改哪一欄」（角色才改得對）。
+        """
+        actions = args.get("actions")
+        if actions is None:
+            actions = []
+        if not isinstance(actions, list):
+            return fail(CODE_CONTENT_MISSING, "actions 必須是陣列")
+        payload = {"actions": actions, "reason": str(args.get("reason") or "")}
+        try:
+            result = coordinator.complete_replan(
+                str(args["task_id"]), session_id, payload)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("工單已照交件調整（新增／取代／取消）；"
+                          "沒有調整的話，理由也記進 journal 了。")
+        return ok(result)
+
+    def _tool_feature_map_scan_complete(self, coordinator: Any, session_id: str,
+                                        args: Dict[str, Any]) -> Dict[str, Any]:
+        """**功能地圖掃描交件**（規格 §10.4b）。
+
+        守衛不過 → 回缺口代碼與「要改哪一欄」（角色才改得對）。
+        """
+        payload = {
+            "task_id": str(args["task_id"]),
+            "feature_map_id": args.get("feature_map_id"),
+            "drift": str(args.get("drift") or ""),
+            "detail": str(args.get("detail") or ""),
+        }
+        try:
+            result = coordinator.apply_feature_map_scan(
+                payload["task_id"], session_id, payload)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("漂移已記錄（**掃描棒唯讀**：地圖與產品都沒動）；"
+                          "第一波全部交齊後，引擎會派一棒維護。")
+        return ok(result)
+
+    def _tool_feature_map_complete(self, coordinator: Any, session_id: str,
+                                   args: Dict[str, Any]) -> Dict[str, Any]:
+        """**功能地圖維護交件**（規格 §10.4b）。
+
+        **整批驗證**：任一列不過守衛 → 整批退回（不會部分落表）。
+        """
+        rows = args.get("rows")
+        if rows is None:
+            rows = []
+        if not isinstance(rows, list):
+            return fail(CODE_CONTENT_MISSING, "rows 必須是逐列結果的陣列")
+        changed_files = args.get("changed_files")
+        if changed_files is None:
+            changed_files = []
+        if not isinstance(changed_files, list):
+            return fail(CODE_CONTENT_MISSING, "changed_files 必須是檔案清單的陣列")
+        payload = {
+            "task_id": str(args["task_id"]),
+            "outcome": str(args.get("outcome") or ""),
+            "rows": rows,
+            "changed_files": [str(item) for item in changed_files],
+            "summary": str(args.get("summary") or ""),
+        }
+        try:
+            result = coordinator.apply_feature_map_maintenance(
+                payload["task_id"], session_id, payload)
+        except workflow.GuardRejection as exc:
+            return fail(exc.code, exc.message, **exc.details)
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        result["note"] = ("地圖已照交件更新（**只動地圖**）；"
+                          "上次維護時間已更新 → 30 天內不會再派維護。")
+        return ok(result)
+
+    def _tool_feature_map_skip(self, coordinator: Any, session_id: str,
+                               args: Dict[str, Any]) -> Dict[str, Any]:
+        """**宣告跳過本輪功能地圖維護**（規格 §10.4c 的人的出口）。
+
+        退件滿 3 次就停派、要人裁決——這一支就是那個出口。
+        """
+        try:
+            result = coordinator.skip_feature_map_maintenance(
+                str(args.get("reason") or ""))
+        except (TypeError, ValueError) as exc:
+            return fail(CODE_CONTENT_MISSING, str(exc))
+        if not result.get("ok"):
+            return fail(result.get("code", CODE_CONTENT_MISSING),
+                        result.get("message", "跳過功能地圖維護失敗"))
+        result["note"] = ("已宣告跳過本輪功能地圖維護（理由記 journal）；"
+                          "引擎不再重派這輪的掃描棒／維護棒。")
         return ok(result)
 
     def _tool_error_cleanup_report(self, coordinator: Any, session_id: str,
@@ -1968,6 +2949,10 @@ class MCPServer:
             # （待人測條款／未解決的手工準備票／等人裁決事項）。
             # 數量為零時給空清單，不省略欄位。
             "pending_human": workflow.pending_human_items(conn),
+            # **地圖現況**（2026-12-31 完整規劃 3.4b）：每張**未清空**地圖
+            # 列目的地、狀態、前線票數、迷霧數、已解決票數。
+            # **全清空時給空清單，不省略欄位**（要能一眼看出「真的沒有」）。
+            "maps": engine.maps_status(conn),
             # **規則總帳的狀態警告**（2026-12-31 完整規劃 10.3c）：
             # 豁免到期（逐筆列規則、錯誤類別、到期日、批准人）、
             # 退場兩表狀態不一致、棘輪超出基準。

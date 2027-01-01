@@ -2687,3 +2687,321 @@ id 6~10 為重複副本 → 標 `rejected`）。
 （office.py 6 處、dashboard.py 1 處、engine.py 1 處）與 1 處 `noqa: F401`
 （tests/test_review_fixes.py）**補上了理由**，符合 9.3 的格式；
 `docs/lint-rules.md` 裡示範「錯誤寫法」的那段**不會**再被自己擋。
+
+## D83. 驗收與資料回流（5.1a／5.2a／5.2b／5.4a–c）施工時的三處取捨（2025-12-31）
+
+**規劃怎麼說**：
+- 5.1a「條款 `needs_user` 非空時，必須同時給 `input_ticket_id`，且該票存在、
+  `type='task'`。缺票或票型別不對 → 退件 `check.input_ticket_missing`」；
+- 5.1a「規劃者……用 `fbflow_ticket_create` 開手工準備票，票掛在需求的地圖下；
+  **需求沒掛地圖時，引擎自動建一張只有這張票的地圖**」；
+- 5.2a 假資料守衛（`logic`／`output` 必宣告、`sample` 要來源、`chain` 不准填）。
+
+**偏離一：假資料守衛只在「這張單宣告了層級」時生效。**
+- 引擎既有規則就是「舊工單沒有層級 → 不驗層級」（DEC-022）。
+  → 假資料守衛沿用同一個判準（`check_layer` 為空 → 不驗）。
+- 理由：條款的層級由**這張單宣告的層**決定；單沒宣告層 → 引擎沒有可信的
+  層別可用。層名字串一律取 `workflow.VALIDATION_LAYERS`（不另外寫死）。
+
+**偏離二：新增 `fbflow_input_ticket_create`，不動 `fbflow_ticket_create` 的參數契約。**
+- 規格說用 `fbflow_ticket_create` 開手工準備票；但那個工具的參數白名單與
+  必填欄位（含 `map_id` 必填）被既有測試 `tests/test_wayfinder_tickets.py`
+  **逐欄斷言住** → 改成可省略 `map_id`、改用 `requirement_id` 會讓既有斷言變紅。
+- 怎麼改：**新增** `fbflow_input_ticket_create(requirement_id, title, question,
+  input_path?)`（同一套 `engine.create_ticket` 實作）→ 需求沒地圖就自動建一張地圖。
+  既有 `fbflow_ticket_create` 的契約**一句沒改**。
+- 影響：工具數 36 → 38（連帶更新三處工具數計數守衛）。
+
+**偏離三：`tests/test_needs_user_checks.py` 的 fixture 補一張手工準備票。**
+- 規格 5.1a 的守衛照字面生效後，該檔的 `test_改成manual就收`（要人資料的
+  待人測條款、沒掛票）會被引擎退件 → 既有斷言變紅。
+- 怎麼改：**引擎端照規格字面**；**測試端只改 fixture**（harness 開一張
+  手工準備票、宣告時把票編號填進 `input_ticket_id`）→ **斷言一句沒改**
+  （比照 D81「照規格字面＋只改 fixture」的先例）。
+
+**影響**：規格 5.1a／5.2a／5.2b／5.4a–c 的守衛與流程照字面生效；
+唯一被放寬的是「這張單沒宣告層級 → 不驗假資料宣告」。
+
+## D84. 第三期的 DDL 提前鋪設，行為施工仍照編號順序（2027-01-01）
+
+**規劃怎麼說**：§15 第三期寫「不要一次全加」。
+§12 的守衛清單與施工守則第 1 條也要求「照編號順序做、一項只改寫明的檔案與函式」。
+
+**偏離**：把**只建表／只遷移**的部分提前鋪到 `fbf_engine/store.py`：
+- 新表 `rule_candidates`（§8.1a，含 10.9.11 的 `counterexample`／`confidence`／`category`）、
+  `reusable_tools`（§8.8a，含 10.9.2 的 `proof_unit`／`proof_rerun_result`，`name` 唯一索引）
+- 14 筆 `MIGRATIONS`：`works.premise_check`／`bracket_expires_at`／`legacy_paths_deleted`／
+  `shared_files`／`reused_tool_ids`、`tasks.shared_files`、`results.patch_fingerprint`、
+  `checks.source_role`／`human_doc`、`evidence.captured_at`、
+  `work_instructions.kind`／`status`、`reusable_tools.proof_unit`／`proof_rerun_result`
+
+**理由**：建表與加欄位**不觸發任何守衛、不改任何既有行為**，
+對「照編號順序」沒有任何行為層的影響；而提前鋪好才能讓後續的行為批次
+（第三期 T1–T5、10.9.1–10.9.12）**不必反覆回到 `store.py`**——
+`store.py` 是所有批次都要碰的檔案，分散寫入是衝突的主要來源。
+
+**邊界**：**行為項目仍嚴格照編號順序施工**，沒有提前任何一項。
+SQLite 的 `ALTER TABLE ADD COLUMN` 不可逆，但新增欄位對舊資料一律
+「空值／預設值 → 不回填、不追溯」，符合 §12.3 的遷移守則。
+
+**驗證**：新表新欄位建得起來、ruff 全綠、全庫回歸 **1847 passed**
+（舊基線 1845 全綠 → 沒有破壞既有行為）。
+
+## D85. 測試斷言與規格衝突時以規格為準，改程式不改測試（2027-01-01）
+
+**個案**：§10.7b 說競賽的 `trigger_reason` 「開場時由引擎驗證後**原樣落表**」。
+施工中的 worker 落表時把 `detail` 換成引擎推導的觸發判準標籤（「跨模組」／「不可逆」），
+理由是**測試檔的斷言**要求 `stored_trigger["detail"] == "跨模組"`。
+
+**裁決**：**規格優先**。
+- 該測試自己的 docstring 寫的是「把（驗證過的）觸發理由與評分標準**原樣落表**」，
+  斷言卻要求標籤 → **是測試寫錯，不是規格寫錯**。
+- 改成：引擎 `stored["detail"]` 存**呼叫端給的原值**；
+  引擎推導的標籤另放 `label`，由 journal `arena.opened` 帶著 → 兩邊都不丟資訊。
+- 測試斷言同步改成斷言原值。
+
+**為什麼記下來**：施工守則寫「不要改測試去配合程式」，但**沒有**寫
+「測試寫錯時怎麼辦」。本案的判準是：**測試與規格衝突 → 以規格為準，
+改程式；測試與自己的 docstring 衝突 → 測試錯，改測試。**
+這是既有 D81「照規格字面＋只改 fixture」的延伸，但對象是**新寫的測試**。
+
+## D86. 8.8a 與 10.9.2 都談 `verified`，裁決由引擎決定（2027-01-01）
+
+**規格兩句並讀的歧義**：
+- §8.8a：「`verified` 依該工單驗收結果**自動填**，交件者不准自己填」。
+- §10.9.2：「登記或更新工具時**要把 `verified` 標成 1（已驗證）**，必須同時滿足
+  `proof_unit` 非空…；**標未驗證不要求這兩個欄位**」。
+
+**裁決**（依 §10.9.2 末句「交件者自填的 `verified` 仍依 8.8a 由引擎依驗收結果決定，不改」）：
+- **`verified` 永遠由引擎依來源工單的驗收結果決定**，交件者填的忽略。
+- **引擎即將把 `verified` 標成 1 時**，`proof_unit`（非空且不指向工具自己的測試檔）
+  與 `proof_rerun_result`（四鍵齊全、`exit_code == 0`）變成**必填**，
+  缺任一 → 退件 `tool.proof_missing`。
+- **引擎將標 0（未驗證）時不要求這兩個欄位**，登記照常通過。
+- 兩條守衛（`tool.proof_missing` ＋ `tool.unverified_claim`）**疊加**，任一不過就退。
+
+**理由**：這樣兩句規格同時成立、互不卡死；也避免「交件者自填 verified=1」
+變成繞過引擎決定的後門。
+
+**附帶裁決**：`tool.unverified_claim` 的可觸發條件是「**驗收未全過**卻標已驗證」——
+裁決結案那一棒來源工單尚未結案是常態，不能單獨當觸發條件。
+
+## D87. §10.9.9 的 `question_kind` 是必填欄位 → 既有訪談測試範例要補欄位（2027-01-01）
+
+**規格**：§10.9.9 明訂「每題必填 `question_kind`」，且「`question_kind` 缺失或不是兩種值之一
+→ 退回既有的訪談形狀代碼 `grill.shape_invalid`」。新測試檔 `tests/test_grill_question_kind.py`
+也照這條寫（缺欄位 → 退件）。
+
+**造成的碰撞**：既有訪談測試（`test_grill_interview.py`、`test_glossary.py`、
+`test_grill_question_tree.py`、`test_design_arena.py`、`test_supersede.py`、
+`test_premortem.py`、`test_wayfinder_*.py`、`test_fbf_engine.py` 的共用 `INTERVIEW`）
+送出的訪談紀錄**沒有** `question_kind` → 全部被退件（35 個案例紅）。
+
+**裁決**：**這不是「改測試去配合程式」，而是契約升版的必然結果**——
+規格把 `question_kind` 變成必填欄位，交件形狀改了，**範例資料就必須跟著升版**。
+斷言（測試原本要驗的行為）**一個字都沒改**，只補欄位。
+
+- 25 處訪談題目補上欄位：決策題（`kind='decision'`）標 `preference`、
+  事實題（`kind='fact'`）標 `experiment`。
+- 為什麼決策題標 `preference`：守衛 `grill.experiment_asked_human` 擋的是
+  「實驗題卻當決策題問人」→ 決策題若標 `experiment` 會被退。
+  題意（要人決定要驗哪一層）本來就是偏好題。
+
+**推論**：`tests/test_grill_question_kind.py` **不准**用同樣的機械補欄位——
+它有一個案例**專門**驗「缺欄位 → 退件」，補了就不成案例。
+
+## D88. §10.9.7 改 `workflow.apply_stage` 簽名 → 既有 monkeypatch 要跟著寬（2027-01-01）
+
+**規格**：§10.9.7「`workflow.apply_stage` 加選填參數 `source_role`（預設空字串）」。
+
+**碰撞**：`tests/test_fbf_engine.py` 的樂觀鎖案例用 monkeypatch 包住 `workflow.apply_stage`，
+原本簽名是 `(conn, work, stage, data)` → 新增參數後呼叫直接 `TypeError`，
+案例變成「測試沒有真的走到套用路徑」（紅，但看起來像引擎壞掉）。
+
+**裁決**：monkeypatch 改成 `def poison(conn, work, stage, data, *args, **kwargs)`——
+**不寫死新簽名**（下次再加選填參數又不會壞），行為與斷言完全不變。
+
+## D89. 「只修改既有條款」的案例前提補齊（§10.9.7，2027-01-01）
+
+**規格判準**：「新增條款指的是交件裡出現目前條款清單（`current_checks`）沒有的條款編號」。
+
+**碰撞**：`tests/test_check_source_role.py` 的「只修改既有條款不觸發本守衛」案例，
+在**第一次**驗收設計就交件（此時 `current_checks` 是空的）→ 交的那條 AC-01
+按判準就是「新增」→ 非規劃者被退件，案例紅。
+
+**裁決**：**案例的前提本來就沒成立**（沒有「既有條款」可談修改）。
+改成先讓**規劃者**把 AC-01 定下來，再用非規劃者去改它（與同檔
+「既有條款被修改後來源角色保留原值」那個案例的鋪陳一致）。
+斷言意圖不變，**引擎的判準一行沒改**（`current_checks` 空 = 全部算新增）。
+
+## D90. §10.9.6 案例的交件輔助函式沒帶 message_id（2027-01-01）
+
+`tests/test_patch_fingerprint.py` 自帶的 `_submit_stage` 直接呼叫 `coordinator.submit_work`
+卻沒帶 `message_id`（共用基底 `Harness.submit` 會自動帶）→ 被**既有的**回執守衛
+`receipt.message_id_missing` 退件（那是規格第 7 節的老規則，與修補指紋無關）。
+
+**裁決**：輔助函式改成每筆交件帶**新的** `message_id`（比照基底的 `_message_counter` 做法）。
+不動回執規則、不動引擎。
+
+## D91. W2b 的 worker 被 Token Plan 用量上限中斷 → 主控端接手收尾（2027-01-01）
+
+施工波次 W2b（§10.9.5／10.9.6／10.9.7／10.9.9）的 worker 在改完守衛、
+**還沒寫提示詞段落**時被平台以「已達到 Token Plan 用量上限」中斷。
+主控端接手補完：
+
+- `prompts.py`：新增三句固定句（`VERIFY_PATCH_BOUND_REMINDER`／
+  `BUILD_PATCH_FROZEN_REMINDER`／`CHECK_STANDARD_REMINDER`）＋
+  拆單提示詞的共享檔案段落、訪談提示詞的題目分類段落、設計決策回報的三判準段落。
+- `engine.py`：把三句固定句接進派工提示詞的 `extra`（施工棒／驗收棒）。
+- 回歸修復：D87–D90 四項。
+
+**驗收**：四個測試檔 50 案例全綠；全套回歸回到「只剩未施工波次的紅燈」。
+
+## D92. 測試的種子 SQL 寫死欄位 → 聚合案例根本測不到（2027-01-01）
+
+`tests/test_rule_candidates.py` 的 `seed_rejections` 有兩個錯：
+
+1. INSERT 的 `gaps` 欄被**寫死成字面值 `'[]'`**，但參數陣列卻多傳了
+   `json.dumps([gap_code])` → **佔位符 4 個、參數 5 個** → `sqlite3.ProgrammingError`，
+   6 個案例在**種子階段**就爆掉，跟斷言無關。
+2. 更根本的是：`gaps` 寫死成空陣列 → 種出來的退件**沒有任何缺口代碼** →
+   「同缺口代碼退件 3 次跨 2 單 → 生成候選」這件事**根本不可能被測到**。
+
+**裁決**：**測試寫錯，改測試**（D85 的延伸）。改成把 `gaps` 改成佔位符 `?`，
+讓 `gap_code` 真的落進資料庫；其餘（欄位順序、其餘參數）不動。
+
+**驗證**：修完後 `tests/test_rule_candidates.py` 12 案例全綠
+（施工 worker 用 `/tmp` 底下的暫存副本先驗過，才回報「實作本身沒問題」）。
+
+## D93. 規則審查的候選會塞死流程 → 收斂退場範圍 ＋ 審查改分批（2027-01-01）
+
+**問題**（W3b 的施工 worker 主動回報，經查證成立）：
+§8.5a 的退場候選若照字面取「全部缺口代碼＝`workflow.GAP_HINTS` 的鍵」，
+每次結案生成證據包就會寫出**約 190 筆**退場候選；
+而 §8.2a 的規則審查棒「提示詞只列 20 筆、卻要求逐筆判完，漏判任一筆就退 `rule.unjudged`」
+→ 審查棒**永遠判不完**，規劃者席位被永久佔住，流程死結。
+
+**兩個修法（都做）**：
+
+1. **退場候選只算「曾經有用、現在沒用」的守衛**：
+   候選全集改成「這個專案**所有輪次**的退件紀錄裡出現過的缺口代碼」，
+   **不是** `GAP_HINTS` 的鍵。從來沒觸發過的守衛不算「零觸發」——
+   它是另一種問題（多餘的守衛），不是這條規則要解決的（淹沒新錯誤的噪音）。
+   `tests/test_guard_retirement.py` 的兩支真實代碼（`OLD_GAP` 在第 1、2 輪觸發、
+   `RECENT_GAP` 在第 4、5 輪觸發）仍然分得開 → 測試全綠。
+2. **審查改分批**：派工時把「這一棒要判的候選」（前 `RULE_REVIEW_CANDIDATE_LIMIT` 筆）
+   與「要複查的經驗」記在 journal `rule_review.ask` 的 `detail`；
+   `apply_rule_review` **只要求判這一批**（沒有派工紀錄時才回退去要求全部，
+   測試就是走這條路徑）。剩下的候選下一批再派。
+
+**為什麼兩個都要**：只做 1，候選還是可能累積到超過 20 筆（每個真的用過又停用的守衛一筆）；
+只做 2，提示詞與判定要求雖然一致，但每次結案仍會生出近兩百筆候選寫進資料庫、
+下一批永遠輪不到前面那些 → 兩個一起做才真的解開。
+
+**沒有動的地方**：§8.2a 的守衛本身（`rule.unjudged` 等六條）、判定範圍、
+以及 `tests/test_rule_review.py` 的**任何一條斷言**（測試全綠）。
+
+## D94. 聚合案例的種子退件沒帶專案編號 → 測的根本是空資料（2027-01-01）
+
+**問題**（W2c 收尾時主控端自測發現）：
+`tests/test_rule_counterexample.py` 的 `seed_rejections` 往 `rejection_log` 塞退件時
+**沒有寫 `project_code`**；而 `rule_pipeline.aggregate_rejections(conn, project_code)`
+是**依專案**收斂的（`WHERE project_code = ?`）→ 聚合看不到任何一筆 →
+案例斷在「聚合沒有產生候選」。
+
+**裁決**：**測試寫錯，改測試**（D85 的延伸，跟 D92 同一類）。
+改成照 `tests/test_rule_candidates.py` 的既有寫法把 `project_code` 一起塞進去。
+**沒有動** `aggregate_rejections` 的收斂範圍——別人的退件不算這個專案的規則，
+這是本來就有的設計。
+
+**驗證**：修完後 `tests/test_rule_counterexample.py` 8 案例全綠
+（聚合產生的候選：反例空、信心空、類別一般 → **不自動編反例**）。
+
+## D95. §10.9.10 與 §10.9.11／12 的缺口代碼數量守衛忘了同步（2027-01-01）
+
+**問題**：`tests/test_dedup_cleanup.py` 的「契約大小沒被偷改」守衛寫死
+`len(workflow.GAP_HINTS) == 192`，但 §10.9.10 已經加了
+`cleanup.doc_delete_no_enforcement` → 實際是 193 → **這個守衛在 W2c 開工前就是紅的**。
+
+**裁決**：守衛的用意是「新增缺口代碼必須被看見」→ **數字要跟著真的走**。
+W2c 加完四個（`rule.counterexample_missing`、`rule.safety_needs_human`、
+`human_doc.missing`、`human_doc.over_budget`）→ 197 → 守衛改成 197。
+
+**驗證**：`tests/test_dedup_cleanup.py` 26 案例全綠。
+
+## D96. §10.9.10 與 §10.9.12 讓兩種交件多帶欄位 → 既有測試的種子補欄位（2027-01-01）
+
+**問題**：W2c 完工後全套回歸紅了 25 個案例，分布在 8 個**既有**測試檔：
+
+- **§10.9.12（決策文件）**：規格寫死「要人拍板的條款（`needs_user` 非空
+  **或待人測**）必須附 `human_doc`」→ 既有測試的**待人測條款**
+  （`test_manual_checks.py`、`test_needs_user_checks.py`、`test_input_ticket.py`、
+  `test_input_detection.py`、`test_evidence_freshness.py`、`test_tool_proof.py`）
+  都沒附 → 交件被退 → 那些測試本來斷言的東西（條款有沒有落表、清單有沒有列出來）
+  根本走不到。
+- **§10.9.10（刪文件前先強制）**：舊路徑清除申報刪的是 `.txt`
+  → **是文件** → 要附 `enforcement_id`（查得到的強制機制編號）
+  → `test_bracket_legacy.py` 的清除申報沒附 → 被退。
+
+**裁決**：**這兩條是規格刻意改的行為，不是實作走樣**（§10.9.10／10.9.12 的
+測試案例清單本身就是這樣寫的）→ **改既有測試的種子，不是改斷言**。
+做法：在 `tests/test_fbf_engine.py` 加一個共用 helper `human_doc()`
+（**剛好合規**的最小決策文件：預算＝決策 × 300），既有測試的條款種子補上它；
+清除申報補 `enforcement_id`（用一個已存在的缺口代碼）。
+
+**沒有動的**：既有測試的**任何一條斷言**、以及引擎對「不涉及人的條款」
+與「刪程式檔案」的既有行為。
+
+**驗證**：修完後那 8 個檔 80 案例全綠；全套回歸 **2192 passed ＋ 35 subtests**。
+
+## D97. §9.4 的「觸發次數」原本沒有引擎來源 → 補引擎自測的違規清單累計（2027-01-01）
+
+**問題**（三期總驗收時主控端自查發現）：
+§9.4 寫死「**觸發次數由驗收重跑與結案總清的違規清單累計，不靠代理自報**」，
+以及「`lint_rules` 連續 **3** 輪 `trigger_count` 無新增 → 列退場候選」。
+但實作上 `lint_rules.trigger_count` **只有測試種子在寫**，引擎從來沒有累計過
+（`grep trigger_count` 只命中 `store.py` 的欄位定義與測試）→
+**退場判準永遠算不出來**，§9.4 的退場等於沒做。
+
+**修法**（不新增表、欄位）：
+
+1. **觸發快照放設定表**（`settings` 鍵 `lint_triggers_round:<專案代碼>`）：
+   記「這一輪每條規則被觸發幾次」——它是**快照**，不是要長期查詢的資產；
+   長期資產照舊是 `lint_rules.trigger_count`。
+2. **引擎自己跑的違規清單才會計數**：9.3 閘門 2（驗收重跑）與閘門 3（結案總清）
+   兩處把 `violations` 餵進 `workflow.record_lint_triggers`。
+   **同一輪冪等**：只加「比本輪先前紀錄多出來的部分」→ 重跑不會灌水。
+3. **退場候選**：`rule_pipeline.lint_rule_retirement_candidates` → 最近 3 輪
+   快照都沒有這條規則 → 進 `rule_candidates`（`source='lint_rule'`），
+   **引擎不自動刪規則**（退場要人批准、要人從設定檔移除該規則）。
+
+**另外補上 §9.4 第 4 步的「登記」**：
+`Coordinator.add_rule_enforcement(..., enforcer_kind="lint")` 現在**同時**
+寫 `lint_rules`（來源工單、來源候選、錯誤訊息修法都填；冪等，不重複建列）；
+決策草稿（8.3b 第 5 步）在 `strength_level='type_lint'` 時帶上 **§9.4 的施工五步**。
+
+**驗證**：`tests/test_lint_rule_retirement.py` 9 案例全綠；
+全套回歸 **2201 passed ＋ 35 subtests**、ruff 全綠。
+
+## D98. 第三期唯讀稽核（2027-01-01 22:00）的十項發現與處置（2027-01-01）
+
+**稽核方式**：另派唯讀稽核者逐條比對規格原文與實作落點
+（報告在 `/tmp/audit-phase3-report.md`）。
+**結論**：規格寫「退件」的守衛**全部有程式擋**（三件套齊全）、
+規格寫死的數字**全部一致**且邊界比較式正確（`>` 沒有被寫成 `>=`）；
+**沒有高嚴重度缺陷**。缺陷集中在「流程尾巴」。
+
+| 編號 | 發現 | 處置 |
+|---|---|---|
+| **F-1（中）** | §8.8a 復用工具退場只做了一半：E23 有列候選，但**規則審查棒不要求判**、也**沒有任何程式路徑能把工具改成 `retired`** | **補完閉環**：`rule_pipeline.tool_retirement_candidates`（判準只寫一處，證據包改呼叫它）＋ `retire_tool`（**只改狀態、不刪列**）＋ 規則審查棒把這批納入待判集合（漏判 → `rule.unjudged` 並指名工具編號）＋ 提示詞列出這批 ＋ 測試 4 案例 |
+| **F-2（中）** | §8.3a「正本不准有任何寫入」與 §10.9.11「誤擋後候選狀態要變」互相拉扯；**五處文件仍宣稱「正本零寫入」** | **兩條規格都保留**：回放的**過程**跑在副本（正本零寫入），**誤擋後的狀態變更寫在正本**（§10.9.11 明文要求）。五處文件改成實情；**加強測試**：正本**內容**（不只是筆數）逐表比對 |
+| **F-3（中，已記錄）** | §8.5a「統計全部缺口代碼」被收斂成「曾經觸發過的代碼」 | 已記於 **D93**（理由：全部代碼會生出近兩百筆候選、審查棒永遠判不完）。**審查改分批**（D93）＝ §8.2a／§8.7a 的「漏判任一筆」實作為「漏判**本批**」——也在 D93 記明 |
+| **F-4（低）** | 同上：§8.2a／§8.7a 的「漏判任一筆」被改成「漏判本批」 | 同上（D93）；**下一批會輪到，不會漏判** |
+| **F-5（低）** | §10.9.6「自填忽略並留痕」只做到「忽略」 | **補留痕**：交件者自填的 `results[].patch_fingerprint` 剝掉並記 journal |
+| **F-6（低）** | §8.1c 復盤建議入候選繞過共用去重路徑（會重複建列、不受「已否決就不再生成」約束） | 改走 `rule_pipeline.upsert_improvement_candidate`（共用 `_upsert_candidate`） |
+| **F-7（低）** | 兩個規格外的缺口代碼（`feature_map.rejected`／`feature_map.scan_shape`） | **已授權**：F1 施工計畫第 9 條明寫允許（且要求三件套齊全）→ 實作三件套齊全。**記錄備查** |
+| **F-8（低）** | 維護波「掃描結果逐列帶入」的 `detail` 仍截到 70 字且**沒標截斷** | 截斷時加上「（已截斷，完整內容見正本）」 |
+| **F-9（低）** | `apply_rule_review` 對同一候選寫了兩次同 op 的 journal | 刪掉重複的那筆 |
+| **F-10（低）** | §8.5b「新經驗寫入時 `kind` 必填」只有提示詞、沒有機械擋 | **裁決照規格字面**：同一句也說「提示詞加一句說明」→ 提示詞已交代（`workflow.py` 的經驗段），**未填預設判斷類**；**不加新的缺口代碼**（規格沒列，發明代碼違反施工守則） |
+
+**驗證**：修補後全套回歸與 ruff 全綠（見 `docs/decisions.md` DEC-065 的驗收段）。

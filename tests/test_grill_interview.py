@@ -42,18 +42,22 @@ from tests.test_mcp_server import MCPHarness, PLANNER  # noqa: E402
 #: 一份**合法**的訪談紀錄（契約形狀）。
 #: `covers`＝這一場訪談決定了哪幾條需求（**可以涵蓋多條**）。
 GOOD_INTERVIEW = {
+    "needs_map": False,
     "covers": ["R-001"],
     "rounds": [{
-        "questions": [{"id": "Q1", "question": "這個需求要驗到哪一層？",
+        "questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference",
+                       "question": "這個需求要驗到哪一層？", "blocked_by": [],
                        "recommendation": "邏輯層", "answer": "邏輯層就好"}],
         "open": [], "assumptions": [],
     }],
 }
 #: CLI 測試用（那邊的需求 id 是 `R-777`）。
 CLI_INTERVIEW = {
+    "needs_map": False,
     "covers": ["R-777"],
     "rounds": [{
-        "questions": [{"id": "Q1", "question": "這個需求要驗到哪一層？",
+        "questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference",
+                       "question": "這個需求要驗到哪一層？", "blocked_by": [],
                        "recommendation": "邏輯層", "answer": "邏輯層就好"}],
         "open": [], "assumptions": [],
     }],
@@ -78,17 +82,17 @@ class TestInterviewShapeGuard(unittest.TestCase):
         self.assertIn(workflow.GAP_GRILL_SHAPE_INVALID, gaps)
 
     def test_empty_rounds_is_rejected(self):
-        gaps, _ = workflow.check_interview({"covers": [], "rounds": []})
+        gaps, _ = workflow.check_interview({"needs_map": False, "covers": [], "rounds": []})
         self.assertIn(workflow.GAP_GRILL_SHAPE_INVALID, gaps)
 
     def test_a_round_without_questions_is_rejected(self):
         gaps, _ = workflow.check_interview(
-            {"covers": [], "rounds": [{"questions": [], "open": [], "assumptions": []}]})
+            {"needs_map": False, "covers": [], "rounds": [{"questions": [], "open": [], "assumptions": []}]})
         self.assertIn(workflow.GAP_GRILL_NO_QUESTIONS, gaps)
 
     def test_a_question_without_an_answer_is_rejected(self):
         gaps, _ = workflow.check_interview(
-            {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼"}],
+            {"needs_map": False, "covers": [], "rounds": [{"questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層"}],
                          "open": [], "assumptions": []}]})
         self.assertIn(workflow.GAP_GRILL_QUESTION_UNANSWERED, gaps)
 
@@ -99,8 +103,8 @@ class TestInterviewShapeGuard(unittest.TestCase):
         改成守「**有寫下來，而且留痕、人看得到**」。
         """
         gaps, _ = workflow.check_interview(
-            {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼",
-                                       "answer": "答什麼"}],
+            {"needs_map": False, "covers": [], "rounds": [{"questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [],
+                                       "recommendation": "邏輯層", "answer": "答什麼"}],
                          "open": ["還沒問完的"], "assumptions": []}]})
         self.assertIn(workflow.GAP_GRILL_OPEN_QUESTIONS, gaps)
         self.assertEqual(workflow.blocking_interview_gaps(gaps), [],
@@ -111,8 +115,8 @@ class TestInterviewShapeGuard(unittest.TestCase):
     def test_assumptions_do_not_block_the_end(self):
         """**把使用者沒講過的假設當成結論 → 不擋收尾**，但要留痕。"""
         gaps, _ = workflow.check_interview(
-            {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼",
-                                       "answer": "答什麼"}],
+            {"needs_map": False, "covers": [], "rounds": [{"questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [],
+                                       "recommendation": "邏輯層", "answer": "答什麼"}],
                          "open": [], "assumptions": ["我猜使用者要這個"]}]})
         self.assertIn(workflow.GAP_GRILL_ASSUMPTIONS_UNRESOLVED, gaps)
         self.assertEqual(workflow.blocking_interview_gaps(gaps), [],
@@ -124,13 +128,13 @@ class TestInterviewShapeGuard(unittest.TestCase):
         """**程序完整性沒被削弱**：形狀不對 → 還是要擋。"""
         for code, payload in (
             (workflow.GAP_GRILL_SHAPE_INVALID,
-             {"covers": [], "rounds": [{"questions": [{"id": "Q1"}],
+             {"needs_map": False, "covers": [], "rounds": [{"questions": [{"id": "Q1"}],
                                        "open": [], "assumptions": []}]}),
             (workflow.GAP_GRILL_NO_QUESTIONS,
-             {"covers": [], "rounds": [{"questions": [], "open": [],
+             {"needs_map": False, "covers": [], "rounds": [{"questions": [], "open": [],
                                        "assumptions": []}]}),
             (workflow.GAP_GRILL_QUESTION_UNANSWERED,
-             {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼"}],
+             {"needs_map": False, "covers": [], "rounds": [{"questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層"}],
                                        "open": [], "assumptions": []}]}),
         ):
             gaps, _ = workflow.check_interview(payload)
@@ -151,7 +155,7 @@ class TestInterviewShapeGuard(unittest.TestCase):
     def test_the_problem_text_points_at_the_field(self):
         """**光給代碼沒用**——要指出是哪一欄不對。"""
         gaps, details = workflow.check_interview(
-            {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼"}],
+            {"needs_map": False, "covers": [], "rounds": [{"questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層"}],
                          "open": [], "assumptions": []}]})
         self.assertTrue(details)
         self.assertIn("answer", details[0]["field"])
@@ -255,7 +259,7 @@ class TestGrillNotesSubmission(Harness):
         with self.assertRaises(ValueError):
             self.coordinator.complete_grill_notes(
                 task["id"], task["assigned_session"],
-                {"rounds": [{"questions": [{"id": "Q1", "question": "問什麼"}],
+                {"rounds": [{"questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層"}],
                             "open": [], "assumptions": []}]})
         row = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
                                 (task["id"],)).fetchone()
@@ -264,8 +268,8 @@ class TestGrillNotesSubmission(Harness):
     def test_an_echo_is_recorded_but_not_blocked(self):
         """**不誠實訊號只留痕、不阻擋**（使用者可能真的就是同意）。"""
         task = self._grill_task()
-        interview = {"covers": ["R-001"], "rounds": [{"questions": [
-            {"id": "Q1", "question": "要驗哪一層？", "recommendation": "邏輯層",
+        interview = {"needs_map": False, "covers": ["R-001"], "rounds": [{"questions": [
+            {"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "要驗哪一層？", "blocked_by": [], "recommendation": "邏輯層",
              "answer": "邏輯層"}],
             "open": [], "assumptions": []}]}
         self.coordinator.complete_grill_notes(
@@ -289,7 +293,7 @@ class TestGrillNotesSubmission(Harness):
         task = self._grill_task()
         self.assertIsNotNone(task)
         # **專案層級的訪談 `covers` 可以是空的**（第一次訪談時還沒有需求）。
-        interview = {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
+        interview = {"needs_map": False, "covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"], interview)
         detail = json.loads(self.conn.execute(
@@ -401,7 +405,7 @@ class TestInterviewCovers(Harness):
         self._seed_range(2, 3)
         task = self._grill_task()
         self.assertIsNotNone(task)
-        interview = {"covers": ["R-001", "R-002", "R-003"],
+        interview = {"needs_map": False, "covers": ["R-001", "R-002", "R-003"],
                      "rounds": GOOD_INTERVIEW["rounds"]}
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"], interview)
@@ -413,7 +417,7 @@ class TestInterviewCovers(Harness):
         """**被涵蓋的需求 → 不再各自被派一場訪談**（決策 2 的核心行為）。"""
         self._seed_range(2, 3)
         task = self._grill_task()
-        interview = {"covers": ["R-001", "R-002", "R-003"],
+        interview = {"needs_map": False, "covers": ["R-001", "R-002", "R-003"],
                      "rounds": GOOD_INTERVIEW["rounds"]}
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"], interview)
@@ -429,7 +433,8 @@ class TestInterviewCovers(Harness):
         task = self._grill_task()
         self.assertIsNotNone(task)
         covers = ["R-%03d" % index for index in range(1, 8)]
-        interview = {"covers": covers, "rounds": GOOD_INTERVIEW["rounds"]}
+        interview = {"needs_map": False, "covers": covers,
+                     "rounds": GOOD_INTERVIEW["rounds"]}
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"], interview)
         tasks = self.conn.execute(
@@ -447,7 +452,7 @@ class TestInterviewCovers(Harness):
         self.assertIsNotNone(task)
         # **訪談進行中長出了三條需求草稿** → 這一場訪談決定了它們。
         self._seed_range(1, 3)
-        interview = {"covers": ["R-001", "R-002", "R-003"],
+        interview = {"needs_map": False, "covers": ["R-001", "R-002", "R-003"],
                      "rounds": GOOD_INTERVIEW["rounds"]}
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"], interview)
@@ -460,7 +465,7 @@ class TestInterviewCovers(Harness):
         with store.tx(self.conn):
             self.conn.execute("DELETE FROM requirements")
         task = self._grill_task()
-        interview = {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
+        interview = {"needs_map": False, "covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"], interview)
         status = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
@@ -470,7 +475,7 @@ class TestInterviewCovers(Harness):
     def test_an_unknown_cover_is_refused(self):
         """**`covers` 裡有不存在的需求 → 退件**（內容類）。"""
         task = self._grill_task()
-        interview = {"covers": ["R-001", "R-999"],
+        interview = {"needs_map": False, "covers": ["R-001", "R-999"],
                      "rounds": GOOD_INTERVIEW["rounds"]}
         with self.assertRaises(ValueError) as caught:
             self.coordinator.complete_grill_notes(
@@ -489,7 +494,7 @@ class TestInterviewCovers(Harness):
         → **下一趟會再被派一棒訪談**。
         """
         task = self._grill_task()
-        interview = {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
+        interview = {"needs_map": False, "covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"], interview)
         # **訪談照收**：棒子收掉、訪談紀錄裡沒有綁到那條需求。
@@ -510,7 +515,7 @@ class TestInterviewCovers(Harness):
     def test_a_target_that_is_not_covered_gets_another_interview(self):
         """**那一條需求下一趟會被再派一棒**（它還是未確認且未訪談）。"""
         task = self._grill_task()
-        interview = {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
+        interview = {"needs_map": False, "covers": [], "rounds": GOOD_INTERVIEW["rounds"]}
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"], interview)
         self.coordinator.tick()
@@ -526,7 +531,7 @@ class TestInterviewCovers(Harness):
             with self.assertRaises(ValueError):
                 self.coordinator.complete_grill_notes(
                     task["id"], task["assigned_session"],
-                    {"covers": ["R-999"], "rounds": GOOD_INTERVIEW["rounds"]})
+                    {"needs_map": False, "covers": ["R-999"], "rounds": GOOD_INTERVIEW["rounds"]})
         status = self.conn.execute("SELECT status FROM tasks WHERE id = ?",
                                    (task["id"],)).fetchone()["status"]
         self.assertEqual(status, "cancelled", "預算用完 → 那一棒要被收掉")
@@ -571,7 +576,7 @@ class TestCoversInTheContract(unittest.TestCase):
 
     def test_covers_may_be_empty(self):
         gaps, _ = workflow.check_interview(
-            {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]})
+            {"needs_map": False, "covers": [], "rounds": GOOD_INTERVIEW["rounds"]})
         self.assertEqual(gaps, [])
 
     def test_the_prompt_lists_the_pending_requirements(self):
@@ -650,8 +655,8 @@ class TestUnresolvedDoesNotBlock(Harness):
             (workflow.STAGE_GRILL,)).fetchone()
 
     def _interview_with(self, open_items=None, assumptions=None):
-        return {"covers": ["R-001"], "rounds": [{
-            "questions": [{"id": "Q1", "question": "問什麼", "answer": "答什麼"}],
+        return {"needs_map": False, "covers": ["R-001"], "rounds": [{
+            "questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層", "answer": "答什麼"}],
             "open": list(open_items or []),
             "assumptions": list(assumptions or [])}]}
 
@@ -734,8 +739,8 @@ class TestDesignNotesComesAfterTheInterview(Harness):
         self.assertIsNotNone(task, "應該先派訪談棒")
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"],
-            {"covers": ["R-001"], "rounds": [{
-                "questions": [{"id": "Q1", "question": "問什麼", "answer": "答什麼"}],
+            {"needs_map": False, "covers": ["R-001"], "rounds": [{
+                "questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層", "answer": "答什麼"}],
                 "open": [], "assumptions": []}]})
         return task
 
@@ -841,7 +846,7 @@ class TestGrillDispatchLimit(Harness):
         self.assertIsNotNone(task, "應該要派訪談棒")
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"],
-            {"covers": [], "rounds": GOOD_INTERVIEW["rounds"]})
+            {"needs_map": False, "covers": [], "rounds": GOOD_INTERVIEW["rounds"]})
 
     def test_after_three_misses_it_is_not_dispatched_again(self):
         """**連續 3 次沒被涵蓋 → 第 4 次不再派**。"""
@@ -874,7 +879,7 @@ class TestGrillDispatchLimit(Harness):
         task = self._grill_task()
         self.coordinator.complete_grill_notes(
             task["id"], task["assigned_session"],
-            {"covers": ["R-001"], "rounds": GOOD_INTERVIEW["rounds"]})
+            {"needs_map": False, "covers": ["R-001"], "rounds": GOOD_INTERVIEW["rounds"]})
         row = self.conn.execute(
             "SELECT interview FROM requirements WHERE id = 'R-001'").fetchone()
         self.assertTrue((row["interview"] or "").strip())
@@ -1036,7 +1041,7 @@ class TestConfirmGate(CliProject):
     def test_an_invalid_interview_shape_is_refused(self):
         self._seed(interview=None)
         path = self._write_interview(
-            {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "問什麼"}],
+            {"needs_map": False, "covers": [], "rounds": [{"questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層"}],
                          "open": [], "assumptions": []}]})
         code, payload = self._run(
             __import__("fbf").cmd_requirement_confirm,
@@ -1093,8 +1098,8 @@ class TestInterviewIsVisibleOnCli(CliProject):
     def test_the_summary_truncates_to_eighty_characters(self):
         import fbf
         long_question = "問" * 200
-        interview = {"covers": ["R-777"], "rounds": [{"questions": [
-            {"id": "Q1", "question": long_question, "answer": "答" * 200}],
+        interview = {"needs_map": False, "covers": ["R-777"], "rounds": [{"questions": [
+            {"id": "Q1", "kind": "decision", "question_kind": "preference", "question": long_question, "blocked_by": [], "recommendation": "邏輯層", "answer": "答" * 200}],
             "open": [], "assumptions": []}]}
         self._seed(interview=interview)
         code, payload = self._run(fbf.cmd_requirement_confirm, id="R-777")
@@ -1107,8 +1112,8 @@ class TestInterviewIsVisibleOnCli(CliProject):
     def test_the_cli_confirm_output_lists_the_echoes(self):
         """**不誠實訊號要讓人看得到**（只提示、不阻擋）。"""
         import fbf
-        interview = {"covers": ["R-777"], "rounds": [{"questions": [
-            {"id": "Q1", "question": "要驗哪一層？", "recommendation": "邏輯層",
+        interview = {"needs_map": False, "covers": ["R-777"], "rounds": [{"questions": [
+            {"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "要驗哪一層？", "blocked_by": [], "recommendation": "邏輯層",
              "answer": "邏輯層"}], "open": [], "assumptions": []}]}
         self._seed(interview=interview)
         code, payload = self._run(fbf.cmd_requirement_confirm, id="R-777")
@@ -1121,7 +1126,7 @@ class TestInterviewIsVisibleOnCli(CliProject):
         import fbf
         self._seed("R-777", interview=None)
         self._seed("R-778", interview=None)
-        interview = {"covers": ["R-778"], "rounds": CLI_INTERVIEW["rounds"]}
+        interview = {"needs_map": False, "covers": ["R-778"], "rounds": CLI_INTERVIEW["rounds"]}
         path = self._write_interview(interview)
         # 先用這份訪談紀錄確認 R-777
         code, payload = self._run(
@@ -1142,7 +1147,7 @@ class TestInterviewIsVisibleOnCli(CliProject):
         """**`covers` 裡有不存在的需求 → 擋下來**（不要靜默寫壞的紀錄）。"""
         import fbf
         self._seed(interview=None)
-        interview = {"covers": ["R-999"], "rounds": CLI_INTERVIEW["rounds"]}
+        interview = {"needs_map": False, "covers": ["R-999"], "rounds": CLI_INTERVIEW["rounds"]}
         path = self._write_interview(interview)
         code, payload = self._run(
             fbf.cmd_requirement_confirm, id="R-777", interview_file=path)
@@ -1152,8 +1157,8 @@ class TestInterviewIsVisibleOnCli(CliProject):
     def test_the_cli_interview_command_shows_the_unresolved_items(self):
         """**未決項要人看得到**（人才能判斷「夠不夠」）。"""
         import fbf
-        interview = {"covers": ["R-777"], "rounds": [{
-            "questions": [{"id": "Q1", "question": "問什麼", "answer": "答什麼"}],
+        interview = {"needs_map": False, "covers": ["R-777"], "rounds": [{
+            "questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層", "answer": "答什麼"}],
             "open": ["還沒問完的"], "assumptions": ["我猜使用者要這個"]}]}
         self._seed(interview=interview)
         code, payload = self._run(fbf.cmd_requirement_interview, id="R-777")
@@ -1165,8 +1170,8 @@ class TestInterviewIsVisibleOnCli(CliProject):
     def test_the_cli_confirm_output_shows_the_unresolved_items(self):
         """**確認的輸出也要帶未決項**（人確認之前就看得到）。"""
         import fbf
-        interview = {"covers": ["R-777"], "rounds": [{
-            "questions": [{"id": "Q1", "question": "問什麼", "answer": "答什麼"}],
+        interview = {"needs_map": False, "covers": ["R-777"], "rounds": [{
+            "questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "問什麼", "blocked_by": [], "recommendation": "邏輯層", "answer": "答什麼"}],
             "open": ["還沒問完的"], "assumptions": []}]}
         self._seed(interview=interview)
         code, payload = self._run(fbf.cmd_requirement_confirm, id="R-777")
@@ -1229,8 +1234,8 @@ class TestPrompt(unittest.TestCase):
         與 2026-12-29 使用者的定調衝突。
         """
         gaps, _ = workflow.check_interview(
-            {"covers": [], "rounds": [{"questions": [{"id": "Q1", "question": "好？",
-                                                      "answer": "好"}],
+            {"needs_map": False, "covers": [], "rounds": [{"questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference", "question": "好？", "blocked_by": [],
+                                                      "recommendation": "好", "answer": "好"}],
                                        "open": [], "assumptions": []}]})
         self.assertEqual(gaps, [], "一題、答案兩個字 → 照樣通過（引擎不管上限）")
 

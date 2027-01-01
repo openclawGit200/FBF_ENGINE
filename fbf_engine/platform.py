@@ -482,15 +482,23 @@ def build_dispatch_text(task: Dict[str, Any], work: Optional[Dict[str, Any]],
     if instructions:
         # 已經組好的內容（含尾端的引擎提醒、收尾規則）先扣掉。
         used = len("\n".join(lines)) + len(workflow.SESSION_IDLE_RULE) + 2
-        budget = workflow.PROMPT_LIMIT - used
         heading = "## 先前同類工作的經驗（別重蹈）"
+        # **回填時實際插入的是什麼**（2026-12-31 第二期修）：
+        # `["", heading] + picked` → 空行＋換行（2）＋標題＋換行（1）
+        # ＋每一行經驗＋換行。
+        # **這段以前少算了 2 個字元**（空行與它的換行）→
+        # 最壞情境剛好塞滿時，提示詞會變成 `PROMPT_LIMIT + 1` →
+        # 上限形同虛設（整段被安全篩選擋下，角色什麼都收不到）。
+        # 這裡把固定成本先從預算扣掉，預算就與實際插入成本一致。
+        fixed = len(heading) + 3
+        budget = workflow.PROMPT_LIMIT - used - fixed
         picked: List[str] = []
         for item in instructions:
             problem = workflow.distill_instruction_text(item.get("problem", ""))
             solution = workflow.distill_instruction_text(item.get("solution", ""))
             line = "- **%s** → %s" % (problem, solution)
-            # 標題只付一次；空行也算。
-            cost = len(line) + 1 + (len(heading) + 1 if not picked else 0)
+            # 標題與空行的成本已經在上面扣掉了；這裡只算這一行自己的。
+            cost = len(line) + 1
             if cost > budget:
                 break
             budget -= cost

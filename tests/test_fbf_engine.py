@@ -31,9 +31,11 @@ from fbf_engine import (compact, engine, hostact, platform, project, prompts,  #
 #: 需求**沒有訪談紀錄就不能被確認**，所以測試要放行確認就必須附一份。
 #: `covers`＝這一場訪談決定了哪幾條需求（**可以涵蓋多條**）。
 INTERVIEW = {
+    "needs_map": False,
     "covers": ["R-001"],
     "rounds": [{
-        "questions": [{"id": "Q1", "question": "這個需求要驗到哪一層？",
+        "questions": [{"id": "Q1", "kind": "decision", "question_kind": "preference",
+                       "question": "這個需求要驗到哪一層？", "blocked_by": [],
                        "recommendation": "邏輯層", "answer": "邏輯層就好"}],
         "open": [], "assumptions": [],
     }],
@@ -68,6 +70,31 @@ def unverified_verifier(endpoint, session_id, message_id, task_id,
 HANDOFF = {"ROLE": "TESTER", "OPEN WORK": "none", "SUBAGENTS RUNNING": "none",
            "RULES AND NUMBERS IN FORCE": "none", "RECIPES": "none",
            "DECISIONS AND WHY": "none", "LESSONS": "none", "SPEND": "0"}
+
+
+def human_doc(ask="請拍板這條驗收要不要過", decisions=1, risks=0, charts=0):
+    """**給人看的決策文件**（2027-01-01 完整規劃 10.9.12 的模板）。
+
+    **要人拍板的條款（`needs_user` 非空或待人測）必須附這一份**——
+    沒附 → 退件 `human_doc.missing`；字數超預算 → `human_doc.over_budget`。
+
+    這裡給的是**剛好合規**的最小版本：預算＝決策 × 300 ＋ 風險 × 100。
+    """
+    doc = {"ask": ask, "decisions": [], "risks": [], "charts": []}
+    for index in range(decisions):
+        doc["decisions"].append({
+            "title": "決策%d" % (index + 1),
+            "detail": "說明",
+            "recommendation": "建議選甲",
+        })
+    for index in range(risks):
+        doc["risks"].append({
+            "title": "風險%d" % (index + 1),
+            "detail": "會怎樣",
+        })
+    for index in range(charts):
+        doc["charts"].append({"title": "圖表%d" % (index + 1), "kind": "bar"})
+    return doc
 
 
 class Harness(unittest.TestCase):
@@ -3114,8 +3141,9 @@ class TestOptimisticLockOnApply(Harness):
         original_apply = workflow.apply_stage
         poisoned = []
 
-        def poison(conn, work, stage, data):
-            original_apply(conn, work, stage, data)
+        def poison(conn, work, stage, data, *args, **kwargs):
+            # **簽名含選填參數**（10.9.7 加了 `source_role`）→ 用 *args/**kwargs 收。
+            original_apply(conn, work, stage, data, *args, **kwargs)
             conn.execute("UPDATE works SET version = version + 1 WHERE id = ?",
                          (work["id"],))
             poisoned.append(work["id"])
